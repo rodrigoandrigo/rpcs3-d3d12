@@ -22,6 +22,7 @@
 
 #include "D3D12Utils.h"
 #include <string>
+#include "D3D12CompilePool.h"
 
 namespace d3d12
 {
@@ -36,14 +37,21 @@ namespace d3d12
 
 		// Shader::Compile replacement. Signature mirrors D3DCompile; returns the
 		// same HRESULT. A compile failure also invalidates a stale cache entry.
+		// loaded_from_disk distinguishes recovery candidates. force_recompile
+		// discards/bypasses disk data and compiles the original source/flags.
+		// defer_on_miss probes without compiling (E_PENDING). supplied_bytecode
+		// finalizes an owner-submitted worker result, without compiling or loading.
 		HRESULT compile_cached(const void* src, usz src_size, const char* source_name,
 			D3D_SHADER_MACRO* defines, ID3DInclude* include, const char* entry,
 			const char* profile, UINT flags1, UINT flags2, ID3DBlob** out,
-			ID3DBlob** errors);
+			ID3DBlob** errors, bool* loaded_from_disk = nullptr, bool force_recompile = false,
+			bool defer_on_miss = false, ID3DBlob* supplied_bytecode = nullptr);
 
 		// Background read-ahead of fxc/*.dxbc (below-normal priority). Meant for
 		// early renderer init; cheap when there is nothing to read.
 		void warm_readahead();
+		compile_pool& compiler();
+		void shutdown_compiler() noexcept;
 
 		// Stop read-ahead workers at renderer teardown.
 		void shutdown() noexcept;

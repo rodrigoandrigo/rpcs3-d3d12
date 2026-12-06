@@ -78,7 +78,7 @@ namespace d3d12
 				return dir + "fxc/" + profile + "_" + fmt::format("%016llx", key) + ".dxbc";
 			}
 
-			pD3DCreateBlob get_d3d_create_blob()
+			decltype(&D3DCreateBlob) get_d3d_create_blob()
 			{
 				// The experimental renderer already links the SDK's d3dcompiler
 				// (see stdafx_d3d12.h and wrapD3DCompile), so the blob factory
@@ -112,7 +112,7 @@ namespace d3d12
 					const auto i = warm_state().next.fetch_add(1);
 					if (static_cast<usz>(i) >= warm_state().names.size())
 						return;
-					fs::file f{directory + warm_state().names[static_cast<usz>(i)], fs::read};
+					fs::file f{directory + "fxc/" + warm_state().names[static_cast<usz>(i)], fs::read};
 					if (!f)
 						continue;
 					u8 buf[64 * 1024]; // the programs are a few KB each
@@ -130,11 +130,12 @@ namespace d3d12
 		HRESULT compile_cached(const void* src, usz src_size, const char* source_name,
 			D3D_SHADER_MACRO* defines, ID3DInclude* include, const char* entry,
 			const char* profile, UINT flags1, UINT flags2, ID3DBlob** out,
-			ID3DBlob** errors)
+			ID3DBlob** errors, bool* loaded_from_disk, bool force_recompile, bool defer_on_miss, ID3DBlob* supplied_bytecode)
 		{
+			if (loaded_from_disk) *loaded_from_disk = false;
 			if (out) *out = nullptr;
 			if (errors) *errors = nullptr;
-			ensure(src && src_size && profile && entry);
+			if (!out || !src || !src_size || !profile || !entry) return E_INVALIDARG;
 
 			// Key: schema, entry point, profile, compile flags, defines, and source
 			// bytes. Each macro's name and definition participate when a caller
@@ -157,32 +158,42 @@ namespace d3d12
 			// Cache hit: a cached file is used only if it parses as a whole DXBC
 			// container, like the backend's shader_cache_load: the header's
 			// total-size field (offset 24) must match the file length.
-			fs::file cached{path, fs::read};
-			if (cached)
+			if (force_recompile) fs::remove_file(path);
+			if (!force_recompile && !supplied_bytecode)
 			{
-				const usz size = cached.size();
-				if (size > 32 && size <= s_max_cached_blob)
+				fs::file cached{path, fs::read};
+				if (cached)
 				{
-					std::vector<u8> data(size);
-					if (cached.read(data.data(), size) == size && std::memcmp(data.data(), "DXBC", 4) == 0)
+					const usz size = cached.size();
+					if (size > 32 && size <= s_max_cached_blob)
 					{
-						const u32 container = static_cast<u32>(data[24]) | (static_cast<u32>(data[25]) << 8) |
-							(static_cast<u32>(data[26]) << 16) | (static_cast<u32>(data[27]) << 24);
-						if (container == size)
+						std::vector<u8> data(size);
+						if (cached.read(data.data(), size) == size && std::memcmp(data.data(), "DXBC", 4) == 0)
 						{
-							ComPtr<ID3DBlob> blob;
-							if (blob = blob_from_bytes(data.data(), size); blob)
+							const u32 container = static_cast<u32>(data[24]) | (static_cast<u32>(data[25]) << 8) |
+								(static_cast<u32>(data[26]) << 16) | (static_cast<u32>(data[27]) << 24);
+							if (container == size)
 							{
-								*out = blob.Detach();
-								return S_OK;
+								ComPtr<ID3DBlob> blob;
+								if (blob = blob_from_bytes(data.data(), size); blob)
+								{
+									*out = blob.Detach();
+									if (loaded_from_disk) *loaded_from_disk = true;
+									return S_OK;
+								}
 							}
 						}
 					}
 				}
-			}
 
-			// Cache miss: real compile, then store.
-			HRESULT hr = wrapD3DCompile(src, src_size, source_name, defines, include, entry, profile, flags1, flags2, out, errors);
+			} // Close cached file before replacing it (Windows file sharing).
+
+			// Owner-side cache probing/finalization keeps filesystem work out of workers.
+			if (defer_on_miss && !supplied_bytecode) return E_PENDING;
+			HRESULT hr = S_OK;
+			if (supplied_bytecode) { supplied_bytecode->AddRef(); *out = supplied_bytecode; }
+			else hr = wrapD3DCompile(src, src_size, source_name, defines, include, entry, profile, flags1, flags2, out, errors);
+			if (SUCCEEDED(hr) && !*out) hr = E_FAIL;
 			if (SUCCEEDED(hr) && *out)
 			{
 				const void* bytes = (*out)->GetBufferPointer();
@@ -272,6 +283,7 @@ namespace d3d12
 
 		void shutdown() noexcept
 		{
+			shutdown_compiler();
 			auto& w = warm_state();
 			std::vector<std::thread> threads;
 			{

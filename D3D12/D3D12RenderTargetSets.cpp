@@ -115,7 +115,9 @@ std::vector<u8> rsx::utility::get_d3d12_rtt_indexes(surface_target target)
 
 void D3D12GSRender::clear_surface(u32 arg)
 {
+
 	if ((arg & 0xf3) == 0) return;
+	reclaim_batch_capacity();
 
 	std::chrono::time_point<steady_clock> start_duration = steady_clock::now();
 
@@ -123,6 +125,10 @@ void D3D12GSRender::clear_surface(u32 arg)
 	prepare_render_targets(get_current_resource_storage().command_list.Get());
 
 	if (!m_graphics_state.test(rsx::pipeline_state::rtt_config_valid)) return;
+    if (m_object_motion_enabled && (arg & 0xf0))
+        for (const auto& target : m_rtts.m_bound_render_targets)
+            if (target.second && m_frame_motion_targets.contains(target.second))
+                m_incomplete_motion_targets.insert(target.second);
 	watch_bound_surfaces();
 
 	std::chrono::time_point<steady_clock> rtt_duration_end = steady_clock::now();
@@ -170,7 +176,7 @@ void D3D12GSRender::clear_surface(u32 arg)
 	if (g_cfg.video.debug_output)
 	{
 		CHECK_HRESULT(get_current_resource_storage().command_list->Close());
-		m_command_queue->ExecuteCommandLists(1, (ID3D12CommandList**)get_current_resource_storage().command_list.GetAddressOf());
+		get_current_resource_storage().execute(m_command_queue.Get());
 		get_current_resource_storage().set_new_command_list();
 	}
 }
@@ -335,11 +341,11 @@ namespace
         {
             const bool depth = (surface->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
             auto samples = d3d12::expand_samples(device, storage.command_list.Get(), surface, state, depth, plane, nullptr, pattern);
-            auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), samples->image.Get(), D3D12_RESOURCE_STATE_GENERIC_READ, 0);
+            auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), samples->image.Get(), D3D12_RESOURCE_STATE_GENERIC_READ, 0,[&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);});
             storage.set_new_command_list();
             return result;
         }
-        auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), surface, state, plane);
+        auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), surface, state, plane,[&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);});
         storage.set_new_command_list();
         return result;
     }

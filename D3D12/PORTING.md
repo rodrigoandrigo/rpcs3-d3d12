@@ -187,7 +187,1087 @@ tiled and format-reinterpreted aliases, bit-preserving exceptional floating
 depth values and exact PS3 sample fixtures remain incomplete/unverified.
 Complete modern shader semantics, conditional/ZCULL rendering and full
 primitive-barrier compatibility are also not validated or complete.
-The inherited fixed upload/descriptor capacities and 16-bit non-native
-primitive expansion impose limits; these are not claims of full current
+Upload/descriptor capacity handling and primitive expansion have since been
+updated in the reuse checkpoint below; these are not claims of full current
 RPCS3 renderer parity. Shared-frame lifetime is tested at component level,
 not through an installed app. Do not describe this as a finished UWP emulator.
+
+
+## ps3recomp reuse implementation checkpoint (2026-12-06)
+
+The ongoing reuse work has implemented independent MRT write masks and blend
+enables, including secondary-only blending. All blend slots have valid default
+enums. Bound guest attachments are mapped to the packed host descriptor slots.
+Logic operations take precedence over blend; D3D12 cannot combine logic ops
+with independent blend state, so differing MRT masks with logic ops are explicitly
+rejected pending shader emulation instead of silently applying target 0's mask.
+
+Draw CBV/SRV heaps and sampler heaps now rotate on capacity exhaustion. Previous
+heaps are retained in the owning resource_storage until wait_and_clean has
+verified GPU completion. Rotation neither presents nor clears attachments.
+Upload storage now starts at 16 MiB and grows by resource generations, with
+previous GPU addresses retained through completion. Generation-tagged frame
+markers cannot reclaim a newer ring. Vertex DEFAULT buffers grow on demand
+instead of rejecting streams larger than 16 MiB. Allocation overflow and a
+failed retention callback leave an existing resource intact.
+
+Before a draw or clear, 64 MiB of cumulative uploads, four retired descriptor
+heaps, or impending RTV/DSV exhaustion triggers submission and a checked queue
+wait. Only then are allocators, descriptors and upload rings reset. This does
+not publish or present a frame, clear surfaces, or release a guest semaphore.
+Framebuffer descriptors and programmable sample state are restored for later
+commands. The single-draw allocation itself can exceed the batch threshold;
+the next draw/clear retires it. The threshold is a batch bound, not a hard
+resident-memory budget.
+
+Run `D3D12/tests/Run-ReuseTests.ps1` for standalone SDK component checks. The MRT
+probe uses the production helper for real WARP drawing and pixel readback, with
+seven mask cases and seven independent blend cases. Two negative controls
+restore the historical behavior and must fail. The descriptor harness compiles
+the exact production reserve method against a minimal storage owner and real
+WARP heaps; it checks boundaries, 130 turnovers, retained heap ownership and
+oversized requests. The streaming probe performs 100 real upload-to-DEFAULT-to-
+readback copies across buffer growth, plus ring wrap, stale generation markers,
+overflow and retention-failure tests. The batch probe compiles production
+storage and drain methods with a minimal RSX owner; real queue copies complete
+before storage is reused under all four capacity triggers. Its sample-position
+hook is a stand-in; it does not verify MSAA state restoration or guest scheduling.
+These checks do not compile the full renderer or exercise
+RPCS3 guest integration. The surrounding RPCS3 core/build tree is not in this
+source snapshot.
+
+Texture and PSO uses now enter a deduplicated COM ownership registry for the
+recording storage slot. Queue completion gates its release. The texture cache
+tracks actual D3D12 allocation footprints (not texel estimates), touches entries
+on lookup and evicts the least recently used entries toward 512 MiB before draws.
+Eviction removes the matching page watch and stale protection records; overlapping
+surface watches retain their stronger permissions. The GPU registry owns pending
+uses independently, so eviction can drop cache ownership immediately. More than
+512 MiB of resources pinned by one batch triggers a checked capacity drain before
+the next draw/clear. These are cache/batch targets, not a hard total VRAM cap.
+
+The lifetime test compiles the production cache methods, performs real WARP
+copies submitted only after all cache ownership is evicted, and verifies their
+bytes. It also checks deduplication, COM destruction at the release boundary,
+LRU replacement/accounting, overflow, and shared-page protection removal. Its
+page callback observes permissions without invoking RPCS3's VM dispatcher.
+
+Shader compilation records disk provenance, original compile flags and source.
+If PSO creation rejects disk-backed bytecode, the pipeline owner bypasses and
+invalidates that disk entry, recompiles the same source/entry/profile/flags,
+updates the shader bytecode and retries once through the existing pipeline
+library. OOM and device removal/reset/hang do not trigger cache recovery.
+Failed recompilation preserves the existing in-memory bytecode and reports
+failure; there is no fallback guest shader substitution. Cache files now close
+before replacement on a miss.
+
+The recovery test compiles the production cache and Shader methods with an
+in-memory fs adapter, real D3DCompile and WARP. Wrong-stage DXBC passes container
+validation but is rejected by actual CreateGraphicsPipelineState; original-source
+recovery repairs it and the repaired entry subsequently hits. It checks original
+flags despite a later config change, retry bounds, OOM/device-loss/no-disk policy
+and failed recompilation. This is not validation of RPCS3 filesystem integration.
+
+FXC compilation now uses compile-only workers (1..8, processors minus one),
+with at most 192 live jobs, 16 MiB of retained source/key strings and 32 MiB of
+unclaimed compiled bytecode/diagnostics. Exact source, entry, profile, source
+name and flags deduplicate pending requests without relying on a hash. These
+limits do not bound FXC's temporary internal allocations or the renderer's
+long-lived shader cache. A saturated queue compiles on the owner synchronously.
+
+Shader::Compile probes the disk cache on the owner and enqueues a miss; VS and
+FS jobs can overlap while decompilation/preparation proceeds. build_pipeline
+calls FinishCompile on both shaders before reading their bytecode. Finalization
+and disk writes remain on the owner; workers receive owned strings and a compiler
+function only. Worker failures propagate compiler diagnostics, without replacing
+a guest shader. Teardown cancels queued work, joins active workers and supports
+creation of a fresh pool for a later renderer session.
+
+The compile-pool test uses real FXC behind deterministic synchronization gates
+to prove two simultaneous compilations, exact pending-job deduplication, separate
+job/input/output limits, release of retained results, queued cancellation,
+abandoned tickets and exception propagation. The production Shader/cache recovery
+probe also passes with deferred compilation and owner-side finalization.
+
+Format aliases now include single-sample D24S8 guest bytes sampled as ARGB8,
+using raw depth/stencil plane copies and a compute reconstruction into canonical
+RGBA8. Both typed and typeless D24 sources are supported; integer depth bits
+are not converted through float. An RGBA8/BGRA8 attachment sampled as XY16F
+is decoded into an RG32_FLOAT texture before native filtering. The conversion
+accounts for both physical byte orders and preserves the local texture remap
+contract. It is shared by pixel and vertex texture banks. No per-title HLSL
+patch or special texture-unit number is used.
+
+Each use creates a fresh immutable image, retaining source/plane resources,
+compute descriptors and PSO through the producer fence. Compute pipelines are
+cached per device/conversion. Graphics bindings are restored by the existing
+draw setup after texture uploads. XY16F conversion runs after the existing
+MSAA sample expansion; raw D24 reinterpretation explicitly requires 1x. Other
+depth formats keep their previous sampling path. Interior aliases, differing
+pitches, tiled layouts, mip chains/cubes, reverse reinterpretations and exact
+NaN payload preservation are not supplied by this port.
+
+The format-alias test uses WARP with the debug layer: typed/typeless depth and
+stencil round-trips preserve authored bytes on 17x3 padded rows; fresh snapshots
+reflect a later GPU depth/stencil clear. Both RGBA/BGRA half layouts cover finite,
+subnormal, signed-zero, infinity and NaN values. A real linear SampleLevel checks
+interpolation of decoded texels, and pipeline reuse is verified. There were no
+debug-layer errors. This does not establish guest-game alias compatibility.
+
+Indexed primitives now lower into explicit 32-bit point/line/triangle lists.
+The ps3recomp incremental strip/fan assembly resets at the actual guest restart
+value, with no truncation of a 32-bit marker for a 16-bit input. Hardware strip
+cut is disabled. Native disjoint point/line/triangle lists retain RPCS3's marker-
+skipping contract; connected and quad primitives reset incomplete tails. Loops
+close each complete segment, and quad strips use the donor's triangulation.
+Non-indexed fans/polygons/quads/quad strips/loops use the same 32-bit assembly;
+the previous 65535-element limit and shared line-loop overrun path are bypassed.
+Big-endian index decoding, short/empty primitives and expanded-view byte-size
+overflow are checked. Flat-shading/provoking-vertex parity with RSX is unverified.
+
+Polygon fill offset now sets slope-scaled bias and the donor's rounded/saturated
+integer depth bias. Raw guest float bits participate in the renderer PSO key;
+fractional values are not lost from cache identity. Non-finite slope factors are
+rejected, NaN units become zero, and disabled offset clears both fields. This
+ports the donor conversion; exact RSX depth-bias scaling, fractional-unit
+emulation and point/line offsets are not established by the component tests.
+
+The primitive probe renders a 65540-vertex expanded draw on WARP, checks that
+16-bit truncation loses that geometry, and renders a strip split by a custom
+restart value. Authored CPU index sequences cover restart, winding, quad strips,
+closed loops, 16-bit marker range, empty tails and overflow. The depth-bias probe
+renders depth-only passes into D16/D24/D32 and checks positive/negative constant
+and slope offsets, disabled offset and integer rounding/saturation/key identity.
+
+Optional spatial presentation now uses the ps3recomp FXAA and area/Catmull-Rom
+shaders directly. The native pass owns its descriptors/resources to the producer
+fence; pipelines are cached per device. FXAA copies the canonical RGBA8 frame
+before RGB-only filtering, preserving alpha. Area reduction uses intermediate
+steps when an axis would exceed the donor's 11:1 tap limit; enlargement uses
+the donor's bicubic kernel. Output dimensions can be configured independently
+of guest dimensions; the default remains the existing bilinear RGBA8 path.
+
+The optional C ABI in D3D12PostProcessAPI.h exposes
+rpcs3_core_set_d3d12_postprocess(flags,width,height): flags 1=FXAA, 2=area/bicubic;
+both dimensions zero keep guest dimensions. Invalid flags, unpaired dimensions
+or dimensions beyond the D3D12 limit return E_INVALIDARG without altering the
+current settings. Reads/writes are atomic under the presentation mutex. These
+controls take effect at the next flip and do not transfer swapchain ownership.
+The host must bind the exported function to expose these choices in its UI.
+
+The spatial probe uses WARP with the debug layer: FXAA softens an authored
+stair-step edge while preserving per-pixel alpha, flat regions remain unchanged,
+checkerboard area reduction averages pixels, bicubic enlargement preserves a
+constant color, and staged 16:1 reduction is verified. The actual C ABI setter
+is compiled/tested for validation and concurrent reads/writes. No debug-layer
+errors were reported. The full frontend/DLL export integration is not tested.
+
+SMAA 1x now runs the reference high-preset edge, blend-weight and neighborhood
+passes using the donor's embedded SMAA source and original Area/Search tables.
+Table resources and compute-independent graphics pipelines are cached per device;
+edge/weight images and descriptor tables are unique to each invocation and retained
+to the producer fence. The edge image is cleared before discard-capable edge
+detection. The neighborhood pass copies the input first and writes RGB only.
+Flag 4 selects SMAA through the existing postprocess C ABI; selecting FXAA and
+SMAA together is rejected without changing settings. Imported reference table
+headers retain their upstream copyright/permission notices.
+
+Optional final-frame sharpening adapts the donor's two-radius color kernel,
+contrast attenuation, grain suppression and neighborhood clamp. The independent
+C ABI rpcs3_core_set_d3d12_sharpening(strength) accepts finite 0..1; zero disables
+it. The existing flag/dimension setter preserves this independent setting. The
+pass follows spatial AA and preserves alpha by RGB-only writes over a copied
+snapshot. This is a spatial SDR output filter, including the composed HUD;
+it does not claim the donor's scene-only depth/near/far attenuation or FP16 HDR
+squeeze. Those depend on scene/projection inputs not supplied by this flip path.
+
+The spatial probe now executes all three real SMAA passes and checks stair-step
+smoothing, alpha preservation, clear edge/weight results on flat input, and shared
+pipeline/table reuse across calls. The sharpen probe compares GPU pixels to an
+independent CPU formula for a soft texture, verifies neighborhood bounds and
+zero-strength identity, and checks flat-input/alpha preservation. It tests the
+actual setter's finite/range validation and setting preservation. WARP debug-layer
+errors remain zero. Run only this group with Run-ReuseTests.ps1 -Targets spatial;
+the default invocation still runs every group. Test failures now print their
+exception instead of opening a Windows error-reporting dialog.
+
+HDR presentation is now explicit host opt-in through
+rpcs3_core_set_d3d12_hdr(output_space,source_transfer,white_nits). Output 1 is
+FP16 scRGB (linear BT.709, 1.0 = 80 nits); output 2 is R10G10B10A2 HDR10
+(PQ/BT.2020); output 0 restores the existing SDR RGBA8 path. The source transfer
+is sRGB=0 or linear=1, and reference white must be finite, positive, <=10000 nits.
+The host configures and checks its own swapchain/color-space support:
+DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 for scRGB and
+DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 for HDR10. The renderer does not
+change a swapchain, infer display support or install a runtime.
+
+The HDR10 pass uses the donor's BT.709->2020 matrix, PQ curve and half-10-bit-step
+dither. sRGB sources are decoded before encoding. An explicitly linear HDR source
+bypasses intermediate RGBA8 output, preserving negative scRGB values and values
+above 1.0. SDR-only AA/scaling/sharpening filters cannot be enabled on that native
+linear path; setters validate the combined settings atomically and reject such
+combinations. On an sRGB source, optional SDR filters run before HDR encoding.
+This supplies output encoding, not inferred scene HDR, inverse tone mapping,
+per-title float-target promotion or a claim of extra detail in an SDR frame.
+
+rpcs3_core_acquire_d3d12_frame_ex returns an owning texture reference and a
+32-byte versioned frame descriptor (size, color-space ID, DXGI format, dimensions,
+reference white and serial) from one publication snapshot. Configuration changes
+cannot relabel an older frame. Hosts retain both texture and SRV to their own
+fence, as with legacy acquisition. HDR is off by default; legacy acquisition
+remains unchanged, and HDR-aware hosts must opt into the new contract.
+
+The WARP HDR probe checks linear highlights above 1, negative values, sRGB decode,
+200-nit reference white, scRGB output and PQ/BT.2020 values against CPU equations,
+including dither/10-bit quantization tolerance. It checks atomically acquired
+format/color/serial metadata, COM ownership after frame replacement, invalid
+settings and SDR-filter conflicts. The spatial tests still pass. Debug-layer
+errors are zero; no HDR monitor, installed frontend or Xbox output was tested.
+
+The temporal donor requires scene selection, camera matrices reconstructed from
+c0-c3, previous per-object transforms, depth, jitter and persistent histories;
+TAA/FSR/DLSS share those inputs. The renderer now has camera/object-motion
+foundations and an experimental live subset, but has not completed or verified
+all of those contracts. The donor's DLSS/Streamline paths additionally load external
+bridge/model DLLs and own desktop presentation integration. These are outstanding
+applicability/integration work, not completed temporal features.
+
+Remaining work: temporal feature contracts/applicability, final core link
+and cumulative validation. Existing PSO,
+shader disk cache and DRED integration must be reconciled rather than duplicated.
+
+
+## Integrated translation-unit probe (2026-12-06)
+
+Probe-RendererCompile.ps1 -ReferenceRoot <full-rpcs3-checkout> -Partition App
+snapshots the CURRENT local RSX tree into a content-addressed overlay, compiles
+all 17 active D3D12 translation units with actual RPCS3 headers and
+WINAPI_FAMILY_APP, then creates renderer-validation.lib. D3D12Overlay.cpp remains
+the deliberately excluded retired desktop overlay. The neighboring rpcs3-xbox
+checkout supplies only missing surrounding headers; its RSX implementations are
+not substituted for this tree. Desktop compilation also passed during diagnosis.
+
+The compile exposed and corrected display-dimension endian conversions, a
+missing alignment include, DRED logger syntax and inherited pipeline-library/
+shader-cache compile errors. Cache reconciliation also corrected manifest append
+flags, idle-writer notification, detached worker lifetime, serialization locking,
+rejected-blob accounting, lazy blob lifetime and FXC read-ahead's fxc/ path.
+The pipeline_library regression compiles the entire production cache body with
+a native Win32 file adapter and runs it against the WARP pipeline library. It
+passes native Load/Store/Serialize, four-record manifest append/reload, idle
+writer flush, invalid driver-blob recovery, prebuild cancellation and repeated
+joined shutdown/reinitialization. Filesystem adapters and renderer-owner callers
+remain outside this probe; no full-core shutdown behavior is claimed.
+
+This is stronger than extracted-method probes: the full renderer source units
+compile without replacing their methods with stubs. The resulting static archive
+is not a final core DLL link and does not resolve all emulator implementations.
+No guest, AppContainer or Xbox behavior is proved. The reference checkout has
+RSX/core differences; full-core compatibility remains unestablished. Results and
+source hashes are under tests/build/renderer-probe/<hash>/App/result.json and
+its source-manifest.json. This is a remaining final integration gate, not a
+claim that all goal requirements or temporal features are finished.
+
+
+## Temporal scene contracts (2026-12-06)
+
+D3D12TemporalCamera.h ports the donor's perspective-camera reconstruction and
+pivoted clip-matrix inverse. D3D12TemporalScene.h ports its conservative CPU scene
+selection policy: last display-copy dependency, largest sampled offscreen target,
+at least quarter display area, RGBA8/FP16, 16 depth-tested draws, last written
+depth surface and last matching opaque camera. The records require resource
+incarnation IDs; guest addresses alone do not establish identity. Headers retain
+the donor MIT attribution. The camera routine additionally rejects non-finite
+inputs, zero viewport depth scale and non-finite outputs, and commits output only
+on success. No camera is invented for orthographic or unrecognized programs.
+
+Run-ReuseTests.ps1 -Targets temporal_scene passes independently authored P*V
+matrices for rotated/translated cameras, lens shifts, finite/infinite far planes
+and viewport depth transforms. It checks world-position reconstruction and depth
+against the original projected points, invalid inputs, scene/copy/depth choice,
+HUD exclusion, missing-camera rejection and cleared failure output.
+
+These are tested temporal prerequisites, not live TAA. Optional renderer
+draw/resource recording is now connected as described below. Shader semantic
+applicability, jitter, image-history buffers and temporal resolve remain
+outstanding; the live object-motion subset is described below. No temporal API is exposed.
+The next integration must retain exact GPU resources and draw constants through
+their submission, handle frame discontinuities, and avoid treating the donor's
+c0-c3 convention as a universal RSX shader rule.
+
+
+### Live draw-record capture foundation
+
+Set process environment RPCS3_D3D12_SCENE_CAPTURE=1 before renderer creation to
+opt into CPU-only scene diagnostics (default off). Each submitted draw records
+the actual bound colour/depth resources, depth/blend/write-mask state, fragment
+surface dependencies before snapshot/alias conversion, and c0-c3 read by guest
+register IDs rather than the shader's compact upload order. Camera constants are
+16-byte aligned for the RSX SIMD upload helper. A candidate matrix is still not
+proof that the shader uses those registers as a camera.
+
+Scene resources are held by owning COM references until the CPU records are
+consumed at the next flip, so an invalidated/replaced resource's pointer cannot
+be reused as the same identity during selection. Command storage independently
+retains GPU uses through fences; the diagnostic references do not replace it.
+A frame is bounded to 16,384 draws, 128 resources and 512 MiB of allocation
+footprints. Exceeding a bound marks the whole frame incomplete; it does not
+silently use its prefix. MRT draws currently mark capture incomplete until their
+scene-output contract is integrated. Skipped flips reset capture, and missing
+or CPU-backed display surfaces cannot accidentally inherit a prior selection.
+This diagnostic capture is not the completed generic temporal draw contract.
+
+At flip the renderer logs status, incomplete flag, draw/resource counts and
+selected scene/camera draw indices, then releases the CPU capture. No GPU pass,
+jitter, game constants or image is changed. The WARP temporal_scene probe now
+also verifies real resource pinning after the caller releases its reference,
+per-draw records, complete selection, reset, and whole-frame rejection at draw
+and resource limits. The 17 renderer translation units compile in App partition
+with the hooks connected; no guest temporal behavior has been verified.
+
+
+### Previous-object constant history foundation
+
+D3D12MotionHistory.h adapts the donor's previous-mesh/range lookup, nearest
+placement choice and duplicate-claim guard. Draws can change their range split:
+the preceding old first-index boundary chooses a bank; first/count are excluded
+from mesh identity. Identity is compared exactly after sorting rather than relying
+on hash equality. Candidate placements still use the donor c8-c10.w convention,
+which requires shader-specific applicability before GPU velocity can be trusted.
+
+The optional scene-capture path now records full, immutable CPU snapshots of the
+468 guest vertex float4s, viewport depth scale/offset and branch bits before shader
+constant relocation. Equal banks are shared, with hash collisions checked against
+all register bits and metadata. Current and previous scene snapshots are bounded
+to 4,096 banks and 16,384 candidate draws each. A bound violation rejects the
+history rather than passing a prefix. The previous scene survives copy-only
+batches; skipped/incomplete frames and rejected scenes clear temporal continuity.
+Matching results own their prior constants independently of a history reset.
+
+The live identity includes current shader IDs, primitive/draw command, vertex
+base values, target/depth guest addresses, index format/address/location, all
+enabled vertex array formats/addresses/strides/frequencies and texture 0/1
+address/format/dimensions/pitch. Inline/immediate and blended draws currently
+remain outside this diagnostic candidate stream; the donor's alpha-blend velocity
+shader contract is not ported. Matching equal state does not prove dynamic guest
+vertex contents stayed unchanged.
+
+Run-ReuseTests.ps1 -Targets motion_history passes split-range, duplicate-instance,
+nearest-placement, distance guard, supplied camera step, immutable bank/dedup,
+copy-only retention, discontinuity, capacity and invalid-input cases. The actual
+renderer records feed this history. Flip logs now use the camera-step estimator and cut/rate guards described below.
+Motion shader twins and GPU velocity buffers are now connected experimentally
+as described below; jitter/image-history resolve remain outstanding;
+these diagnostics do not alter the game image or establish temporal AA quality.
+
+
+### Camera step, cuts and clip reprojection
+
+D3D12MotionCamera.h adapts the donor cut/reach functions and the previous-clip
+transform. The CPU history estimates placement translation using the upper median
+on each axis from up to 1,024 accepted opaque correspondences. The last valid
+single-frame estimate predicts the next match search. Pairing reach follows scene
+time with the donor 60 Hz slack and 5..10-unit clamp. The cut policy uses a
+25-degree/2-unit baseline, widens at slower rates only for a continuing move,
+and resets prediction on cuts, absent measurements or copy-only gaps. The first
+recorded draw supplies the monotonic timestamp; no timer is guessed from Present.
+
+The selected scene now retains the actual viewport-depth constants alongside its
+camera result. A validated matrix feeds the camera tracker without reconstructing
+it with a fabricated viewport. The previous-clip transform is previous camera times
+translation times inverse current camera, with finite output checks. Timestamp
+reversal, non-finite measurements and invalid cameras invalidate continuity. A
+copy-only gap cannot promote several frames' displacement to a next-frame step.
+
+The renderer's optional capture now feeds the estimator, pairing reach and camera
+tracker and logs measured/cut/widened/reprojection flags. It still performs no GPU
+velocity or temporal image pass. The camera-relative c8-c10.w convention remains
+a program-specific applicability requirement, and forward-vector cut detection
+is the donor policy rather than proof that every camera discontinuity is caught.
+
+Run-ReuseTests.ps1 -Targets motion_history,motion_camera,temporal_scene passes
+the imported donor cut/reach regression cases, projected-world-point validation
+of the clip reprojection, median/ownership tests, gap/prediction handling,
+cut/reseed, clock reversal and invalid inputs. These are CPU/component tests;
+no guest, actual camera capture or temporal image quality has been verified.
+
+
+### Dual-position shader variants and native velocity probe
+
+D3D12MotionShader.h adapts the donor's dual vertex execution and colour-plus-
+velocity policy to the CURRENT renderer's generated HLSL, root bindings and
+constant relocation. It creates guarded variants of the canonical generated
+sources, runs the vertex body with current and previous banks, preserves prior
+branch bits and scale/offset matrix, and passes both clip positions to the
+fragment stage. Fragment execution retains original colour/depth/discard logic
+and adds current-minus-previous UV velocity (Y down) to target 1. Non-finite
+velocity or invalid clip W gives zero velocity. The alpha-blended variant uses
+the donor half-alpha coverage rule, and its live standard-alpha blend/PSO contract is now wired as described below.
+
+Both banks use the existing b1 root CBV: each is 8 KiB, retains the 468-register
+and branch-bit offsets, and uses reserved tail space for the previous viewport
+matrix. pack_motion_constants uses the original shader relocation IDs for BOTH
+banks, or the full bank for indexed constants. The CPU object history now also
+retains and deduplicates the exact prior scale/offset matrix.
+
+When optional scene capture is enabled, the renderer lazily builds/compiles
+variants from actual current shader sources through its normal shader cache and
+compiler pool. They retain the original constant/texture metadata and remain
+separate from the ordinary shaders and PSOs. The diagnostic variant cache is
+bounded to 256 attempted shaders and 64 MiB of retained source/DXBC (not FXC's
+transient allocations). Unsupported or failed variants do not replace a draw.
+Vertex-texture history, multi-colour guest fragment outputs and altered source
+shapes still require separate integration and are rejected by this builder.
+With the separate object-motion opt-in described below, the renderer now binds
+supported motion PSOs and records velocity with the original draw. It does not
+replay guest colour/depth or apply jitter/temporal resolve.
+
+Run-ReuseTests.ps1 -Targets motion_shader passes real FXC compilation/reflection
+of both variants and a WARP draw/readback with independently authored synthetic
+vertex/fragment bodies. The draw exercises prior branch bits, dynamic constant
+selection, loop/conditional execution, compact register IDs, previous viewport
+translation, exact colour/alpha preservation and UV velocity against CPU values.
+Reflection confirms previous bank/branch/matrix offsets. It also checks full-bank
+packing, bad IDs, unsupported/idempotent source rejection and identifier-aware
+rewrites. This does not execute an actual decompiled guest program or prove
+shader applicability for any game; the optional live variant path needs that
+runtime evidence as well as the remaining temporal GPU integration.
+
+
+### GPU velocity targets and camera fill
+
+D3D12MotionTargets.h adapts the donor RG16F target, 4096 unset marker and
+far-camera reprojection into native D3D12 resources. Each scene/frame gets fresh
+raw/output textures and descriptor heaps. Creation records no commands; the
+caller pins the complete owner before begin clears the raw target or resolve
+records any GPU use. Explicit begin/write/seal rules prevent accidental reuse
+of a resolved frame. The source scene resource is owned to preserve identity.
+The two new allocation footprints are capped at 256 MiB before allocation.
+
+resolve_motion_targets preserves object-written vectors and fills only unset
+pixels with the previous-clip camera transform. Missing/invalid camera data,
+non-positive previous W, non-finite/half-overflow vectors and camera cuts remain
+unset; a cut invalidates object vectors too. These are invalid-history markers,
+not fabricated stationary motion. Pipeline/root owners travel with each frame
+so cache/device replacement cannot free in-flight objects.
+
+The optional live scene-capture path now allocates/clears/resolves these targets
+for a selected, single-sample scene and retains them in producer command storage
+through its fence. It resets/restores sample positions around the fullscreen
+pass. A resource lookup returns an owning reference from captured incarnation
+IDs. Failure is latched/logged for that renderer; unsupported MSAA attachments
+remain pending integration. Source colour/depth are not modified by these passes.
+
+The scene-capture flag alone still generates camera-only diagnostic motion.
+The separate experimental OBJECT_MOTION flag now binds supported object twins
+and validates their per-pixel claims, as described below. Camera-only diagnostics
+are not treated as complete object velocity. Neither mode currently feeds
+TAA/FSR/DLSS. Remaining unsupported draw contracts are listed in the live-object
+section rather than silently treated as camera-only motion.
+
+Run-ReuseTests.ps1 -Targets motion_targets,temporal_scene passes WARP readback on
+17x3 padded surfaces. The authored GPU test writes a known object rectangle and
+checks that it survives while unset pixels match independent per-pixel CPU camera
+reprojection. It separately checks no-camera, cut, NaN and behind-plane rejection,
+fresh frame ownership, pinned source, lifecycle guards and captured resource
+lookup. The D3D12 debug layer is enabled and reports zero errors. This does not
+prove live object velocity or guest temporal image quality.
+
+
+### Viewport-correct camera reprojection
+
+The camera tracker now composes the actual CURRENT renderer scale/offset matrix
+on both sides of the guest camera reprojection. Its image-space transform is
+A_previous * P_previous * T(step) * inverse(A_current * P_current), where A is
+exactly the CPU matrix passed to HLSL mul(clip,scaleOffsetMat). This matters for
+Y inversion, viewport subrects and changing depth scale/offset. Forward-vector
+cut detection continues to use guest camera orientation, not the viewport.
+
+camera_constants now owns the full viewport matrix. The live CPU capture fills
+it from the same scale/offset bytes stored with the object's immutable bank;
+scene selection preserves that complete record. Non-finite or singular viewport
+transforms invalidate camera continuity rather than producing a usable matrix.
+The initial identity default is only for explicit CPU callers/fixtures; live
+renderer capture always supplies the real matrix.
+
+motion_camera tests independently project world points through different guest
+cameras and both viewports, then compare reprojection at several depths. They
+cover XY/Z scale/offset, Y flip and translation/rotation. motion_targets also
+feeds the actual tracker matrix to a WARP velocity pass and compares per-pixel
+readback against independent analytic viewport equations, with zero debug-layer
+errors. Temporal scene/history and native target regressions pass. This fixes
+camera-field coordinates; live object-vector binding and temporal resolve remain
+outstanding.
+
+
+## Live object motion draw integration (experimental)
+
+RPCS3_D3D12_OBJECT_MOTION=1 (set before renderer creation) enables scene capture
+and the first live object-velocity path. It is off by default. For supported
+single-target, single-sample, opaque full-RGB draws, the renderer binds a twin
+PSO and both constant banks BEFORE the existing single Draw call. There is no
+second execution of guest colour blending, depth writes or stencil operations.
+D3D12Traits::describe_pipeline is shared with ordinary PSO construction, and
+motion_pipeline_desc preserves its root, colour slot 0, raster/depth/stencil,
+sample mask and topology while adding the motion attachment. Shader-cache
+recovery and disk PSO persistence also apply to the variants.
+
+The live lookup uses the same nearest/range algorithm as the final frame match.
+A provisional lookup does not settle claims from draws that have not arrived.
+Each pixel therefore carries the candidate ID in a temporary RGBA32F attachment;
+the final RG16F field reads an immutable CPU-resolved validity table. A later,
+closer claimant can invalidate the earlier claimant's pixels without replaying
+guest colour or depth. Unmatched objects still stamp their IDs and are rejected
+per pixel. Invalid object clip positions retain the unset marker; camera fill
+is applied only to unwritten background, not to rejected object pixels. Claim
+IDs are checked before reading the GPU table, and invalid/out-of-range IDs reject
+history rather than reading beyond that upload.
+
+Per-frame target sets are pinned BEFORE clears/draws, retain their scene
+incarnation, survive command-capacity drains and are submitted with normal frame
+storage ownership. They are bounded to 8 target sets and 256 MiB of combined raw/
+output texture allocation footprints (claim uploads are additional small owned
+buffers). The motion-PSO cache pins both original and variant PSOs, bounded to
+256 entries. Expanded 16 KiB constant views occupy the current draw's fresh CBV
+slot, so earlier draws' descriptors are not rewritten. Native frame history stays
+separate from the ordinary cached guest shaders/PSOs.
+
+Unsupported colour-writing draws or later colour clears mark that target's
+motion incomplete. Such a target is not published as usable object motion.
+MSAA, guest MRT, other blend modes/logic-op output, partial RGB writes, inline/immediate
+vertices and vertex-texture history still require integration. Program-specific
+camera/placement conventions and dynamic guest vertex contents also remain
+applicability concerns. This is an intermediate implementation, not completion
+of the full port. The simpler scene-capture flag alone retains camera-only
+GPU diagnostics. Neither mode currently alters the presented frame or feeds
+TAA/FSR/DLSS; jitter, temporal image histories and resolve remain outstanding.
+
+Component evidence: motion_shader executes the actual descriptor policy on WARP,
+preserves colour/alpha, reads back expected velocity and exact draw ID, and
+checks depth under LESS with one colour-plus-motion pass. It verifies copied
+raster/depth/stencil descriptors and rejects unsupported blend/MRT/MSAA policies.
+motion_targets checks accepted/rejected tagged rectangles and out-of-range IDs
+with GPU readback and zero debug-layer errors. motion_history checks provisional
+lookup and final duplicate rejection. Actual RPCS3 guest execution, game image
+quality, AppContainer and Xbox behaviour remain unverified.
+
+
+### Standard-alpha object velocity
+
+The live object-motion path now also accepts the donor standard source-alpha,
+one-minus-source-alpha, ADD RGB blend. Slot 0 retains ALL original guest blend
+state, including its separate alpha equation. Slot 1 uses a distinct alpha-coverage
+fragment twin and binary selection at source alpha >= 0.5: both the velocity and
+its draw ID are taken whole or preserved whole. Fractional draw IDs are never
+created by blending. Alpha variants use a separate shader-cache key and the
+ordinary PSO's identity still distinguishes its blend/raster/depth state.
+The fragment builder locates the actual SV_TARGET0 output, rather than assuming
+its guest output register is always ocol0.
+
+Blended candidates have a distinct mesh-identity domain, retain prior constants,
+and participate in final GPU claim validation. They do not contribute to the
+camera-step median or to the minimum 16 opaque draws that establish a scene.
+Frames containing only blended candidates retain the prior complete scene and
+mark a camera gap instead of replacing its baseline. Other RGB blend equations
+(additive, multiply, etc.) remain unsupported for object velocity and invalidate
+the affected target's temporal completeness; they continue rendering ordinarily.
+
+motion_shader's native WARP regression now reads colour, alpha, velocity, exact
+integer-valued draw IDs and depth for alpha .4, .5 and .8. It verifies the actual
+slot-0 equation and the binary motion/ID selection around the threshold under
+LESS depth testing, and compiles a renamed target-0 output. The debug layer reports
+zero errors. motion_history separately checks exclusion of numerous blended
+matches from the camera median and refusal to establish a scene from alpha
+cards alone. These component results do not establish guest image quality or
+complete the remaining temporal feature contracts.
+
+
+## Native TAA history and three-pass resolve foundation
+
+D3D12TemporalAA.h adapts the donor rsxc_taa.inc shader into native immutable
+D3D12 frame owners: motion/depth-tag preparation, YCoCg Catmull-Rom history
+resolve with neighbourhood variance clipping/disocclusion rejection, and RCAS
+output. The original shader is attributed in postprocess/rsx_taa.h. The new strict
+velocity flag preserves rejected object-motion markers instead of replacing them
+with camera motion, and non-finite/out-of-range depth rejects history.
+
+Each recorded frame owns source/depth/velocity/history references, fresh motion,
+history and output textures, descriptor heaps and pipeline/root references.
+Creation records no commands; callers retain the owner before recording. Output
+begins with a copy of source RGBA, and the output shader writes RGB only, so alpha
+is preserved exactly. No ping-pong surface is overwritten while a prior GPU frame
+may still read it. New texture allocation footprints are bounded to 256 MiB.
+History publication retains just the preceding history texture, not an unbounded
+chain of frame owners, and must happen after actual producer queue submission.
+
+The history contract checks device, scene identity, epoch, consecutive sequence,
+dimensions, source format and camera validity. Gaps/cuts/config changes cannot
+silently follow an unrelated image. Inputs must be immutable single-sample 2D
+textures in pixel-shader-resource state: RGBA8 or signed-HDR RGBA16F colour,
+R32_FLOAT depth and RG16F velocity. The depth convention currently requires a
+positive view-depth numerator; reverse-depth support remains pending. The original donor FP16 squeeze was positive-only; the signed HDR adaptation
+described below now preserves negative RGB. Reverse-depth support remains an
+explicit integration requirement.
+
+Run-ReuseTests.ps1 -Targets temporal_aa executes eight 17x3 WARP frames with real
+padded readback. It checks history blending against independent grayscale CPU
+weights, depth disocclusion, rejected object motion, cuts, invalid depth, RCAS
+against a CPU scalar case, positive FP16 HDR and exact RGBA8/FP16 alpha retention.
+It also checks history continuity/format/size/epoch guards and repeated-recording
+rejection. The debug layer reports zero errors. The header is compiled with the
+renderer translation units, but the passes are NOT yet invoked by guest draws.
+
+The remaining live gate is the donor's split timing: after scene/post processing,
+before HUD. This streaming renderer learns its last display-copy dependency at
+flip, after those draws executed; filtering the displayed frame then would also
+filter HUD. A valid draw-order/split contract, matching depth snapshot, scene-only
+jitter and history publication must be connected before exposing live TAA.
+This component work does not substitute a post-HUD filter for the requested
+full temporal integration; FSR/DLSS and the original goal remain unfinished.
+
+
+## Temporal jitter planning and native vertex execution
+
+D3D12TemporalJitter.h adapts the donor Halton(2,3) phase sequence (default 8,
+configurable 2..64), valid-scene-only advancement and repeated-flip hold policy.
+It produces pixel offsets and the corresponding D3D clip displacement. Its CPU
+plan checks the selected scene/depth target, c0-c3 reads, validated perspective
+shape within the donor tolerance and the full viewport. Physical constant banks
+shared with ineligible consumers are excluded; deduplicated CPU banks are not
+misidentified as physical GPU bank addresses. Plans are bounded to 16,384 draws.
+The native plan requires known viewport metadata rather than assuming an absent
+viewport describes the whole scene.
+
+The motion vertex twin now accepts an explicit clip-jitter pair in unused current
+bank tail space. Current/previous temporal positions remain unjittered, and only
+the raster SV_Position receives jitter times clip W. A zero-offset branch leaves
+non-finite W untouched instead of creating 0*infinity NaNs. pack_motion_constants
+validates explicit jitter, preserves both immutable guest banks and defaults to
+zero, so existing live object-motion draws are still NOT jittered.
+
+temporal_jitter checks independently authored first-eight Halton points, phase
+wrap/hold/gap/reset/configuration, pixel-to-clip conversion, scene/depth/camera/
+program/viewport eligibility, shared-bank exclusion and capacity/invalid-input
+handling. motion_shader additionally captures real WARP VS outputs through
+stream output: three raster positions move by the requested offset while both
+temporal positions stay unchanged. It also checks the zero-offset/infinite-W
+case and reports zero debug-layer errors. Existing colour/alpha/ID/depth tests
+still pass with zero jitter.
+
+This is the tested jitter contract, not live TAA activation. The renderer still
+needs a complete pre-HUD split/submission contract and matching depth snapshots.
+The donor plans jitter over a complete recorded batch; this renderer may submit
+mid-frame for capacity, guest synchronization or readback. Jitter must not patch
+an already submitted bank or affect only a suffix of a scene. The remaining live
+integration must track those submission boundaries and place temporal work before
+the display-copy/HUD draws, preserving guest synchronization semantics. Applying
+jitter speculatively to every perspective draw is not implemented as a shortcut.
+
+
+## Command-list boundaries and temporal insertion foundation
+
+D3D12CommandSegments.h now owns ordered closed prefixes and their allocators.
+A split allocates a fresh allocator/list before closing the existing recording,
+then retains that prefix rather than resetting away unsubmitted commands. The
+storage wrapper initializes the continuation's descriptor heaps; a live caller
+must restore its other graphics state before recording continuation draws.
+Up to 64 boundaries are retained per storage/fence interval. Capacity/duplicate
+boundary refusal leaves the current list recording. Pending work cannot be
+silently cleared by reset; retired owners survive until a completed fence.
+The owner is noncopyable, and aliased insertion/tail/prefix lists are rejected.
+
+Submission can place one closed temporal list AFTER a named prefix and BEFORE
+its following guest-copy/HUD commands. The complete prefix/insertion/tail batch
+uses one ExecuteCommandLists call, preserving its resource-decay boundary as
+well as command order. Missing boundaries reject insertion before submission.
+No scene/HUD split heuristic has been enabled yet; this is the tested command
+mechanism needed to implement the donor's before-HUD timing.
+
+Renderer label release, semaphore acquire, capacity drain, debug submission and
+flip now route through resource_storage::execute. Both frame slots report actual
+submission epochs to the render-thread owner, without resetting that epoch at a
+capacity drain. Readback accepts an optional submission callback; the renderer
+uses it to submit pending prefixes and its closed readback tail in ONE call,
+then waits for its existing fence. Thus readback does not skip prior geometry or
+introduce a separate implicit resource-decay boundary. Standalone readback keeps
+its existing direct-queue default. The scaling-pass initialization upload is a
+separate pre-frame submission and does not participate in scene epochs.
+
+command_segments runs real WARP commands verifying prefix/insertion/tail values,
+missing/duplicate/aliased boundary rejection, retained owners, 64-boundary refusal,
+early-prefix ordering and the actual readback callback. It records explicit
+buffer COMMON handling when testing separate Execute calls. The debug layer
+reports zero errors. The batch harness compiles the actual production storage/
+drain methods and checks split-prefix submission, completed retirement/reset,
+GPU copy results and submission epochs for every capacity trigger.
+
+Live temporal work remains pending after the boundary capture below: preparing
+matching immutable depth,
+patching only unsubmitted eligible jitter banks, inserting TAA there and
+publishing history only after queue submission. The new command mechanism does
+not by itself prove that scene/HUD timing is correct for any guest game.
+
+
+## Streaming display-copy boundary capture
+
+RPCS3_D3D12_TAA_CAPTURE=1 enables the experimental object-motion prerequisites
+and records candidate display-copy boundaries. It does NOT enable TAA or jitter.
+The hook runs after texture/vertex preparation and before the copy draw's root,
+constant and draw bindings. A prospective scene selection temporarily appends
+that copy record, validates its existing scene/depth/camera dependency, then
+removes it; the actual copy later occupies the same draw-record index.
+
+A successful boundary closes the prefix and continues on a fresh command list.
+The hook restores the uploaded index-buffer view, constant blend factor and
+sample positions; the ordinary draw path then binds root tables, pipeline,
+render/depth targets, stencil ref, viewport and topology. Boundary metadata owns
+the display/scene/depth resource incarnations and records their tracked states,
+motion-candidate count and submission epoch. At flip, selection requires the
+same final copy index, resources, an unsubmitted prefix and an unchanged epoch.
+Already submitted geometry cannot be jitter-patched as only a suffix of a scene.
+
+Skipped flips may leave ordinary GPU work unsubmitted. Such a prefix explicitly
+taints temporal capture until a real flip submits it; a reset CPU draw index
+cannot accidentally select that older prefix. The diagnostic hook now inserts
+the immutable depth snapshot described below. Prefix-local motion preparation,
+unsubmitted-bank jitter patching, temporal colour resolve/copyback and post-submit
+history publication remain outstanding live integration.
+
+Motion target allocations are now registered in the command-storage reference
+budget on each use, including reuse after capacity drains. This accounts for
+both raw and output textures across skipped flips, so those owners cannot grow
+unnoticed merely because their per-frame map was cleared. The normal completed
+capacity-drain path retires the GPU uses before reclaiming storage.
+
+Evidence: temporal_scene tests prospective selection without retained temporary
+records. command_segments tests the selected final boundary/resource/epoch guards,
+submitted-prefix rejection and skipped-prefix taint. temporal_split_draw executes
+an indexed WARP draw with constant RGB blend across a fresh list and verifies
+original RGBA output with zero debug-layer errors. The production storage/drain
+harness additionally exercises the GPU-reference budget with a synthetic byte
+counter, without claiming a 512 MiB physical allocation. These are component
+checks and renderer compilation evidence, not a guest scene/HUD timing proof.
+
+
+## Immutable depth snapshots at the selected copy boundary
+
+D3D12TemporalDepth.h now provides command-free snapshot creation and explicit
+recording. It copies the source depth/stencil resource into a compatible typeless
+resource with shader reads allowed, then samples its depth plane into R32_FLOAT.
+This handles typed originals and DENY_SHADER_RESOURCE without creating an invalid
+SRV on the original or copying UNORM depth bytes as R32 float bits. Source state
+is restored, and original depth/stencil data are never written by the pass.
+The copy retains depth/stencil resource flags where required but removes DENY;
+new copy/output allocation footprints are bounded to 256 MiB per snapshot.
+
+The TAA_CAPTURE diagnostic now creates a separate closed command list for this
+snapshot and submits it at the selected recorded boundary, before the guest copy
+and later depth/HUD work. The insertion owns its allocator/list through the same
+producer fence, and command storage retains the full depth-pass owner and counts
+its texture footprints. Failed/unsupported snapshots leave the ordinary frame
+submission in place and latch a diagnostic failure. No jitter or temporal colour
+resolve is enabled by this diagnostic mode yet.
+
+temporal_depth verifies 26 immutable 17x3 snapshots: typed and typeless D16, D24,
+D32 and D32S8; typed originals denying SRV access; restored DEPTH_WRITE and
+GENERIC_READ states; unchanged repeated snapshots; later clears; replacement of
+the pipeline cache; and padded R32 readback. An actual prefix/insertion/tail test
+clears depth to .25 before the boundary and .75 afterwards, proving the inserted
+snapshot sees .25 while the continuation sees .75. The debug layer reports zero
+errors. temporal_aa now also consumes these snapshots from denied-SRV D32 inputs
+for its history/depth-rejection/HDR/alpha tests, retaining the NaN raw-depth case
+separately.
+
+Remaining integration includes patching only eligible unsubmitted jitter banks,
+temporal colour resolve/copyback
+at the same boundary, and post-submit history publication. Captured resource
+states and draw-order heuristics still require guest runtime validation; native
+component tests and translation-unit compilation do not establish game quality.
+
+
+## Prefix-local motion capture at the selected copy
+
+Motion correspondence, duplicate claim resolution, opaque scene threshold and
+camera median now accept an explicit recorded-draw prefix. TAA_CAPTURE freezes
+that prefix at the selected copy; draws after it cannot steal an earlier claim
+or enter the next scene history. The ordinary non-split diagnostic keeps its
+whole-frame behavior. Invalid prefix lengths are rejected; an empty prefix is
+valid and cannot establish a scene. Overflow still invalidates the entire batch.
+
+The boundary pins the raw motion resource that actually existed at that point.
+A field first created later is ineligible even if it uses the same scene colour
+resource. A fresh motion snapshot owns its source raw resource and destination
+textures; recording copies raw RGBA32F (including draw IDs) and restores the
+source to RENDER_TARGET for the continuation. Resolution of the snapshot uses
+only prefix claims and the prefix camera, producing immutable RG16F output on
+the same insertion list as the depth snapshot. The original field can still be
+written and resolved later. Both allocation footprints and full pass owners are
+retained in command storage before recording their first GPU use.
+
+Evidence: motion_history tests a closer post-copy duplicate that wins only the
+whole-frame claim, the prefix camera estimate, empty/out-of-range bounds,
+exclusion of suffix objects from next history, and a suffix unable to complete
+a 15-draw scene. motion_targets executes actual prefix/insertion/continuation
+lists in one queue submission: the snapshot preserves (.125,-.25) while a later
+source overwrite resolves to (.5,.75), with zero debug-layer errors. Existing
+camera, command segment, depth snapshot and TAA component tests also pass.
+This remains diagnostic capture; no guest colour resolve or jitter is enabled.
+
+
+## Opt-in temporal colour resolution at the scene copy
+
+RPCS3_D3D12_TAA=1 now enables the existing split capture and object-motion path,
+then runs temporal colour resolution on the insertion list before the selected
+guest copy. RPCS3_D3D12_TAA_CAPTURE=1 alone remains diagnostic and does not change
+scene colour. Both are off by default. Eligible complete scene prefixes now use raster jitter
+as described below; incomplete jitter coverage retains unjittered accumulation.
+
+The command-free taa_scene_pass factory allocates an immutable colour input and
+three temporal textures with a combined 256 MiB budget. It validates device
+ownership and retains the original scene resource. Recording snapshots the
+pre-copy colour, runs motion/depth tagging, temporal resolve and RCAS, then copies
+the result back to the scene and restores its captured resource state. The full
+input RGBA copy plus RGB-only output pass preserves original alpha. Later guest
+writes cannot alter this pass's input, history or output texture. Storage pins
+the complete owner and accounts for all new textures before first recording.
+
+History is published only after the actual queue submission including the
+insertion. It requires consecutive capture sequence, same pinned scene resource
+incarnation/device/size/format and valid camera reprojection. A missing or failed
+eligible pass forgets history, including skipped/submitted/tainted prefixes. The
+last committed scene resource remains owned to prevent pointer identity reuse.
+Snapshots and temporal pipeline owners live through the producing fence.
+
+Evidence: temporal_aa now exercises scene snapshot/copyback on all eight native
+frames, including history blend, depth rejection, invalid velocity, cuts, RCAS,
+positive HDR and exact alpha. It separately reads back guest output and retained
+input; output matches the resolved texture byte-for-byte and input matches the
+original uploaded RGBA8. The history-blending frame executes on an actual
+prefix/insertion/continuation submission, including restoration of GENERIC_READ.
+Component tests do not establish guest scene selection or game image quality.
+Remaining live work includes wider jitter coverage and game validation;
+full core linking is still unavailable in this RSX-only checkout.
+
+
+## Transactional raster jitter and jitter-aware reprojection
+
+TAA now records physical upload-bank incarnations alongside each draw's target,
+depth, program constants and actual viewport. A selected copy freezes these
+records. The planner requires complete coverage: every relevant scene colour or
+matching depth-only draw must be eligible, not merely some of the opaque draws.
+Unknown viewport/camera/program, shared scene/non-scene banks, absent twin banks,
+MRT, overflow, prior submission or tainted prefixes prevent jitter. Compatible single-sample depth-only prepasses now use the dedicated raster-only
+VS described below. Unsupported prepasses still prevent jitter; TAA can still
+accumulate with zero current jitter when coverage is incomplete.
+
+For complete prefixes, the existing eight-sample Halton sequence supplies clip
+jitter to fresh per-draw twin CBVs. D3D12TemporalJitterUpload.h validates the whole
+batch's device, upload heap, alignment, allocation size, non-overlapping banks,
+finite offsets and unchanged submission epoch before mapping or writing. All
+maps must succeed before any patch. The transaction retains the actual upload
+resources rather than a mutable stream's latest generation. It changes only the
+two raster-jitter floats after command recording; both guest constant banks and
+both temporal clip outputs remain unchanged. Mappings stay owned until queue
+submission. Abandonment restores the original bytes without another fallible
+Map; successful submission finalizes the writes. No submitted bank is patched.
+
+Temporal AA receives current and last committed clip samples. Camera depth
+reprojection removes current clip jitter before its transform and adds previous
+jitter to history UV. Object motion remains unjittered and receives exactly the
+previous-minus-current jitter UV offset. Far-camera motion removes current
+jitter before evaluating its unjittered background vector. Missing/failed passes
+reset sequence/history; successful submission commits the sample with history.
+A transition from jittered to unjittered accumulation retains the prior sample
+for that frame's compensation.
+
+Evidence: motion_shader now patches an already-recorded native stream-output
+workload, rejects stale epochs/duplicate banks, verifies abandoned writes restore
+the complete upload bytes, and proves raster-only displacement on the GPU.
+motion_targets analytically checks background reprojection with nonzero current
+jitter. temporal_aa checks nonzero previous/current jitter produces the expected
+(-.1,-.2) UV history offset without changing depth rejection or original alpha.
+Planner tests reject missing depth/colour banks while allowing unrelated targets.
+Six component groups pass; native shader/target/AA probes report zero debug-layer
+errors. All 17 renderer units compile for App (source SHA256
+ d4e8fa13ab4dd469c48306e822ad538177bfd99945c363e867cfc10bb148e0d6).
+These checks do not establish guest camera semantics, complete depth-prepass
+coverage, final core linkage or game image quality.
+
+
+## Raster-only jitter for depth and stencil prepasses
+
+The live TAA draw path now prepares a fresh upload twin bank for single-sample
+prepasses with no colour attachment or a fully masked single colour attachment.
+It replaces only the vertex shader and CBV on the original draw, without replay
+or an additional render target. The ordinary fragment shader, alpha/discard,
+depth/stencil tests and operations, raster state and target layout are preserved.
+The capped 128-entry cache pins each original PSO and its native variant; shader
+compilation uses the same bounded variant cache and rejected-DXBC recovery path.
+These draws now participate in the same complete-prefix planner and submission-
+guarded bank transaction as colour draws. Unsupported prepasses still leave a
+missing bank and prevent whole-scene jitter.
+
+A motion VS cannot simply be paired with the ordinary PS: its added output
+varyings can reorder hardware signature registers. The native linkage probe
+caught that incompatibility. jitter_vertex_source instead leaves PixelInput
+unchanged, evaluates the original VS once, and applies only the two tail jitter
+floats to raster SV_Position. It shares the established byte offsets and guarded
+zero-jitter behavior, while leaving branch bits and original guest constants
+unchanged. No previous-pose evaluation is needed for a depth-only draw.
+
+Evidence: four native WARP cases cover absent/masked colour attachments crossed
+with passing/discarding ordinary PS. A separately sampled depth snapshot checks
+D24 writes versus unchanged clear depth. A later EQUAL-1 stencil probe proves a
+passing draw increments stencil exactly once, while discard leaves stencil zero.
+Masked colour remains byte-equivalent to its clear. The complete PSO descriptor
+is preserved except VS, and the actual command list receives the late jitter
+bank patch. Five temporal component groups pass with zero debug-layer errors in
+the native shader probe. All 17 renderer units compile for App, source SHA256
+ a7f7c879e9c3501c041e61fd96c8ce11e893cb6c65d4a48897fdbb004762c535.
+Guest camera semantics and image quality, final core linkage, multisample/MRT
+and immediate/inline or vertex-texture program coverage remain unverified or
+unsupported as previously documented.
+
+
+## Signed HDR preservation in temporal history and sharpening
+
+The donor TAA clamps negative RGB on input, inverse compression and output.
+That disagrees with RPCS3's existing linear scRGB publication contract. HDR TAA
+now preserves sign and hue using a common per-pixel scale based on
+log2(1 + max(abs(RGB))) / 16. The inverse uses exp2(peak * 16) - 1, not the old
+rational inverse's 1e-3 denominator guard that capped recovered highlights near
+1000. Finite source RGB remains bounded to +/-65000 before FP16 history storage;
+NaN sanitization remains conservative. FP16 logarithmic quantization introduces
+rounding, so this is not bit-exact RGB preservation. Alpha stays bit-exact through
+the existing RGBA copy plus RGB-only output write mask.
+
+Temporal luminance weights use absolute signed luminance in HDR, avoiding
+negative brightness bias. RCAS operates on the compressed signed interval
+remapped to [0,1], then maps back before inverse log compression; the final
+positive-only clamp is retained only for SDR. SDR shader behavior and its
+independent scalar blend/RCAS fixtures remain unchanged.
+
+Evidence: temporal_aa now executes twelve immutable native frames. Added pairs
+cover (-2,.5,4) and (-16384,32768,65504), both without history and following their
+matching preceding history; the latter source is clamped to 65000 as specified.
+The history-following signed fixtures also enable RCAS. GPU readbacks check
+moderate RGB within .025, large RGB within 1.5%, exact FP16 alpha and exact guest
+copyback. Retained colour snapshots remain independent of rewritten guest
+surfaces. Existing HDR output, SDR TAA and motion/depth/stencil shader probes pass.
+This verifies component color behavior, not HDR monitor or guest-game output.
+
+
+## FidelityFX provider/context contract (no bundled runtime)
+
+The three donor workspaces and this checkout contain no matching FidelityFX DLLs
+in the local file inventory, including ignored files. The rich donor contains AMD
+API declarations only; its actual FSR 3.1 implementation is supplied at runtime
+by external DLLs. Those files were neither installed nor downloaded. FSR GPU
+algorithm validation therefore remains unavailable in the current environment.
+
+D3D12FidelityFX.h now adapts the donor's bounded version query and retained DX12
+context descriptor chain to an owned callback runtime. The caller must supply
+all four API entry points plus a shared module/host owner; there is no arbitrary
+DLL loading or desktop presentation ownership in the core. A shared context pins
+that owner and the native device, retains its create/API/backend/version chain,
+cleans up a partially returned context on create failure, and exposes immutable
+configuration. Frames recording SDK work must retain this context to their fence.
+Dimension or flag changes require a fresh context, preserving older GPU owners.
+
+Version selection admits only FSR 3.1 and compares numeric versions: 3.1.10 wins
+against 3.1.9, without accidentally opting into a 4.x-only device/provider path.
+Two-pass provider enumeration is bounded to 64 entries and rejects changed
+capacity, empty/failed lists, malformed versions and unavailable runtime owners.
+Context creation records render/output dimensions, HDR/infinite-depth flags and
+auto-exposure as in the donor. API failure codes propagate to the eventual caller
+rather than reporting a successful filter. GPU resource preparation, validated
+FSR dispatch, scene insertion, runtime provision and FSR/TAA history switching
+remain outstanding integration work; this header is not live FSR activation.
+
+The four copied AMD headers retain their MIT notices and source layout under
+D3D12/ffx. One documented adaptation permits overriding FFX_API_ENTRY, avoiding
+unresolved SDK function exports for a callback-only consumer. No AMD import
+library or GDK dependency was introduced.
+
+Evidence: the fidelityfx component target uses an actual WARP device with an
+explicit callback test double for provider/context behavior. It verifies numeric
+selection, bounds/failure paths, stable descriptor pointers, flags/dimensions,
+partial/null create failures, dispatch error propagation and module ownership
+through the final shared context. It does NOT execute or simulate FSR's GPU
+algorithm and is not performance, image quality or DLL compatibility evidence.
+
+
+## Native GPU input preparation for FidelityFX
+
+D3D12FidelityFXInputs.h now adapts the donor's scene copy, linear-light pass and
+FSR-specific motion pass into a command-free factory plus explicit recording.
+Each frame pins its scene incarnation, depth/velocity, immutable colour copy,
+fresh RGBA16F linear/motion textures, heaps, root and PSOs. New input allocations
+are bounded together to 256 MiB. Device/shape/format/depth and jitter contracts
+are checked before recording; all owners must be pinned before first GPU use.
+The original scene state is restored after its copy. Linear colour, motion and
+depth leave in NON_PIXEL_SHADER_RESOURCE, ready for the SDK compute dispatch;
+velocity and immutable colour copy remain pixel-readable. No SDK algorithm or
+output/copyback is dispatched by this preparatory component.
+
+RGBA8 inputs use the exact piecewise sRGB transfer; FP16 inputs follow the donor
+FSR contract of nonnegative finite HDR bounded to 65000. This differs explicitly
+from the signed HDR TAA contract: native FSR signed-scRGB acceptance remains
+unverified and must not be advertised from these preparatory tests. SDK colour
+alpha is one, while the retained scene copy preserves original RGBA for a later
+RGB-only output/copyback pass.
+
+The shared temporal constants now have one constructor for TAA/FSR input passes.
+FSR flag 4 bypasses the 3x3 depth dilation and uses zero, rather than TAA's unset
+marker, for reset/invalid depth or unmatched object motion. Its UV vectors are
+previous-minus-current without raster jitter; the SDK receives jitter separately.
+Camera depth reprojection still removes current clip jitter before estimating
+previous depth. Object vectors are calculated directly from the raw velocity,
+avoiding cancellation through added/subtracted pixel UV coordinates. TAA retains
+its previous/current jitter compensation and strict invalid-object rejection.
+
+Evidence: fidelityfx_inputs executes four native 17x3 WARP frames with padded
+readback. Independent CPU equations cover the sRGB breakpoint, HDR clamping,
+exact retained input bytes, source alpha, a near-depth neighbour with different
+motion (proving no dilation), reset/unset/NaN/depth rejection to zero vectors,
+nonzero current/previous jitter without vector contamination, and projective
+camera depth tags. The GPU debug layer reports zero errors. TAA's twelve-frame
+signed-HDR/history suite, motion targets and FidelityFX API lifecycle tests also
+pass. Runtime provision, validated SDK dispatch, context/frame retirement,
+output conversion, scene insertion and FSR/TAA history switching remain open.
+
+
+## Owned and validated FidelityFX dispatch frame
+
+D3D12FidelityFXDispatch.h now allocates an owned RGBA16F UAV output and builds the
+SDK dispatch from the prepared inputs and retained context. It validates common
+device, render dimensions, HDR/infinite-depth context flags, finite near/far/FOV,
+subpixel jitter, frame timing, sharpness and caller-supplied world-unit scale.
+The combined input/output texture budget remains 256 MiB, excluding the SDK's
+own context allocations. Resource descriptions carry the actual native size,
+format, usage and imported compute/UAV state. Motion UV scales and clip-to-pixel
+jitter signs follow the donor. Delta time is clamped to 1..100 ms; pre-exposure
+is one, and no optional exposure/reactivity images are invented.
+
+Factories record nothing. After input preparation, record_fidelityfx_dispatch
+checks the command-list device and calls the owned provider once. Successful
+output gets a UAV ordering barrier; neither history nor scene colour is published
+here. The context and all input/output resources must be retained with the frame
+until its producer fence. A provider error poisons the context and does not mark
+the frame recorded. Because an SDK can fail after recording commands, the entire
+unsubmitted insertion must be discarded; copying its output or falling through
+on the same tainted command list is forbidden. The next integration must rebuild
+a clean TAA fallback list and manage history/context invalidation explicitly.
+
+Evidence: the native fidelityfx_inputs probe now also validates SDK descriptors
+through an explicit callback double. Its callback records a real UAV clear into
+the frame output; WARP readback checks every output pixel, GPU states/barriers,
+frame/context/runtime ownership to completion, camera/jitter/motion/time parameters
+and reset/sharpening flags. A separate failed list records a write and returns an
+error, then is abandoned without submission; repeated dispatch and reuse of the
+poisoned context are rejected. Invalid camera/timing/jitter inputs are rejected
+before calling the provider. Zero debug-layer errors are reported. FidelityFX
+lifecycle and twelve-frame native TAA tests also pass. This validates API/resource
+plumbing only: the callback does not implement or simulate AMD's FSR algorithm.
+Real AMD runtime validation, output conversion/copyback, renderer selection,
+provider provisioning and FSR/TAA history switching remain outstanding.

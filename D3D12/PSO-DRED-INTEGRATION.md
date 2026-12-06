@@ -145,13 +145,18 @@ first compile.
   first `Load`s under the same lock: storing a name the library already held
   made D3D12Core's next `Serialize` read past a buffer (recorded against
   D3D12Core in 2026-10 by the ps3recomp authors), so store-again never happens.
-* `Serialize` runs **without** `lib_mutex` (matching the backend): the retry
-  loop re-sizes and restores the unaccounted store counter instead.
+* `GetSerializedSize` and `Serialize` now share `lib_mutex` with Load/Store.
+  Manifest counts are snapshotted under `man_mutex` first. The retry loop still
+  restores pending stores after a failed save.
 * Saves can never overlap: `tick()` uses `lib_saving`, and `flush()`/`shutdown()`
   spin on `lib_saving` before their synchronous save.
 * Prebuild workers take a device token (`prebuild_device_token`) before
-  `CreateGraphicsPipelineState`; `shutdown()` freezes tokens and waits up to
-  2 s so the device is never released under a worker.
+  `CreateGraphicsPipelineState`. Prebuild/save workers are now joinable;
+  teardown stops and joins them before releasing manifest/device state. The
+  former two-second timeout did not establish worker completion and was removed.
+* Manifest teardown notifies its condition variable before joining an idle
+  writer. Append uses write/create/append flags. A rejected driver blob no longer
+  imports its saved manifest count, and the library is released before its blob.
 * Manifest appends: one writer thread; after `stopping`, `manifest_add` writes
   synchronously so a late pipeline still persists.
 
@@ -184,3 +189,26 @@ first compile.
    and `[DRED]`.
 5. **Metrics.** `s_perf_*` perf counters became the save-time log line
    (loads vs created); no perf knob exists in the experimental target.
+
+
+## 2026-12-06 compilation reconciliation
+
+The actual renderer-unit compile found and corrected missing COM IID arguments,
+an out-of-scope manifest item type, an extra namespace close, the retired blob
+function-pointer typedef and the current logger's always-visible call syntax.
+Current SDK App-family compilation covers all 17 active D3D12 .cpp units and
+produces a static archive. It uses this RSX snapshot with read-only surrounding
+headers from the neighboring rpcs3-xbox checkout. It is not a final core DLL
+link, runtime test of the whole renderer, installed frontend or Xbox evidence.
+Use tests/Probe-RendererCompile.ps1; its source manifest hashes every copied RSX
+source/header and its JSON result records partition, reference root and status.
+The revised cache background lifecycle still requires its dedicated runtime
+regression checks; unit compilation alone does not prove race-free persistence.
+
+
+Pipeline-library runtime regression (2026-12-06): `Run-ReuseTests.ps1 -Targets
+pipeline_library` passes against the native WARP library and filesystem. The
+harness compiles the full production namespace body with a Win32 filesystem
+adapter, tests four-record persistence/reload and a rejected blob, and joins
+idle writer, prebuild and save workers across shutdown/reinitialization. This
+is component evidence, not a complete emulator teardown or guest test.

@@ -295,6 +295,9 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 		if (vram_texture = m_rtts.get_texture_from_render_target_if_applicable(texaddr))
 		{
 			is_render_target = true;
+            if constexpr (!std::is_same_v<Texture, rsx::vertex_texture>)
+                m_scene_capture.sample(m_device.Get(),static_cast<unsigned>(i),vram_texture);
+
 		}
 		else if (vram_texture = m_rtts.get_texture_from_depth_stencil_if_applicable(texaddr))
 		{
@@ -330,6 +333,20 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			bool bound = is_depth_stencil_texture && m_rtts.m_bound_depth_stencil.second == vram_texture;
 			for (const auto& target : m_rtts.m_bound_render_targets)
 				bound |= target.second && target.second == vram_texture;
+			if (is_depth_stencil_texture && format == CELL_GCM_TEXTURE_A8R8G8B8 &&
+				(vram_texture->GetDesc().Format == DXGI_FORMAT_R24G8_TYPELESS ||
+				 vram_texture->GetDesc().Format == DXGI_FORMAT_D24_UNORM_S8_UINT))
+			{
+				const auto state = bound ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_GENERIC_READ;
+				auto converted = d3d12::make_format_alias(m_device.Get(), command_list, vram_texture,
+					state, d3d12::format_alias::depth24_to_rgba8, m_alias_pipelines);
+				get_current_resource_storage().recorded_objects.hold(m_device.Get(), converted->source.Get());
+				get_current_resource_storage().recorded_objects.hold(m_device.Get(), converted->planes.Get());
+				vram_texture = converted->image.Get();
+				get_current_resource_storage().temporary_passes.push_back(std::move(converted));
+				// The alias now contains canonical RGBA, so use color remapping below.
+				is_depth_stencil_texture = false;is_render_target = true;bound = false;
+			}
 			if (vram_texture->GetDesc().SampleDesc.Count > 1)
 			{
 				const auto source_state = bound
@@ -357,6 +374,16 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 				vram_texture = snapshot.Get();
 				get_current_resource_storage().dirty_textures.push_back(std::move(snapshot));
 			}
+		}
+		if (is_render_target && format == CELL_GCM_TEXTURE_Y16_X16_FLOAT &&
+			(vram_texture->GetDesc().Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+			 vram_texture->GetDesc().Format == DXGI_FORMAT_B8G8R8A8_UNORM))
+		{
+			auto converted = d3d12::make_format_alias(m_device.Get(), command_list, vram_texture,
+				D3D12_RESOURCE_STATE_GENERIC_READ, d3d12::format_alias::rgba8_to_xy16f, m_alias_pipelines);
+			get_current_resource_storage().recorded_objects.hold(m_device.Get(), converted->source.Get());
+			vram_texture = converted->image.Get();
+			get_current_resource_storage().temporary_passes.push_back(std::move(converted));
 		}
 		shared_resource_view_desc.Format = get_texture_format(format);
 
@@ -584,6 +611,7 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 				}
 			}
 		}
+		get_current_resource_storage().recorded_objects.hold(m_device.Get(), vram_texture);
 		m_device->CreateShaderResourceView(vram_texture, &shared_resource_view_desc,
 			CD3DX12_CPU_DESCRIPTOR_HANDLE(texture_descriptors->GetCPUDescriptorHandleForHeapStart())
 			.Offset((UINT)i, m_descriptor_stride_srv_cbv_uav)

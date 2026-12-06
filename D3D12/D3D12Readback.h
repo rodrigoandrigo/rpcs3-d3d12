@@ -3,6 +3,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <cstddef>
+#include <functional>
 #include <cstdint>
 #include <algorithm>
 #include <cstring>
@@ -35,7 +36,8 @@ inline void readback_check(HRESULT result)
 // caller must replace/reset that list only after this function returns.
 inline readback_plane download_plane(ID3D12Device* device, ID3D12CommandQueue* queue,
     ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
-    D3D12_RESOURCE_STATES state, UINT subresource)
+    D3D12_RESOURCE_STATES state, UINT subresource,
+    const std::function<void(ID3D12GraphicsCommandList*)>& submit={})
 {
     using Microsoft::WRL::ComPtr;
     const auto desc = source->GetDesc();
@@ -84,7 +86,7 @@ inline readback_plane download_plane(ID3D12Device* device, ID3D12CommandQueue* q
     commands->ResourceBarrier(1, &barrier);
     readback_check(commands->Close());
     ID3D12CommandList* list = commands;
-    queue->ExecuteCommandLists(1, &list);
+    if(submit)submit(commands);else queue->ExecuteCommandLists(1, &list);
     readback_check(queue->Signal(fence.Get(), 1));
     // Do not release staging/allocators while healthy-device GPU work is pending.
     // Periodic checks retain the actual device-removal HRESULT rather than hanging
