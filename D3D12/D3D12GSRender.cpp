@@ -310,7 +310,11 @@ void D3D12GSRender::on_init_thread()
     const char* object_motion = std::getenv("RPCS3_D3D12_OBJECT_MOTION");
     const char* split_capture=std::getenv("RPCS3_D3D12_TAA_CAPTURE");
     const char* taa=std::getenv("RPCS3_D3D12_TAA");
-    m_taa_enabled=taa&&std::strcmp(taa,"1")==0;
+    const char* fsr=std::getenv("RPCS3_D3D12_FSR");
+    m_fsr_requested=fsr&&std::strcmp(fsr,"1")==0;
+    const char* fsr_version=std::getenv("RPCS3_D3D12_FSR_VERSION");
+    m_fsr_version=fsr_version&&*fsr_version?fsr_version:"3.1.";
+    m_taa_enabled=m_fsr_requested||(taa&&std::strcmp(taa,"1")==0);
     m_temporal_split_capture=m_taa_enabled||(split_capture&&std::strcmp(split_capture,"1")==0);
     m_object_motion_enabled = m_temporal_split_capture || (object_motion && std::strcmp(object_motion,"1") == 0);
     m_scene_capture_enabled = m_object_motion_enabled || (capture && std::strcmp(capture,"1") == 0);
@@ -943,9 +947,12 @@ bool D3D12GSRender::record_motion_draw(unsigned slot, unsigned mask)
 void D3D12GSRender::finish_scene_capture(ID3D12Resource* display, u32 width, u32 height)
 {
     if (!m_scene_capture_enabled) return;
-    m_pending_jitter_patch.reset();m_pending_taa.reset();
+    m_pending_jitter_patch.reset();m_pending_taa.reset();m_pending_fsr.reset();
     m_pending_taa_jitter={};m_pending_taa_jitter.previous_clip=m_previous_jitter;
     ++m_taa_sequence;
+    m_temporal_elapsed_ms=m_previous_temporal_start>0&&m_scene_start_time>m_previous_temporal_start?
+        static_cast<float>((m_scene_start_time-m_previous_temporal_start)*1000):16.6667f;
+    m_previous_temporal_start=m_scene_start_time;
     d3d12::temporal::selected_scene selected{};
     const auto status = m_scene_capture.select(display,width,height,selected);
     rsx_log.notice("D3D12 scene capture: status=%u incomplete=%u draws=%u resources=%u scene_draws=%u camera_draw=%u",
@@ -998,12 +1005,34 @@ void D3D12GSRender::finish_scene_capture(ID3D12Resource* display, u32 width, u32
                 if(plan.complete)m_pending_taa_jitter.current_clip=m_jitter_sequence.sample(m_taa_sequence,selected.surface.width,selected.surface.height,true).clip;
                 else jitter_banks.clear();
             }
+            const auto runtime=d3d12::temporal::fidelityfx_registry().snapshot();
+            const d3d12::temporal::fidelityfx_size size{selected.surface.width,selected.surface.height,
+                selected.surface.width,selected.surface.height,boundary.scene->GetDesc().Format==DXGI_FORMAT_R16G16B16A16_FLOAT,selected.camera.zfar==0};
+            const auto& old=m_fsr_context_size;
+            const bool changed=runtime.generation!=m_fsr_runtime_generation||size.width!=old.width||size.height!=old.height||
+                size.output_width!=old.output_width||size.output_height!=old.output_height||size.hdr!=old.hdr||size.infinite!=old.infinite;
+            if(m_fsr_requested&&(changed||!m_fsr_context_attempted))
+            {
+                m_fsr_context.reset();m_fsr_context_size=size;m_fsr_runtime_generation=runtime.generation;m_fsr_context_attempted=true;
+                if(runtime.runtime.available())try
+                {
+                    if(d3d12::temporal::fidelityfx_software_device(m_device.Get()))rsx_log.notice("D3D12 FidelityFX software adapter unsupported; using TAA");
+                    else m_fsr_context=d3d12::temporal::fidelityfx_context::create(runtime.runtime,m_device.Get(),size,m_fsr_version);
+                }
+                catch(const std::exception& error){rsx_log.warning("D3D12 FidelityFX context unavailable, using TAA: %s",error.what());}
+                else rsx_log.notice("D3D12 FidelityFX requested without a registered runtime; using TAA");
+            }
+            const bool use_fsr=m_fsr_requested&&m_fsr_context&&m_fsr_context->healthy();
+            const auto build=[&](bool use_fsr)
+            {
+            std::vector<std::shared_ptr<void>> owners;
+            std::vector<std::pair<ComPtr<ID3D12Resource>,u64>> allocations;
             auto depth=d3d12::temporal::create_depth_snapshot(m_device.Get(),boundary.depth.Get(),boundary.depth_state,m_temporal_depth_cache);
             d3d12::command_segment insertion;insertion.boundary=boundary.tag;
             CHECK_HRESULT(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&insertion.allocator)));
             CHECK_HRESULT(m_device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,insertion.allocator.Get(),nullptr,IID_PPV_ARGS(&insertion.commands)));
-            auto& storage=get_current_resource_storage();storage.temporary_passes.push_back(depth);
-            storage.recorded_objects.hold(depth->copy.Get(),depth->allocation_bytes);
+            owners.push_back(depth);
+            allocations.emplace_back(depth->copy,depth->allocation_bytes);
             d3d12::temporal::record_depth_snapshot(m_device.Get(),insertion.commands.Get(),*depth);
             std::shared_ptr<d3d12::temporal::motion_targets> motion_snapshot;
             const auto field=m_frame_motion_targets.find(boundary.scene.Get());
@@ -1012,8 +1041,8 @@ void D3D12GSRender::finish_scene_capture(ID3D12Resource* display, u32 width, u32
                 !m_incomplete_motion_targets.contains(boundary.scene.Get()))
             {
                 motion_snapshot=d3d12::temporal::create_motion_snapshot(m_device.Get(),*field->second);
-                storage.temporary_passes.push_back(motion_snapshot);
-                storage.recorded_objects.hold(motion_snapshot->allocation_identity(),motion_snapshot->allocation_bytes());
+                owners.push_back(motion_snapshot);
+                allocations.emplace_back(ComPtr<ID3D12Resource>(motion_snapshot->allocation_identity()),motion_snapshot->allocation_bytes());
                 d3d12::temporal::record_motion_snapshot(insertion.commands.Get(),*motion_snapshot);
                 std::vector<u32> validity(matches.size()+1,0);
                 for(size_t i=0;i<matches.size();++i)
@@ -1021,25 +1050,56 @@ void D3D12GSRender::finish_scene_capture(ID3D12Resource* display, u32 width, u32
                 d3d12::temporal::resolve_motion_targets(m_device.Get(),insertion.commands.Get(),*motion_snapshot,camera,m_motion_gpu_pipelines,validity,m_pending_taa_jitter.current_clip);
             }
             std::shared_ptr<d3d12::temporal::taa_scene_pass> taa_pass;
-            if(m_taa_enabled&&motion_snapshot)
+            std::shared_ptr<d3d12::temporal::fidelityfx_output_frame> fsr_pass;
+            if(use_fsr&&motion_snapshot)
+            {
+                const bool reset=m_last_temporal_backend!=2||m_last_fsr_context!=m_fsr_context||m_last_fsr_sequence+1!=m_taa_sequence||
+                    m_fsr_scene_owner.Get()!=boundary.scene.Get()||!camera.reproject||camera.cut;
+                auto inputs=d3d12::temporal::create_fidelityfx_inputs(m_device.Get(),boundary.scene.Get(),boundary.scene_state,
+                    depth->image.Get(),motion_snapshot->image(),camera,selected.camera,m_pending_taa_jitter,reset,m_taa_pipelines,m_fsr_inputs_cache);
+                d3d12::temporal::fidelityfx_dispatch_settings settings;settings.elapsed_ms=m_temporal_elapsed_ms;
+                auto dispatch=d3d12::temporal::create_fidelityfx_dispatch(m_device.Get(),m_fsr_context,inputs,selected.camera,settings,&m_fsr_padding_cache);
+                fsr_pass=d3d12::temporal::create_fidelityfx_output(m_device.Get(),dispatch,m_fsr_output_cache);
+                owners.push_back(fsr_pass);
+                allocations.emplace_back(inputs->input,inputs->allocation_bytes);
+                allocations.emplace_back(dispatch->output,dispatch->allocation_bytes);
+                allocations.emplace_back(fsr_pass->image,fsr_pass->allocation_bytes);
+                d3d12::temporal::record_fidelityfx_inputs(m_device.Get(),insertion.commands.Get(),*inputs);
+                if(d3d12::temporal::record_fidelityfx_dispatch(insertion.commands.Get(),*dispatch)!=FFX_API_RETURN_OK)
+                    throw std::runtime_error("FidelityFX dispatch failed; discard insertion");
+                d3d12::temporal::record_fidelityfx_output(m_device.Get(),insertion.commands.Get(),*fsr_pass);
+            }
+            else if(m_taa_enabled&&motion_snapshot)
             {
                 m_pending_taa_identity={m_taa_sequence,selected.surface.id,0};
-                auto previous=m_taa_history.previous(m_device.Get(),boundary.scene->GetDesc(),m_pending_taa_identity,camera.reproject&&!camera.cut);
+                auto previous=m_last_temporal_backend==1?m_taa_history.previous(m_device.Get(),boundary.scene->GetDesc(),m_pending_taa_identity,camera.reproject&&!camera.cut):ComPtr<ID3D12Resource>{};
                 taa_pass=d3d12::temporal::create_taa_scene_pass(m_device.Get(),boundary.scene.Get(),boundary.scene_state,
                     depth->image.Get(),motion_snapshot->image(),previous.Get(),camera,selected.camera,{},m_taa_pipelines,m_pending_taa_jitter);
-                storage.temporary_passes.push_back(taa_pass);
-                storage.recorded_objects.hold(taa_pass->input.Get(),taa_pass->allocation_bytes);
+                owners.push_back(taa_pass);
+                allocations.emplace_back(taa_pass->input,taa_pass->allocation_bytes);
                 d3d12::temporal::record_taa_scene_pass(m_device.Get(),insertion.commands.Get(),*taa_pass);
             }
             CHECK_HRESULT(insertion.commands->Close());
-            if(taa_pass&&!jitter_banks.empty())m_pending_jitter_patch=std::make_unique<d3d12::temporal::jitter_upload_patch>(
+            if((taa_pass||fsr_pass)&&!jitter_banks.empty())m_pending_jitter_patch=std::make_unique<d3d12::temporal::jitter_upload_patch>(
                 m_device.Get(),jitter_banks,m_scene_submission_epoch,m_submission_epoch,m_pending_taa_jitter.current_clip);
-            m_pending_taa=std::move(taa_pass);
+            auto& storage=get_current_resource_storage();
+            storage.temporary_passes.insert(storage.temporary_passes.end(),owners.begin(),owners.end());
+            for(const auto& allocation:allocations)storage.recorded_objects.hold(allocation.first.Get(),allocation.second);
+            m_pending_taa=std::move(taa_pass);m_pending_fsr=std::move(fsr_pass);
             m_current_temporal_motion=std::move(motion_snapshot);
             m_current_temporal_depth=std::move(depth);m_temporal_insertion=std::move(insertion);
+            };
+            try{build(use_fsr);}
+            catch(const std::exception& error)
+            {
+                if(!use_fsr)throw;
+                m_fsr_context->invalidate();m_pending_jitter_patch.reset();
+                rsx_log.warning("D3D12 FidelityFX insertion discarded; rebuilding TAA: %s",error.what());
+                build(false);
+            }
         }
         catch(const std::exception& error)
-        {m_temporal_depth_failed=true;rsx_log.warning("D3D12 temporal depth insertion failed: %s",error.what());}
+        {m_temporal_depth_failed=true;rsx_log.warning("D3D12 temporal insertion failed: %s",error.what());}
     }
     m_current_motion_targets.reset();
     if (ready && !discontinuity && !m_motion_target_failed)
@@ -1079,8 +1139,8 @@ void D3D12GSRender::finish_scene_capture(ID3D12Resource* display, u32 width, u32
             d3d12::set_sample_positions(m_device.Get(),commands,m_active_sample_pattern);
         }
     }
-    if(m_taa_enabled&&!m_pending_taa)
-    {m_pending_jitter_patch.reset();m_taa_history.forget();m_taa_scene_owner.Reset();m_previous_jitter={};m_jitter_sequence.reset();}
+    if(m_taa_enabled&&!m_pending_taa&&!m_pending_fsr)
+    {m_pending_jitter_patch.reset();m_taa_history.forget();m_taa_scene_owner.Reset();m_previous_jitter={};m_jitter_sequence.reset();m_last_temporal_backend=0;m_fsr_scene_owner.Reset();m_last_fsr_context.reset();}
     m_jitter_draws.clear();m_jitter_banks.clear();m_pending_jitter_bank={};m_jitter_overflow=false;
     m_frame_motion_targets.clear();m_incomplete_motion_targets.clear();m_frame_motion_bytes=0;m_motion_emitted.assign(1,0);
     m_motion_history.finish(ready,discontinuity,motion_prefix);
@@ -1270,10 +1330,17 @@ void D3D12GSRender::flip(const rsx::display_flip_info_t& info)
     if(m_pending_jitter_patch){m_pending_jitter_patch->submitted();m_pending_jitter_patch.reset();}
     if(m_pending_taa)
     {
+        m_last_temporal_backend=1;m_fsr_scene_owner.Reset();m_last_fsr_context.reset();
         m_taa_history.commit(m_device.Get(),*m_pending_taa->frame,m_pending_taa_identity);
         m_taa_scene_owner=m_pending_taa->scene;
         m_previous_jitter=m_pending_taa_jitter.current_clip;
         m_pending_taa.reset();
+    }
+    if(m_pending_fsr)
+    {
+        m_last_temporal_backend=2;m_last_fsr_context=m_pending_fsr->dispatch->context;m_last_fsr_sequence=m_taa_sequence;m_taa_history.forget();m_taa_scene_owner.Reset();
+        m_fsr_scene_owner=m_pending_fsr->dispatch->inputs->scene;m_previous_jitter=m_pending_taa_jitter.current_clip;
+        m_pending_fsr.reset();
     }
     m_temporal_prefix_tainted=false;
     storage.dirty_textures.push_back(output); // retain through producer GPU completion

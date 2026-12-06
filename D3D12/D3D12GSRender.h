@@ -21,7 +21,9 @@
 #include "D3D12TemporalSplit.h"
 #include "D3D12TemporalDepth.h"
 #include "D3D12TemporalAA.h"
+#include "D3D12MotionBlur.h"
 #include "D3D12FidelityFX.h"
+#include "D3D12FidelityFXRegistry.h"
 #include "D3D12FidelityFXInputs.h"
 #include "D3D12FidelityFXDispatch.h"
 #include "D3D12FidelityFXOutput.h"
@@ -178,7 +180,20 @@ private:
     d3d12::temporal::taa_identity m_pending_taa_identity{};
     ComPtr<ID3D12Resource> m_taa_scene_owner;
     std::uint64_t m_taa_sequence=0;
-    bool m_taa_enabled=false;
+    bool m_taa_enabled=false,m_fsr_requested=false,m_fsr_context_attempted=false;
+    std::shared_ptr<d3d12::temporal::fidelityfx_context> m_fsr_context,m_last_fsr_context;
+    d3d12::temporal::fidelityfx_size m_fsr_context_size{};
+    std::uint64_t m_fsr_runtime_generation=UINT64_MAX,m_last_fsr_sequence=0;
+    d3d12::temporal::fidelityfx_input_cache m_fsr_inputs_cache;
+    d3d12::temporal::fidelityfx_output_cache m_fsr_output_cache;
+    d3d12::temporal::fidelityfx_padding_cache m_fsr_padding_cache;
+    std::shared_ptr<d3d12::temporal::fidelityfx_output_frame> m_pending_fsr;
+    ComPtr<ID3D12Resource> m_fsr_scene_owner;
+    std::string m_fsr_version="3.1.";
+    double m_previous_temporal_start=0;
+    float m_temporal_elapsed_ms=16.6667f;
+    unsigned m_last_temporal_backend=0; // none/TAA/FSR, committed after queue submission
+
     d3d12::temporal::jitter_sequence m_jitter_sequence;
     std::array<float,2> m_previous_jitter{};
     std::vector<d3d12::temporal::jitter_draw> m_jitter_draws;

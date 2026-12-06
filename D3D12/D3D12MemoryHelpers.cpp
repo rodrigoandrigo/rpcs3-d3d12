@@ -190,9 +190,9 @@ void resource_storage::note_submission()
 {
     ++submissions;if(submission_epoch)++*submission_epoch;
 }
-void resource_storage::execute(ID3D12CommandQueue* queue,const d3d12::command_segment* insertion)
+void resource_storage::execute(ID3D12CommandQueue* queue,const d3d12::command_segment* insertion,const d3d12::command_replacement* replacement)
 {
-    if(segments.submit(queue,command_list.Get(),insertion))note_submission();
+    if(segments.submit(queue,command_list.Get(),insertion,replacement))note_submission();
 }
 void resource_storage::execute_pending(ID3D12CommandQueue* queue)
 {

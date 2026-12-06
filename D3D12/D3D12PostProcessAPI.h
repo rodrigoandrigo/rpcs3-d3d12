@@ -22,6 +22,21 @@ RPCS3_D3D12_POST_API int32_t rpcs3_core_set_d3d12_sharpening(float strength);
 #define RPCS3_D3D12_TRANSFER_LINEAR 1u
 // HDR opt-in: host owns swapchain format/color-space setup and SDR fallback.
 RPCS3_D3D12_POST_API int32_t rpcs3_core_set_d3d12_hdr(uint32_t output_space,uint32_t source_transfer,float white_nits);
+// Optional external FidelityFX runtime. Entry addresses must be the matching
+// AMD ffxCreateContext/DestroyContext/Query/Dispatch functions. They are stored
+// as generic function pointers for this C ABI, then cast back to SDK signatures.
+// retain/release must not throw. owner keeps the module(s) and callbacks alive;
+// release can run on a worker thread. NULL registration withdraws the runtime.
+// Registration does not enable FSR or transfer presentation ownership.
+typedef void (*rpcs3_d3d12_ffx_entry)(void);
+typedef struct rpcs3_d3d12_ffx_runtime {
+    uint32_t size,version; // sizeof(struct), version 1; no unknown fields
+    void* owner;
+    void (*retain)(void*);
+    void (*release)(void*);
+    rpcs3_d3d12_ffx_entry create_context,destroy_context,query,dispatch;
+} rpcs3_d3d12_ffx_runtime;
+RPCS3_D3D12_POST_API int32_t rpcs3_core_set_d3d12_fidelityfx_runtime(const rpcs3_d3d12_ffx_runtime* runtime);
 typedef struct rpcs3_d3d12_frame_info {
     uint32_t size, color_space, dxgi_format, width, height;
     float white_nits;

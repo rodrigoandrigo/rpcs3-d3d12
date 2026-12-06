@@ -114,7 +114,7 @@ struct resource_storage
     std::uint64_t submissions = 0;
     std::uint64_t* submission_epoch = nullptr; // render-thread owner, optional
     HRESULT split_command_list(std::uint64_t boundary);
-    void execute(ID3D12CommandQueue*,const d3d12::command_segment* insertion=nullptr);
+    void execute(ID3D12CommandQueue*,const d3d12::command_segment* insertion=nullptr,const d3d12::command_replacement* replacement=nullptr);
     void execute_pending(ID3D12CommandQueue*);
     void note_submission();
 	// Descriptor heap

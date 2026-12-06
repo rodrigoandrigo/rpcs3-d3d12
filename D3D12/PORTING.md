@@ -1271,3 +1271,300 @@ lifecycle and twelve-frame native TAA tests also pass. This validates API/resour
 plumbing only: the callback does not implement or simulate AMD's FSR algorithm.
 Real AMD runtime validation, output conversion/copyback, renderer selection,
 provider provisioning and FSR/TAA history switching remain outstanding.
+
+
+## FidelityFX native-AA output conversion and scene copyback
+
+D3D12FidelityFXOutput.h now creates a command-free owned output pass retaining the
+full dispatch/context/input chain, destination texture, descriptor heaps, root
+and RGB-only PSO. Its new texture is included in the same 256 MiB input/dispatch/
+copyback budget. This pass explicitly requires native-AA dimensions: an enlarged
+FSR output cannot be copied into an unchanged guest scene resource. Higher output
+resolution still needs the donor's separate landing/consumer rewrite contract.
+
+Recording first copies the retained original RGBA scene input to a fresh output,
+then converts the successful SDK linear result into its RGB channels only. RGBA8
+uses piecewise linear-to-sRGB encoding with SDR saturation; RGBA16F carries the
+provided HDR RGB directly. Original alpha remains bit-exact in either format.
+The completed texture is copied back to the scene before its continuation and
+the captured scene state is restored. Immutable input/output resources remain
+independent of subsequent guest writes. All fullscreen graphics bindings are
+set again after SDK execution, including heaps, root, PSO, descriptors, constants,
+viewport/scissor, topology and target. The SDK's output UAV is transitioned for
+pixel reads, and repeated consumption or failed-dispatch copyback is rejected.
+
+Evidence: fidelityfx_inputs now runs the complete native preparatory/dispatch-
+callback/conversion/copyback chain for four 17x3 frames. Independent CPU checks
+cover the linear-to-sRGB breakpoint, black/white and >1 SDR saturation. HDR callback
+outputs include negative RGB and highlights, proving the copyback pass does not
+add a positive-only HDR clamp; this does NOT prove the real FSR algorithm accepts
+signed inputs. Both RGBA8 and FP16 source alpha are checked exactly, and guest
+copyback equals the retained result byte-for-byte. Replacing the output PSO cache
+before submission verifies frame ownership. Failed-provider output never lands.
+Four component groups pass with zero GPU debug-layer errors in this probe; all
+17 renderer units compile for App, source SHA256
+ 07e7db712d882f44d320e378a3a2b34b09fda36d102a12356e87959ba903ef16.
+The callback records known UAV colours, not an FSR implementation. Live renderer
+selection, clean-list TAA fallback, history switching, runtime provisioning and
+actual AMD algorithm/image-quality validation remain outstanding.
+
+
+## Live FidelityFX selection, embedding API and clean-list TAA fallback
+
+RPCS3_D3D12_FSR=1 now opts the renderer into native FSR AA, including existing scene
+capture/object motion/jitter prerequisites. It is off by default. The host must
+provide its compatible runtime through the versioned C API
+rpcs3_core_set_d3d12_fidelityfx_runtime; this core does not search for or install
+DLLs. The registration contains four SDK entry addresses and an owner with
+retain/release callbacks. Invalid layouts/versions/incomplete callbacks fail
+without changing the registry. NULL withdraws it. Generation snapshots and shared
+contexts retain previous module owners until their consumers retire; host release
+runs outside the registry lock and may reenter the embedding API. Callback fields
+are copied before invoking the host. Registration alone does not enable FSR.
+
+At the selected pre-copy boundary the renderer creates a matching context for the
+current runtime generation, size, HDR and infinite-depth contract. Unavailable or
+failed creation falls back to TAA and is not retried for the same key. A successful
+FSR path records fresh depth/motion snapshots, GPU input preparation, SDK dispatch,
+output conversion and RGB-only scene copyback on the owned insertion list.
+Consecutive submitted FSR frames may reuse internal SDK history only with the
+same context incarnation, pinned scene and valid camera. Context/provider changes,
+gaps, backend changes or cuts reset it. TAA never follows FSR history. Backend
+metadata and jitter samples commit only after actual queue submission. SDK frame
+time uses measured scene-start intervals (then the established 1..100 ms clamp).
+
+If any FSR construction/dispatch/output/list step fails, the whole unsubmitted
+insertion is discarded and the context is invalidated. A new allocator/list plus
+fresh snapshots records the TAA fallback; no failed SDK state, descriptor heap,
+resource transition or CPU sealed-frame flag is reused. The jitter plan/sample
+is chosen once outside the attempt so fallback does not advance its phase twice.
+Local owners keep abandoned lists' resources alive through list destruction;
+only completed construction enters storage retention/accounting. Older submitted
+frame owners remain tied to the normal producer fence.
+
+Evidence: six native component groups pass. The FidelityFX ABI test validates
+registration/withdrawal, generation snapshots, invalid-registration atomicity,
+retained context/module leases after withdrawal and reentrant host release. The
+GPU probe abandons an SDK callback list after a native UAV write reports failure,
+records a real TAA scene pass on a new list, and submits only the valid prefix,
+fallback insertion and continuation. Output/alpha readbacks and zero debug-layer
+errors confirm the component order and state contract. These callbacks do not
+implement AMD FSR. Full renderer App translation-unit compilation is additional
+integration evidence, not a full linked core or guest runtime test.
+Actual AMD runtime validation, live host provisioning in a linked frontend,
+higher-resolution consumer/landing rewrites and guest image quality remain open.
+
+
+## Official AMD runtime and real hardware execution
+
+Get-FidelityFXRuntime.ps1 now fetches the optional test dependency from the
+official SDK v2.4.0 tag archive at
+https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0.
+It checks pinned archive and DLL hashes, extracts only the two named signed DX12
+libraries and AMD license, then validates their Authenticode signer. No installer,
+certificate, PATH change, GDK or production DLL search was added. The archive and
+binaries stay under the ignored component build directory. Existing verified
+files are reused; acquisition/verification of this local cache passed.
+
+Archive SHA256: 27120e3bbe0d0b30213825ad40f19077563f04f04572e252109a392d5fb522cb.
+Loader SHA256: e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb.
+Upscaler SHA256: aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace.
+Both Authenticode statuses were Valid, signer Advanced Micro Devices.
+
+Probe-FidelityFXRuntime.ps1 loads these libraries only in its standalone native
+process, from absolute paths with restricted dependency search. A physical DX12
+adapter is used by default. AMD's query enumerated providers 4.1.2, 3.1.6 and
+2.3.4 on Radeon RX 6600M; the production-compatible selector pinned 3.1.6.
+Eight 64x32 and eight odd-sized 17x3 native-AA frames ran the real AMD compute
+algorithm, followed by our output conversion and scene copyback. Each frame
+waited for its producer fence before allocator reuse or owner destruction.
+Uniform RGB error was zero across all sixteen frames, alpha was exact and the
+D3D12 debug layer reported zero errors. Logs: fidelityfx-real-hardware-final.log
+and fidelityfx-real-odd-basic.log under tests/build. These are native fixtures,
+not PS3 gameplay, general AA quality, AppContainer or Xbox execution evidence.
+
+The same SDK returned recording success on WARP but execution faulted inside
+d3d10warp.dll 10.0.26100.9818, including in a WARP run with GPU-based validation.
+The probe captured its exception module/offset stack without a UI or attachment
+to another process. The live renderer now detects software adapters and selects
+TAA before real SDK context creation. The native WARP capability test covers the
+guard. Explicit -UseWarp remains available for isolated diagnostics; it does not
+bypass the production fallback policy. Three component regression groups pass,
+and all 17 renderer units compile for App (source SHA256
+ 82bd25ebdabfb00dd28fb6af20f867257034625fc84861df6bb9a473fc625667).
+
+A separate hardware -GpuValidation run remained in its first dispatch with
+continued CPU activity. After both basic-debug-layer fixtures passed, that optional
+instrumented diagnostic was deliberately canceled; it did NOT pass and is not
+counted as completed GPU-based validation. Its log remains fidelityfx-real-odd.log.
+Real host provisioning in a linked core/frontend and guest image-quality tests
+remain open, as do other donor capabilities already listed in this document.
+
+
+## Explicit FidelityFX versions and full-scene compatibility padding
+
+RPCS3_D3D12_FSR_VERSION now recovers the donor's explicit provider selection.
+The default remains 3.1.; 4., 4.1., 2.3. or an exact numeric version can be
+requested at renderer initialization. Selection compares numeric components and
+chooses the highest matching returned provider; 3.1 does not match 3.10, and an
+unavailable requested family cannot silently pick another family. Malformed,
+overflowed or overlong requests fail before querying. Only plain numeric provider
+names are admitted; driver-tagged names are not implicitly substituted. The
+selected version ID is pinned by the existing override descriptor. Unsupported
+runtime/device or creation/dispatch failures retain the established TAA fallback.
+Probe-FidelityFXRuntime.ps1 accepts the same -VersionPrefix for real verification.
+
+Real FSR 4.1.2 testing exposed behavior missed by success return codes and the
+basic debug layer: 64x64 and 96x96 returned black across the scene; odd 129x64,
+128x65 and 129x65 left exactly the last column/row black. A larger context capacity
+alone did not fix it. FSR 2.3.4 also failed the unchanged uniform-colour tolerance
+in one 64x32 frame. None of those failed diagnostics is counted as a pass.
+
+For native-AA FSR 2 and ML-family providers the wrapper now uses an even SDK
+canvas of at least 128x128. D3D12FidelityFXPadding.h fills that canvas by clamping
+colour/depth/motion coordinates at the original scene edges. It does not discard
+any original scene pixel, resize the guest target or leave a native edge unfiltered.
+Motion UV is converted from logical to SDK dimensions while preserving pixel
+motion; SDK pixel jitter is unchanged. Vertical FOV accounts for the extended
+viewport height. SDK output is filtered at the compatible size and the output
+shader reads the original rectangle back into a logical-size RGBA copy. Source
+alpha remains exact. FSR 3.1 retains its already verified direct-size path.
+
+The padding pass has command-free creation, fresh owned linear/depth/motion
+textures and descriptors, cached per-device PSOs, explicit compute/pixel/target
+state transitions and frame-fence ownership. Its allocation footprints are included
+in the existing combined 256 MiB frame budget. Failure still discards the complete
+unsubmitted insertion before constructing fresh TAA commands. Higher-resolution
+landing remains a separate unresolved contract; padding here is native-AA only.
+
+Evidence: WARP readbacks verify every padded pixel on 18x4 and 128x128 canvases
+from a 17x3 scene, including edge/corner replication, exact depth/NaN copying,
+linear colour, original alpha ownership, unchanged depth tags and pixel-equivalent
+nonzero motion. Three component groups pass with zero debug-layer errors. The
+real AMD 4.1.2 provider passes eight-frame fixtures at 17x3, 64x32, 64x64, 129x65
+and 320x180 after padding, all with zero uniform RGB error and exact alpha. A
+129x65 two-axis gradient fixture also passes all eight frames with max RGB error
+1, proving logical coordinates survived the extended canvas/crop in that fixture.
+Real FSR 2.3.4 now passes 64x32, and default FSR 3.1.6 still passes 17x3. Each real
+probe reports zero basic debug-layer errors. These fixtures do not prove general
+ML/temporal image quality, guest camera semantics or packaged/Xbox execution.
+
+Final checkpoint for this stage: all five selected component groups (FidelityFX
+API, GPU inputs/padding/output, temporal AA, HDR and spatial filters) pass. All
+17 renderer units compile for App, source SHA256
+ e1e24a7a121284ace11550b51b301615fbb3240232787fe32b0c15721a8874ce.
+The optional hardware GPU-based-validation cancellation recorded in the prior
+section remains a separate incomplete diagnostic, not a pass or a dependency
+of these basic-debug-layer SDK fixtures.
+
+
+## Native motion-blur reconstruction component
+
+D3D12MotionBlur.h and postprocess/rsx_mblur.h now adapt the donor's four fullscreen
+passes: row maximum, tile maximum, neighbour maximum and depth-aware 16-tap gather.
+The separable reduction preserves the earliest longest vector, including partial
+edge tiles; it avoids a KxK shader search per output pixel. Tile size is the donor's
+height percentage clamped to 4..128. Explicit title strength and shutter produce
+strength * 7/8 * shutter * 1/2 in pixel space; wall-clock frame time is not used.
+
+Creation validates settings, device, shapes, supported RGBA8/16F, RG16F velocity
+and optional R32 depth. Fresh source copy, RGB result and three velocity textures
+share a 256 MiB allocation budget. Each frame pins inputs, descriptors, root and
+PSOs before recording. Source state is restored to pixel-readable; the immutable
+copy and each output stay pixel-readable. The RGB-only gather starts from copied
+RGBA, preserving exact alpha and signed FP16 RGB. Cuts/zero gain produce identity.
+Invalid velocity does not become invented camera motion by default: camera-only
+fallback requires an explicit setting because a resolved field's rejected object
+pixels must not be confused with uncovered background. Non-finite/out-of-range
+depth uses a conservative far value rather than poisoning gather weights.
+
+This is not live guest blur activation. The donor replaces an explicitly named
+camera-blur fragment pass, consuming its unit-0 scene copy, unit-1 depth and title
+constant strength; it does not add another blur at arbitrary presentation time.
+RPCS3 still needs named-pass identification, exact source/target/depth matching,
+replaceable command ownership, prefix-local claims and original-draw fallback.
+Applying it blindly to the last display copy would double a title's existing blur
+and is not an implementation of that donor contract. Reverse-depth applicability
+and per-title strength/shutter semantics also remain open.
+
+Evidence: Run-ReuseTests.ps1 -Targets motion_blur executes seven native WARP
+frames with padded readback. A CPU KxK oracle checks tile reduction and first-win
+opposite-vector ties; a separate neighbour oracle checks the 3x3 maximum. Tests
+verify partial tiles, K-length clamps, camera-only vectors, a blurred impulse,
+cut/zero/unset identity, exact alpha, signed HDR, NaN depth and frame-owned PSOs
+surviving cache replacement. GPU debug-layer errors are zero. Temporal AA and
+motion-target regressions pass. All 17 renderer units compile for App, source
+SHA256 7b1dba20b2e9beb2bb957c7461373e2772dcb6565d3c45d526754280fcbccc43.
+No guest blur replacement, final core link, gameplay or Xbox validation is claimed.
+
+
+## Replaceable isolated command intervals
+
+Command segments now support one optional replacement of the closed interval
+between two adjacent split boundaries, alongside the existing after-boundary
+insertion. The plan must identify both the original command-list COM object and
+its globally unique recording incarnation. Reusing boundary numbers, or Reset on
+the same COM object, cannot make an old plan valid for a new recording. Counter
+exhaustion refuses a split rather than wrapping an identifier.
+
+All interval, identity, alias and owner-capacity checks run before queue execution.
+Without an accepted replacement, ordinary submission executes the original pass.
+With one, only that interval is exchanged; prefix, optional insertion and tail
+remain ordered in one ExecuteCommandLists call. Original and alternative owners
+remain retained through the existing fence lifecycle, with capacity for 64 split
+segments plus one insertion and one replacement. Resource-storage submission
+forwards this optional plan and records the submission epoch once.
+
+Native WARP evidence: replacing a pass changes the observed value from 22 to 99
+and suppresses its independent side effect; fallback preserves both original
+writes. Invalid/nonadjacent intervals, aliases, missing original identity, zero
+incarnation and a stale plan after Reset on the same COM object are rejected
+before execution. The 64-boundary case submits and retains all 66 owners. The
+command_segments, batch, temporal_aa, temporal_depth and fidelityfx_inputs groups
+all pass. All 17 renderer units compile for App; source SHA256
+fea6b0f558489d893d442259bb390c42bd3081bb8cc3f7b873eba9a36d39d6ae.
+Logs: tests/build/pass-replacement-final-tests.log and
+ tests/build/pass-replacement-renderer-build.log.
+
+This completes replacement ownership infrastructure, not live motion-blur
+activation. Named guest fragment-pass identification, exact inputs/target matching
+and prefix-local motion capture still need integration before a blur replacement
+can be selected. No final core link, gameplay or Xbox validation is claimed.
+
+
+## Motion blur into the original guest destination
+
+create_motion_blur now accepts an optional distinct destination and its incoming
+state. Its format, size, device, single-sample shape and render-target capability
+must match the scene contract; aliases with source, depth or velocity and invalid
+destination states are rejected before commands are recorded. Creation remains
+command-free and retains the destination alongside all other frame owners.
+
+The source is copied only to the immutable gather input. The original destination
+is never initialized from source RGBA: the four-pass filter writes its RGB through
+the existing RGB-only PSO, preserving the destination's own alpha. It returns that
+destination to its supplied RENDER_TARGET, PIXEL_SHADER_RESOURCE or GENERIC_READ
+state. The separate-output mode retains its original source-alpha semantics.
+Borrowed destination memory is not charged as a fresh allocation; the immutable
+input and three reductions remain included in the 256 MiB allocation budget.
+
+The native fixture now runs ten WARP frames. Separate RGBA8 and signed HDR targets
+start with RGB and alpha deliberately different from the source. Readbacks prove
+filtered RGB equality with the separate-output path and exact destination alpha;
+a cut copies source RGB while still preserving destination alpha. All three
+supported incoming states are exercised. A real four-pass blur is also submitted
+as a command-interval replacement: the original list's poison RGBA clear is not
+executed, while the replacement produces filtered RGB with the original alpha.
+Alias/state rejection and the existing tile/gather cases pass. Both motion_blur
+and command_segments targets pass, with the blur fixture reporting debug=1,
+errors=0. Log: tests/build/motion-blur-destination-tests.log.
+
+All 17 renderer units compile for App; source SHA256
+ ae6f7609d08313e5d87aafff0db6557127157c011dca718aefbcf7173e20c74d.
+Log: tests/build/motion-blur-destination-renderer.log. Live named-pass selection
+and capture are still pending; this does not establish guest gameplay behavior.
+For that next integration, donor fp_addr is the raw shader_program command word
+(offset plus location bits), not RPCS3's shader-cache ID or its analysed program
+start offset. RSXThread::prefetch_fragment_program can advance the latter past
+leading instructions, so using current_fragment_program.offset as the raw donor
+identifier would silently select a different address in those cases.
