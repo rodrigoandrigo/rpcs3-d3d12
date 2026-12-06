@@ -10,6 +10,7 @@
 #include "d3dx12.h"
 #include "../Common/BufferUtils.h"
 #include "D3D12Formats.h"
+#include "D3D12Primitives.h"
 #include "../rsx_methods.h"
 
 
@@ -92,6 +93,24 @@ void D3D12GSRender::upload_and_bind_vertex_shader_constants(size_t descriptor_in
 	const auto constant_ids = d3d12::vertex_constant_upload_ids(
 		m_current_vertex_shader->vertex_constants_indexed, m_current_vertex_shader->vertex_constant_ids);
 	GRAPH_frontend().fill_vertex_program_constants_data(mapped_buffer, constant_ids);
+    if (m_scene_capture.active())
+    {
+        // Capture the full unrelocated CPU bank for a previous-object twin.
+        // Do not read upload-heap memory back or confuse compact IDs with c0-c3.
+        d3d12::temporal::motion_constants bank{};
+        GRAPH_frontend().fill_vertex_program_constants_data(bank.values.data(),{});
+        bank.zs = rsx::method_registers.viewport_scale_z();
+        bank.zo = rsx::method_registers.viewport_offset_z();
+        bank.branch_bits = rsx::method_registers.transform_branch_bits();
+        GRAPH_frontend().fill_scale_offset_data(bank.scale_offset.data(),true);
+        m_pending_motion_constants = m_motion_history.keep(bank);
+        d3d12::temporal::camera_constants camera{};
+        std::memcpy(camera.c,bank.values.data(),sizeof(camera.c));
+        camera.zs = bank.zs;camera.zo = bank.zo;
+        std::memcpy(camera.scale_offset,bank.scale_offset.data(),sizeof(camera.scale_offset));
+        m_scene_capture.camera(camera);
+    }
+
 	*(reinterpret_cast<u32*>((char *)mapped_buffer + (468 * 4 * sizeof(float)))) = rsx::method_registers.transform_branch_bits();
 	m_buffer_data.unmap(CD3DX12_RANGE(heap_offset, heap_offset + buffer_size));
 
@@ -144,58 +163,63 @@ D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* comma
         ensure(stride && clause.inline_vertex_array.size_bytes() % stride == 0);
         count = vertex_count = ::narrow<u32>(clause.inline_vertex_array.size_bytes() / stride);
     }
-    if (indexed)
+    // Assert the independent helper's ABI against the actual RSX enum.
+#define CHECK_PRIMITIVE(name) static_assert(static_cast<unsigned>(rsx::primitive_type::name) == static_cast<unsigned>(d3d12::primitive::name))
+    CHECK_PRIMITIVE(points);CHECK_PRIMITIVE(lines);CHECK_PRIMITIVE(line_loop);CHECK_PRIMITIVE(line_strip);
+    CHECK_PRIMITIVE(triangles);CHECK_PRIMITIVE(triangle_strip);CHECK_PRIMITIVE(triangle_fan);
+    CHECK_PRIMITIVE(quads);CHECK_PRIMITIVE(quad_strip);CHECK_PRIMITIVE(polygon);
+#undef CHECK_PRIMITIVE
+    m_draw_topology = get_primitive_topology(clause.primitive);
+    const auto mode = static_cast<d3d12::primitive>(clause.primitive);
+    const bool expand = indexed || !is_primitive_native(clause.primitive) || clause.primitive == rsx::primitive_type::quad_strip;
+    if (expand)
     {
-        const auto source = GRAPH_frontend().get_raw_index_array(clause);
-        const auto type = clause.is_immediate_draw ? rsx::index_array_type::u32 : rsx::method_registers.index_type();
-        const u32 index_size = get_index_type_size(type);
-        const auto bytes = utils::align(static_cast<usz>(get_index_count(clause.primitive, count)) * index_size, 256u);
-        const auto offset = m_buffer_data.alloc<256>(std::max<usz>(bytes, 256));
-        auto* data = m_buffer_data.map<std::byte>(offset);
-        std::memset(data, 0, bytes);
-        const auto [min_index, max_index, written] = write_index_array_data_to_buffer(
-            {data, bytes}, source, type, clause.primitive,
-            rsx::method_registers.restart_index_enabled(), rsx::method_registers.restart_index(),
-            [](auto primitive) { return !is_primitive_native(primitive); });
-        count = written;
-        if (!count)
+        d3d12::assembled_indices assembled;
+        if (indexed)
         {
-            m_buffer_data.unmap(CD3DX12_RANGE(offset, offset + bytes));
-            return {true, 0, {}};
+            const auto source = GRAPH_frontend().get_raw_index_array(clause);
+            const auto type = clause.is_immediate_draw ? rsx::index_array_type::u32 : rsx::method_registers.index_type();
+            assembled = d3d12::assemble_big_endian(mode, source.data(), source.size_bytes(), get_index_type_size(type),
+                rsx::method_registers.restart_index_enabled(), rsx::method_registers.restart_index());
+            if (!assembled.values.empty())
+            {
+                ensure(assembled.maximum != UINT32_MAX, "RSX index cannot address a 2^32 vertex stream");
+                vertex_count = assembled.maximum + 1;
+            }
         }
-        ensure(max_index != umax);
-        vertex_count = max_index + 1;
+        else
+        {
+            ensure(vertex_count <= UINT32_MAX - m_vertex_index_offset);
+            vertex_count += m_vertex_index_offset;
+            assembled = d3d12::assemble_arrays(mode, count);
+        }
+        count = ::narrow<u32>(assembled.values.size());
+        if (!count) return {true, 0, {}};
+        const usz bytes = assembled.values.size() * sizeof(u32);
+        const auto offset = m_buffer_data.alloc<256>(bytes);
+        auto* data = m_buffer_data.map<std::byte>(offset);
+        std::memcpy(data, assembled.values.data(), bytes);
         m_buffer_data.unmap(CD3DX12_RANGE(offset, offset + bytes));
         const D3D12_INDEX_BUFFER_VIEW view{m_buffer_data.get_heap()->GetGPUVirtualAddress() + offset,
-            ::narrow<UINT>(bytes), get_index_type(type)};
+            ::narrow<UINT>(bytes), DXGI_FORMAT_R32_UINT};
+        m_current_index_view=view;
         command_list->IASetIndexBuffer(&view);
+        indexed = true;
+        m_draw_topology = assembled.topology;
     }
     else
     {
         ensure(vertex_count <= UINT32_MAX - m_vertex_index_offset);
         vertex_count += m_vertex_index_offset;
-        if (!is_primitive_native(clause.primitive))
-        {
-            ensure(count <= 65535, "Legacy primitive expansion exceeds its 16-bit index range");
-            const u32 expanded = get_index_count(clause.primitive, count);
-            const usz bytes = utils::align(static_cast<usz>(expanded) * sizeof(u16), 256u);
-            const auto offset = m_buffer_data.alloc<256>(std::max<usz>(bytes, 256));
-            auto* data = m_buffer_data.map<char>(offset);
-            std::memset(data, 0, bytes);
-            write_index_array_for_non_indexed_non_native_primitive_to_buffer(data, clause.primitive, count);
-            m_buffer_data.unmap(CD3DX12_RANGE(offset, offset + bytes));
-            const D3D12_INDEX_BUFFER_VIEW view{m_buffer_data.get_heap()->GetGPUVirtualAddress() + offset,
-                ::narrow<UINT>(bytes), DXGI_FORMAT_R16_UINT};
-            command_list->IASetIndexBuffer(&view);
-            indexed = true;
-            count = expanded;
-        }
     }
     if (!count) return {indexed, 0, {}};
     const auto [persistent_bytes, volatile_bytes] = calculate_memory_requirements(layout, 0, vertex_count);
     const usz volatile_base = utils::align(persistent_bytes, 4u);
     const usz total = utils::align(volatile_base + volatile_bytes, 4u);
-    ensure(total && total <= m_vertex_buffer_data->GetDesc().Width, "D3D12 vertex stream exceeds GPU buffer");
+    d3d12::reserve_buffer(m_device.Get(), m_vertex_buffer_data, total,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, [this](ComPtr<ID3D12Resource> old) {
+            get_current_resource_storage().dirty_textures.push_back(std::move(old));
+        });
     const auto offset = m_buffer_data.alloc<256>(total);
     auto* data = m_buffer_data.map<std::byte>(offset);
     std::memset(data, 0, total);

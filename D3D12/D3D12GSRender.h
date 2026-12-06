@@ -10,8 +10,26 @@
 #include "d3dx12.h"
 #include "D3D12MemoryHelpers.h"
 #include "D3D12MSAA.h"
+#include "D3D12FormatAlias.h"
+#include "D3D12PostProcess.h"
+#include "D3D12SMAA.h"
+#include "D3D12HDR.h"
+#include "D3D12TemporalCapture.h"
+#include "D3D12MotionHistory.h"
+#include "D3D12MotionCamera.h"
+#include "D3D12MotionTargets.h"
+#include "D3D12TemporalSplit.h"
+#include "D3D12TemporalDepth.h"
+#include "D3D12TemporalAA.h"
+#include "D3D12FidelityFX.h"
+#include "D3D12FidelityFXInputs.h"
+#include "D3D12FidelityFXDispatch.h"
+#include "D3D12FidelityFXOutput.h"
+#include "D3D12TemporalJitter.h"
+#include "D3D12TemporalJitterUpload.h"
 #include <future>
 #include <deque>
+#include <unordered_set>
 #include "D3D12CpuAccess.h"
 
 
@@ -70,11 +88,16 @@ private:
 
 	PipelineStateObjectCache m_pso_cache;
 	std::tuple<ComPtr<ID3D12PipelineState>, size_t, size_t> m_current_pso;
+	D3D12PipelineProperties m_current_pipeline_properties{};
 	const Shader* m_current_vertex_shader = nullptr;
 	const Shader* m_current_fragment_shader = nullptr;
 	std::array<s32, 32> m_vertex_layout_state{};
 	u32 m_vertex_index_offset = 0;
+	D3D12_INDEX_BUFFER_VIEW m_current_index_view{};
+	std::array<float,4> m_current_blend_factor{1,1,1,1};
+	D3D12_PRIMITIVE_TOPOLOGY m_draw_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	void emit_draw();
+	void reclaim_batch_capacity();
 
 	struct
 	{
@@ -108,6 +131,7 @@ private:
 	 */
 	shader m_output_scaling_pass;
 
+	std::uint64_t m_submission_epoch = 0;
 	resource_storage m_per_frame_storage[2];
 	resource_storage &get_current_resource_storage();
 	resource_storage &get_non_current_resource_storage();
@@ -116,7 +140,62 @@ private:
 	d3d12_data_heap m_buffer_data;
 	d3d12_data_heap m_readback_resources;
 	ComPtr<ID3D12Resource> m_vertex_buffer_data;
+	d3d12::alias_pipelines m_alias_pipelines;
+	d3d12::spatial_pipelines m_spatial_pipelines;
+	d3d12::smaa_pipelines m_smaa_pipelines;
+	d3d12::hdr_pipelines m_hdr_pipelines;
 
+	d3d12::temporal::motion_gpu_pipelines m_motion_gpu_pipelines;
+	std::shared_ptr<d3d12::temporal::motion_targets> m_current_motion_targets;
+    bool m_motion_target_failed = false;
+    bool m_object_motion_enabled = false;
+    std::unordered_map<ID3D12Resource*,std::shared_ptr<d3d12::temporal::motion_targets>> m_frame_motion_targets;
+    std::unordered_set<ID3D12Resource*> m_incomplete_motion_targets;
+    std::uint64_t m_frame_motion_bytes = 0;
+    std::vector<u32> m_motion_emitted{0};
+    std::unordered_map<ID3D12PipelineState*,std::pair<ComPtr<ID3D12PipelineState>,ComPtr<ID3D12PipelineState>>> m_motion_pipeline_cache;
+    bool bind_motion_draw(unsigned slot, size_t draw_id);
+    bool bind_depth_jitter_draw();
+    std::unordered_map<ID3D12PipelineState*,std::pair<ComPtr<ID3D12PipelineState>,ComPtr<ID3D12PipelineState>>> m_depth_jitter_pipelines;
+
+	d3d12::temporal::scene_capture m_scene_capture;
+	std::unordered_map<u64,std::unique_ptr<Shader>> m_motion_shaders;
+	size_t m_motion_shader_bytes = 0;
+	bool m_motion_shader_limit_logged = false;
+	void prepare_motion_shader(const Shader* original, bool vertex, bool alpha_blended=false, bool depth_jitter=false);
+	d3d12::temporal::motion_history m_motion_history;
+	d3d12::temporal::motion_camera_history m_motion_camera;
+	double m_scene_start_time = 0;
+	std::shared_ptr<const d3d12::temporal::motion_constants> m_pending_motion_constants;
+	bool record_motion_draw(unsigned slot, unsigned mask);
+    d3d12::temporal::depth_snapshot_cache m_temporal_depth_cache;
+    std::shared_ptr<d3d12::temporal::depth_snapshot> m_current_temporal_depth;
+    std::shared_ptr<d3d12::temporal::motion_targets> m_current_temporal_motion;
+    std::optional<d3d12::command_segment> m_temporal_insertion;
+    d3d12::temporal::taa_pipeline_cache m_taa_pipelines;
+    d3d12::temporal::taa_history m_taa_history;
+    std::shared_ptr<d3d12::temporal::taa_scene_pass> m_pending_taa;
+    d3d12::temporal::taa_identity m_pending_taa_identity{};
+    ComPtr<ID3D12Resource> m_taa_scene_owner;
+    std::uint64_t m_taa_sequence=0;
+    bool m_taa_enabled=false;
+    d3d12::temporal::jitter_sequence m_jitter_sequence;
+    std::array<float,2> m_previous_jitter{};
+    std::vector<d3d12::temporal::jitter_draw> m_jitter_draws;
+    std::vector<d3d12::temporal::jitter_upload_bank> m_jitter_banks;
+    d3d12::temporal::jitter_upload_bank m_pending_jitter_bank;
+    std::unique_ptr<d3d12::temporal::jitter_upload_patch> m_pending_jitter_patch;
+    d3d12::temporal::taa_jitter m_pending_taa_jitter{};
+    bool m_jitter_overflow=false;
+    bool m_temporal_depth_failed = false;
+    bool m_temporal_split_capture = false;
+    bool m_temporal_prefix_tainted = false;
+    std::uint64_t m_scene_submission_epoch = 0;
+    std::vector<d3d12::temporal::copy_boundary> m_temporal_boundaries;
+    std::optional<d3d12::temporal::copy_boundary> m_pending_temporal_boundary;
+    void capture_temporal_boundary(bool indexed);
+	bool m_scene_capture_enabled = false;
+	void finish_scene_capture(ID3D12Resource* display, u32 width, u32 height);
 	rsx::render_targets m_rtts;
 
 	INT m_descriptor_stride_srv_cbv_uav;

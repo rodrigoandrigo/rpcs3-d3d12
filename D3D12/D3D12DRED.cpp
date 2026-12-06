@@ -79,7 +79,7 @@ namespace d3d12
 				const D3D12_AUTO_BREADCRUMB_OP* hist, const op_texts& texts)
 			{
 				const u32 last = lastp ? *lastp : 0;
-				rsx_log.always("[DRED] list %p: %u ops, last completed %u, %u markers", list, count, last, texts.count);
+				rsx_log.always()("[DRED] list %p: %u ops, last completed %u, %u markers", list, count, last, texts.count);
 
 				// What the list did before it stopped.
 				u32 draws = 0, clears = 0, copies = 0, barriers = 0;
@@ -95,7 +95,7 @@ namespace d3d12
 					else if (op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER)
 						barriers++;
 				}
-				rsx_log.always("[DRED]   done before it: %u draws, %u clears, %u copies, %u barriers", draws, clears, copies, barriers);
+				rsx_log.always()("[DRED]   done before it: %u draws, %u clears, %u copies, %u barriers", draws, clears, copies, barriers);
 
 				// The GPU works on several draws at once: the first one not done is
 				// where it stopped, or a draw or two after it.
@@ -107,11 +107,11 @@ namespace d3d12
 					if (const wchar_t* t = texts.text_at(k))
 					{
 						// fmt_class_string<const wchar_t*> prints wide text as UTF-8.
-						rsx_log.always("[DRED]   %s%5u %s: %s", k == last ? ">>" : "  ", k, breadcrumb_op_name(op), t);
+						rsx_log.always()("[DRED]   %s%5u %s: %s", k == last ? ">>" : "  ", k, breadcrumb_op_name(op), t);
 					}
 					else
 					{
-						rsx_log.always("[DRED]   %s%5u %s", k == last ? ">>" : "  ", k, breadcrumb_op_name(op));
+						rsx_log.always()("[DRED]   %s%5u %s", k == last ? ">>" : "  ", k, breadcrumb_op_name(op));
 					}
 				}
 			}
@@ -119,14 +119,14 @@ namespace d3d12
 			void dred_page_faults(const D3D12_DRED_PAGE_FAULT_OUTPUT& po)
 			{
 				if (po.PageFaultVA)
-					rsx_log.always("[DRED] page fault VA 0x%016llx", po.PageFaultVA);
+					rsx_log.always()("[DRED] page fault VA 0x%016llx", po.PageFaultVA);
 				else
-					rsx_log.always("[DRED] page fault VA 0x0 (none recorded)");
+					rsx_log.always()("[DRED] page fault VA 0x0 (none recorded)");
 
 				for (auto* a = po.pHeadExistingAllocationNode; a; a = a->pNext)
-					rsx_log.always("[DRED]   existing alloc type %d %s", static_cast<int>(a->AllocationType), a->ObjectNameA ? a->ObjectNameA : "");
+					rsx_log.always()("[DRED]   existing alloc type %d %s", static_cast<int>(a->AllocationType), a->ObjectNameA ? a->ObjectNameA : "");
 				for (auto* a = po.pHeadRecentFreedAllocationNode; a; a = a->pNext)
-					rsx_log.always("[DRED]   freed alloc type %d %s", static_cast<int>(a->AllocationType), a->ObjectNameA ? a->ObjectNameA : "");
+					rsx_log.always()("[DRED]   freed alloc type %d %s", static_cast<int>(a->AllocationType), a->ObjectNameA ? a->ObjectNameA : "");
 			}
 		}
 
@@ -138,12 +138,12 @@ namespace d3d12
 			const HRESULT rr = device->GetDeviceRemovedReason();
 			if (rr == S_OK)
 				return;
-			rsx_log.always("[DRED] device removed: reason 0x%08x (%s)", static_cast<u32>(rr), removed_reason_text(rr));
+			rsx_log.always()("[DRED] device removed: reason 0x%08x (%s)", static_cast<u32>(rr), removed_reason_text(rr));
 
 			ComPtr<ID3D12DeviceRemovedExtendedData> dred;
 			if (FAILED(device->QueryInterface(IID_PPV_ARGS(dred.GetAddressOf()))) || !dred)
 			{
-				rsx_log.always("[DRED] no DRED interface");
+				rsx_log.always()("[DRED] no DRED interface");
 				return;
 			}
 
@@ -157,7 +157,7 @@ namespace d3d12
 					if (SUCCEEDED(dred1->GetAutoBreadcrumbsOutput1(&bo1)) && bo1.pHeadAutoBreadcrumbNode)
 					{
 						listed = true;
-						rsx_log.always("[DRED] version 1.2 output");
+						rsx_log.always()("[DRED] version 1.2 output");
 						for (auto* n = bo1.pHeadAutoBreadcrumbNode; n; n = n->pNext)
 						{
 							const op_texts texts{n->pBreadcrumbContexts, n->BreadcrumbContextsCount};
@@ -173,7 +173,7 @@ namespace d3d12
 				D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bo{};
 				if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&bo)) && bo.pHeadAutoBreadcrumbNode)
 				{
-					rsx_log.always("[DRED] version 1.0 output");
+					rsx_log.always()("[DRED] version 1.0 output");
 					for (auto* n = bo.pHeadAutoBreadcrumbNode; n; n = n->pNext)
 					{
 						const op_texts texts{};
@@ -198,7 +198,7 @@ namespace d3d12
 			if (rr == S_OK)
 				return;
 			s_reported = true;
-			rsx_log.always("the D3D12 graphics device was lost (seen at %s): %s, 0x%08x. Nothing more can be drawn;"
+			rsx_log.always()("the D3D12 graphics device was lost (seen at %s): %s, 0x%08x. Nothing more can be drawn;"
 				" the game needs a restart.", where, removed_reason_text(rr), static_cast<u32>(rr));
 			report(device);
 		}

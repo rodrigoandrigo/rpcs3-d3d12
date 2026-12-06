@@ -16,6 +16,7 @@
 #include <locale>
 #include <codecvt>
 #include <cmath>
+#include <cstdlib>
 #include "d3dx12.h"
 #include <d3d11on12.h>
 #include "D3D12Formats.h"
@@ -23,6 +24,10 @@
 #include "D3D12PipelineLibrary.h"
 #include "D3D12ShaderCache.h"
 #include "D3D12DRED.h"
+#include "D3D12MotionShader.h"
+#include "D3D12MotionPipeline.h"
+#include "D3D12TemporalAA.h"
+#include "D3D12TemporalJitter.h"
 #include "../rsx_methods.h"
 
 PFN_D3D12_CREATE_DEVICE wrapD3D12CreateDevice;
@@ -230,8 +235,10 @@ D3D12GSRender::D3D12GSRender(utils::serial* ar)
 	d3d12::diagnostics::setup(m_device.Get());
 
 	m_per_frame_storage[0].init(m_device.Get());
+    m_per_frame_storage[0].submission_epoch=&m_submission_epoch;
 	m_per_frame_storage[0].reset();
 	m_per_frame_storage[1].init(m_device.Get());
+    m_per_frame_storage[1].submission_epoch=&m_submission_epoch;
 	m_per_frame_storage[1].reset();
 
 	m_output_scaling_pass.init(m_device.Get(), m_command_queue.Get());
@@ -248,7 +255,10 @@ D3D12GSRender::D3D12GSRender(utils::serial* ar)
 
 	m_rtts.init(m_device.Get());
 	m_readback_resources.init(m_device.Get(), 1024 * 1024 * 128, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-	m_buffer_data.init(m_device.Get(), 1024 * 1024 * 896, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+	m_buffer_data.init(m_device.Get(), 1024 * 1024 * 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+	m_buffer_data.set_retainer([this](ComPtr<ID3D12Resource> old) {
+		get_current_resource_storage().dirty_textures.push_back(std::move(old));
+	});
 
 	CHECK_HRESULT(
 		m_device->CreateCommittedResource(
@@ -296,6 +306,16 @@ D3D12GSRender::~D3D12GSRender()
 
 void D3D12GSRender::on_init_thread()
 {
+    const char* capture = std::getenv("RPCS3_D3D12_SCENE_CAPTURE");
+    const char* object_motion = std::getenv("RPCS3_D3D12_OBJECT_MOTION");
+    const char* split_capture=std::getenv("RPCS3_D3D12_TAA_CAPTURE");
+    const char* taa=std::getenv("RPCS3_D3D12_TAA");
+    m_taa_enabled=taa&&std::strcmp(taa,"1")==0;
+    m_temporal_split_capture=m_taa_enabled||(split_capture&&std::strcmp(split_capture,"1")==0);
+    m_object_motion_enabled = m_temporal_split_capture || (object_motion && std::strcmp(object_motion,"1") == 0);
+    m_scene_capture_enabled = m_object_motion_enabled || (capture && std::strcmp(capture,"1") == 0);
+    m_scene_capture.enable(m_scene_capture_enabled);
+
 	if (!m_device)
 	{
 		//Init must have failed
@@ -311,8 +331,7 @@ bool D3D12GSRender::release_GCM_label(u32, u32, u32)
 	copy_render_target_to_dma_location();
 	auto& storage = get_current_resource_storage();
 	CHECK_HRESULT(storage.command_list->Close());
-	ID3D12CommandList* commands = storage.command_list.Get();
-	m_command_queue->ExecuteCommandLists(1, &commands);
+	storage.execute(m_command_queue.Get());
 	wait_for_command_queue(m_device.Get(), m_command_queue.Get());
 	storage.set_new_command_list();
 	return false;
@@ -323,8 +342,7 @@ void D3D12GSRender::on_semaphore_acquire_wait()
 	process_surface_requests();
 	auto& storage = get_current_resource_storage();
 	CHECK_HRESULT(storage.command_list->Close());
-	ID3D12CommandList* commands = storage.command_list.Get();
-	m_command_queue->ExecuteCommandLists(1, &commands);
+	storage.execute(m_command_queue.Get());
 	storage.set_new_command_list();
 }
 
@@ -363,8 +381,37 @@ void D3D12GSRender::end()
 	thread::end();
 }
 
+// Capacity submissions are independent of guest flips: no Present, publication,
+// implicit clear or guest semaphore write. Queue completion gates every reuse.
+void D3D12GSRender::reclaim_batch_capacity()
+{
+	auto& storage = get_current_resource_storage();
+	if (m_buffer_data.batch_bytes() < 64ull * 1024 * 1024 &&
+		storage.retired_descriptor_heaps.size() < 4 &&
+		storage.recorded_objects.bytes() < 512ull * 1024 * 1024 &&
+		storage.render_targets_descriptors_heap_index + 8 <= 10000 &&
+		storage.depth_stencil_descriptor_heap_index + 2 <= 10000)
+		return;
+	CHECK_HRESULT(storage.command_list->Close());
+	storage.execute(m_command_queue.Get());
+	wait_for_command_queue(m_device.Get(), m_command_queue.Get());
+	storage.reset();
+	storage.dirty_textures.clear();
+	storage.temporary_passes.clear();
+	storage.retired_descriptor_heaps.clear();
+	storage.recorded_objects.clear_completed();
+	storage.ram_framebuffer.Reset();
+	m_buffer_data.reset_completed();
+	m_readback_resources.reset_completed();
+	m_graphics_state |= rsx::pipeline_state::rtt_config_dirty;
+	d3d12::set_sample_positions(m_device.Get(), storage.command_list.Get(), m_active_sample_pattern);
+}
+
 void D3D12GSRender::emit_draw()
 {
+	// Recorded objects own pending GPU uses independently of cache membership.
+	m_texture_cache.trim_to_budget();
+	reclaim_batch_capacity();
 	std::chrono::time_point<steady_clock> start_duration = steady_clock::now();
 	prepare_render_targets(get_current_resource_storage().command_list.Get());
 	if (!m_graphics_state.test(rsx::pipeline_state::rtt_config_valid)) return;
@@ -378,6 +425,8 @@ void D3D12GSRender::emit_draw()
 	{
 		return;
 	}
+    prepare_motion_shader(m_current_vertex_shader,true);
+    prepare_motion_shader(m_current_fragment_shader,false);
 
 	std::chrono::time_point<steady_clock> rtt_duration_start = steady_clock::now();
 	prepare_render_targets(get_current_resource_storage().command_list.Get());
@@ -387,6 +436,9 @@ void D3D12GSRender::emit_draw()
 
 	std::chrono::time_point<steady_clock> vertex_index_duration_start = steady_clock::now();
 
+	// A draw uses one raw stream, two constant tables, 16 pixel and four vertex
+	// textures. Reserve before capturing indices; never rewrite an in-flight heap.
+	get_current_resource_storage().reserve_draw_descriptors(23, 20);
 	size_t currentDescriptorIndex = get_current_resource_storage().descriptors_heap_index;
 
 	size_t vertex_count;
@@ -396,10 +448,20 @@ void D3D12GSRender::emit_draw()
 	if (!vertex_count) return;
 
 	UINT vertex_buffer_count = static_cast<UINT>(vertex_buffer_views.size());
+	if (m_scene_capture.active() && m_scene_start_time == 0)
+    {
+		m_scene_start_time = std::chrono::duration<double>(steady_clock::now().time_since_epoch()).count();
+        m_scene_submission_epoch=m_submission_epoch;
+    }
+	m_scene_capture.begin_draw();
+	m_pending_motion_constants.reset();
+    m_pending_jitter_bank={};
 	const size_t texture_count = std::get<2>(m_current_pso);
 	if (texture_count) upload_textures(get_current_resource_storage().command_list.Get(), texture_count);
 	if (current_vp_metadata.referenced_textures_mask)
 		upload_vertex_textures(get_current_resource_storage().command_list.Get());
+
+    capture_temporal_boundary(indexed_draw);
 
 	std::chrono::time_point<steady_clock> vertex_index_duration_end = steady_clock::now();
 	m_timers.vertex_index_duration += std::chrono::duration_cast<std::chrono::microseconds>(vertex_index_duration_end - vertex_index_duration_start).count();
@@ -408,16 +470,6 @@ void D3D12GSRender::emit_draw()
 	// Switching descriptor heaps invalidates root tables. Switch before binding
 	// any tables, and never overwrite descriptors still referenced by the GPU.
 	auto& storage = get_current_resource_storage();
-	if (storage.current_sampler_index + 20 > 2048)
-	{
-		ensure(storage.sampler_descriptors_heap_index == 0, "D3D12 per-frame sampler heaps exhausted");
-		storage.sampler_descriptors_heap_index = 1;
-		storage.current_sampler_index = 0;
-		ID3D12DescriptorHeap* heaps[] = {storage.descriptors_heap.Get(), storage.sampler_descriptor_heap[1].Get()};
-		storage.command_list->SetDescriptorHeaps(2, heaps);
-	}
-	ensure(storage.descriptors_heap_index + vertex_buffer_count + 22 <= 50000,
-		"D3D12 per-frame resource descriptors exhausted");
 	ID3D12DescriptorHeap* draw_heaps[] = {storage.descriptors_heap.Get(),
 		storage.sampler_descriptor_heap[storage.sampler_descriptors_heap_index].Get()};
 	storage.command_list->SetDescriptorHeaps(2, draw_heaps);
@@ -474,6 +526,7 @@ void D3D12GSRender::emit_draw()
 		d3d12::diagnostics::mark(get_current_resource_storage().command_list.Get(), marker.c_str());
 	}
 
+	get_current_resource_storage().recorded_objects.hold(std::get<0>(m_current_pso).Get());
 	get_current_resource_storage().command_list->SetPipelineState(std::get<0>(m_current_pso).Get());
 
 	std::chrono::time_point<steady_clock> texture_duration_start = steady_clock::now();
@@ -551,7 +604,70 @@ void D3D12GSRender::emit_draw()
 	get_current_resource_storage().command_list->RSSetScissorRects(1, d3d12::address_of(::get_scissor(rsx::method_registers.scissor_origin_x(), rsx::method_registers.scissor_origin_y(),
 		rsx::method_registers.scissor_width(), rsx::method_registers.scissor_height())));
 
-	get_current_resource_storage().command_list->IASetPrimitiveTopology(get_primitive_topology(rsx::method_registers.current_draw_clause.primitive));
+	get_current_resource_storage().command_list->IASetPrimitiveTopology(m_draw_topology);
+
+    if (m_scene_capture.active())
+    {
+        unsigned count = 0, slot = 0;
+        for (unsigned i = 0; i < 4; ++i) if (m_rtts.m_bound_render_targets[i].second) { ++count; slot = i; }
+        // The donor tracks one colour target per draw; do not silently infer
+        // which MRT carries the scene. An incomplete frame is never selected.
+        if (count > 1) m_scene_capture.invalidate();
+        else if (count == 1)
+        {
+            unsigned mask = (rsx::method_registers.color_mask_r(slot) ? 1 : 0) |
+                (rsx::method_registers.color_mask_g(slot) ? 2 : 0) |
+                (rsx::method_registers.color_mask_b(slot) ? 4 : 0) |
+                (rsx::method_registers.color_mask_a(slot) ? 8 : 0);
+            m_scene_capture.commit(m_device.Get(),m_rtts.m_bound_render_targets[slot].second,
+                m_rtts.m_bound_depth_stencil.second,rsx::method_registers.depth_test_enabled(),
+                rsx::method_registers.depth_write_enabled(),
+                (rsx::method_registers.blend_enabled_mask() & (1u << slot)) != 0,mask);
+            const bool motion_bound = record_motion_draw(slot,mask);
+            if (m_object_motion_enabled && (mask & 7) && !motion_bound)
+                m_incomplete_motion_targets.insert(m_rtts.m_bound_render_targets[slot].second);
+        }
+    }
+
+    if(m_taa_enabled&&m_scene_capture.active())
+    {
+        if(m_jitter_draws.size()>=16384)m_jitter_overflow=true;
+        else
+        {
+            d3d12::temporal::jitter_draw draw{};
+            unsigned targets=0;
+            for(unsigned slot=0;slot<4;++slot)if(auto* target=m_rtts.m_bound_render_targets[slot].second)
+            {
+                ++targets;draw.color=reinterpret_cast<std::uintptr_t>(target);
+                draw.color_mask=(rsx::method_registers.color_mask_r(slot)?1u:0u)|
+                    (rsx::method_registers.color_mask_g(slot)?2u:0u)|(rsx::method_registers.color_mask_b(slot)?4u:0u)|
+                    (rsx::method_registers.color_mask_a(slot)?8u:0u);
+            }
+            if(targets>1)m_jitter_overflow=true;
+            if(targets<=1&&!draw.color_mask)bind_depth_jitter_draw();
+            draw.depth=reinterpret_cast<std::uintptr_t>(m_rtts.m_bound_depth_stencil.second);
+            if(m_pending_jitter_bank.resource)draw.bank=m_pending_jitter_bank.resource->GetGPUVirtualAddress()+m_pending_jitter_bank.offset;
+            const auto& ids=m_current_vertex_shader->vertex_constant_ids;
+            draw.reads_c03=m_current_vertex_shader->vertex_constants_indexed;
+            if(!draw.reads_c03)
+            {
+                draw.reads_c03=true;
+                for(u16 c=0;c<4;++c)draw.reads_c03=draw.reads_c03&&std::find(ids.begin(),ids.end(),c)!=ids.end();
+            }
+            if(m_pending_motion_constants)
+            {
+                const auto& bank=*m_pending_motion_constants;
+                std::memcpy(draw.camera.c,bank.values.data(),sizeof(draw.camera.c));
+                draw.camera.zs=bank.zs;draw.camera.zo=bank.zo;std::memcpy(draw.camera.scale_offset,bank.scale_offset.data(),sizeof(draw.camera.scale_offset));
+            }
+            // Only a full integer viewport can establish the planner contract.
+            if(viewport.TopLeftX==0&&viewport.TopLeftY==0&&viewport.Width>0&&viewport.Height>0&&
+                viewport.Width<=D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION&&viewport.Height<=D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION&&
+                std::floor(viewport.Width)==viewport.Width&&std::floor(viewport.Height)==viewport.Height)
+            {draw.viewport_width=static_cast<unsigned>(viewport.Width);draw.viewport_height=static_cast<unsigned>(viewport.Height);}
+            m_jitter_draws.push_back(draw);m_jitter_banks.push_back(m_pending_jitter_bank);
+        }
+    }
 
 	if (indexed_draw)
 	{
@@ -564,6 +680,8 @@ void D3D12GSRender::emit_draw()
 		get_current_resource_storage().command_list->DrawInstanced((UINT)vertex_count, 1, 0, 0);
 	}
 
+
+
 	std::chrono::time_point<steady_clock> end_duration = steady_clock::now();
 	m_timers.draw_calls_duration += std::chrono::duration_cast<std::chrono::microseconds>(end_duration - start_duration).count();
 	m_timers.draw_calls_count++;
@@ -571,7 +689,7 @@ void D3D12GSRender::emit_draw()
 	if (g_cfg.video.debug_output)
 	{
 		CHECK_HRESULT(get_current_resource_storage().command_list->Close());
-		m_command_queue->ExecuteCommandLists(1, (ID3D12CommandList**)get_current_resource_storage().command_list.GetAddressOf());
+		get_current_resource_storage().execute(m_command_queue.Get());
 		get_current_resource_storage().set_new_command_list();
 	}
 }
@@ -595,9 +713,389 @@ bool is_flip_surface_in_global_memory(rsx::surface_target color_target)
 }
 }
 
+void D3D12GSRender::capture_temporal_boundary(bool indexed)
+{
+    if(!m_temporal_split_capture||!m_scene_capture.active()||m_temporal_prefix_tainted||m_submission_epoch!=m_scene_submission_epoch)return;
+    unsigned slot=0,count=0;
+    for(unsigned i=0;i<4;++i)if(m_rtts.m_bound_render_targets[i].second){slot=i;++count;}
+    if(count!=1)return;
+    const auto address=m_rtts.m_bound_render_targets[slot].first;
+    auto* display=m_rtts.m_bound_render_targets[slot].second;
+    u32 width=0,height=0;
+    for(const auto& buffer:display_buffers)
+        if(buffer.width&&buffer.height&&address==rsx::get_address(buffer.offset,CELL_GCM_LOCATION_LOCAL))
+        {width=static_cast<u32>(buffer.width);height=static_cast<u32>(buffer.height);break;}
+    if(!width||!height)return;
+    const unsigned mask=(rsx::method_registers.color_mask_r(slot)?1u:0u)|
+        (rsx::method_registers.color_mask_g(slot)?2u:0u)|(rsx::method_registers.color_mask_b(slot)?4u:0u);
+    d3d12::temporal::selected_scene scene{};
+    if(m_scene_capture.provisional_copy(m_device.Get(),display,mask,width,height,scene)!=d3d12::temporal::scene_status::ready)return;
+    d3d12::temporal::copy_boundary boundary{};boundary.tag=scene.copy_draw;boundary.submission_epoch=m_submission_epoch;
+    boundary.motion_candidates=m_motion_history.current_size();boundary.jitter_draws=m_jitter_draws.size();boundary.display=display;
+    boundary.scene=m_scene_capture.resource(scene.surface.id);boundary.depth=m_scene_capture.resource(scene.depth);
+    if(!boundary.scene||!boundary.depth)return;
+    const auto color=boundary.scene->GetDesc(),depth=boundary.depth->GetDesc();
+    if(color.SampleDesc.Count!=1||depth.SampleDesc.Count!=1||color.Width!=depth.Width||color.Height!=depth.Height)return;
+    const auto motion_field=m_frame_motion_targets.find(boundary.scene.Get());
+    if(motion_field!=m_frame_motion_targets.end())boundary.motion_raw=motion_field->second->raw();
+    boundary.depth_state=m_rtts.m_bound_depth_stencil.second==boundary.depth.Get()?D3D12_RESOURCE_STATE_DEPTH_WRITE:D3D12_RESOURCE_STATE_GENERIC_READ;
+    // Prepare metadata allocation before changing command recording ownership.
+    m_temporal_boundaries.reserve(m_temporal_boundaries.size()+1);
+    auto& storage=get_current_resource_storage();const auto hr=storage.split_command_list(boundary.tag);CHECK_HRESULT(hr);
+    if(hr!=S_OK)return;
+    m_temporal_boundaries.push_back(std::move(boundary));
+    if(indexed)storage.command_list->IASetIndexBuffer(&m_current_index_view);
+    storage.command_list->OMSetBlendFactor(m_current_blend_factor.data());
+    d3d12::set_sample_positions(m_device.Get(),storage.command_list.Get(),m_active_sample_pattern);
+}
+
+void D3D12GSRender::prepare_motion_shader(const Shader* original, bool vertex, bool alpha_blended, bool depth_jitter)
+{
+    if (!m_scene_capture.active() || !original) return;
+    const u64 key = (u64(original->id) << 2) | (vertex?(depth_jitter?3u:1u):alpha_blended?2u:0u);
+    if (m_motion_shaders.contains(key)) return;
+    constexpr size_t max_bytes = 64 * 1024 * 1024;
+    if (m_motion_shaders.size() >= 256 || m_motion_shader_bytes >= max_bytes)
+    {
+        if (!m_motion_shader_limit_logged)
+        { rsx_log.warning("D3D12 motion shader diagnostic cache capacity reached"); m_motion_shader_limit_logged = true; }
+        return;
+    }
+    // A null entry remembers an unsupported/failed variant. Never replace the
+    // ordinary shader, PSO, root layout or draw when diagnostics cannot build it.
+    auto& entry = m_motion_shaders[key];
+    try
+    {
+        auto source = vertex ? (depth_jitter?d3d12::temporal::jitter_vertex_source(original->content):d3d12::temporal::motion_vertex_source(original->content)) :
+            d3d12::temporal::motion_fragment_source(original->content,alpha_blended);
+        if (!source) { rsx_log.notice("D3D12 motion shader %u/%u has no supported variant yet",original->id,vertex); return; }
+        if (source->size() > max_bytes - m_motion_shader_bytes) return;
+        auto variant = std::make_unique<Shader>();
+        variant->Compile(*source,original->shader_type);
+        variant->FinishCompile();
+        const size_t bytes = source->size() + variant->bytecode->GetBufferSize();
+        if (bytes > max_bytes - m_motion_shader_bytes) return;
+        variant->constant_offsets = original->constant_offsets;
+        variant->m_textureCount = original->m_textureCount;
+        variant->vertex_shader_input_count = original->vertex_shader_input_count;
+        variant->vertex_constant_ids = original->vertex_constant_ids;
+        variant->vertex_constants_indexed = original->vertex_constants_indexed;
+        m_motion_shader_bytes += bytes;
+        entry = std::move(variant);
+    }
+    catch (const std::exception& error)
+    { rsx_log.warning("D3D12 motion shader diagnostic compilation failed: %s",error.what()); }
+}
+
+bool D3D12GSRender::bind_motion_draw(unsigned slot, size_t draw_id)
+{
+    if (m_motion_target_failed || !m_scene_capture.active()) return false;
+    auto* scene = m_rtts.m_bound_render_targets[slot].second;
+    if (!scene || scene->GetDesc().SampleDesc.Count != 1 || scene->GetDesc().MipLevels != 1) return false;
+    if (scene->GetDesc().Format != DXGI_FORMAT_R8G8B8A8_UNORM && scene->GetDesc().Format != DXGI_FORMAT_R16G16B16A16_FLOAT) return false;
+    const bool blended=m_current_pipeline_properties.Blend.RenderTarget[0].BlendEnable!=FALSE;
+    if(blended)prepare_motion_shader(m_current_fragment_shader,false,true);
+    const auto vertex = m_motion_shaders.find((u64(m_current_vertex_shader->id)<<2)|1);
+    const auto fragment = m_motion_shaders.find((u64(m_current_fragment_shader->id)<<2)|(blended?2u:0u));
+    if (vertex == m_motion_shaders.end() || fragment == m_motion_shaders.end() || !vertex->second || !fragment->second) return false;
+    try
+    {
+        auto* base = std::get<0>(m_current_pso).Get();
+        auto found = m_motion_pipeline_cache.find(base);
+        if (found == m_motion_pipeline_cache.end())
+        {
+            if (m_motion_pipeline_cache.size() >= 256) return false;
+            auto original = D3D12Traits::describe_pipeline(*m_current_vertex_shader,*m_current_fragment_shader,m_current_pipeline_properties,m_shared_root_signature.Get());
+            auto desc = d3d12::temporal::motion_pipeline_desc(original,
+                {vertex->second->bytecode->GetBufferPointer(),vertex->second->bytecode->GetBufferSize()},
+                {fragment->second->bytecode->GetBufferPointer(),fragment->second->bytecode->GetBufferSize()});
+            if (!desc) return false;
+            ComPtr<ID3D12PipelineState> pipeline;
+            CHECK_HRESULT(d3d12::create_with_shader_recovery(m_device.Get(),*desc,pipeline,
+                vertex->second->loaded_from_disk,fragment->second->loaded_from_disk,
+                [&](const auto& d,auto& output){return d3d12::pso::create_cached(m_device.Get(),&d,output);},
+                [&](bool vs,D3D12_SHADER_BYTECODE& code){const auto& shader=vs?vertex->second:fragment->second;const HRESULT hr=shader->RecoverCachedBytecode();if(SUCCEEDED(hr))code={shader->bytecode->GetBufferPointer(),shader->bytecode->GetBufferSize()};return hr;}));
+            found = m_motion_pipeline_cache.emplace(base,std::make_pair(ComPtr<ID3D12PipelineState>(base),pipeline)).first;
+        }
+        auto& storage = get_current_resource_storage();
+        auto field = m_frame_motion_targets.find(scene);
+        if (field == m_frame_motion_targets.end())
+        {
+            if (m_frame_motion_targets.size() >= 8) return false;
+            constexpr u64 budget=256ull*1024*1024;
+            auto targets=d3d12::temporal::create_motion_targets(m_device.Get(),scene,budget-m_frame_motion_bytes);
+            storage.temporary_passes.push_back(targets); // retain before Clear or draw
+            m_frame_motion_bytes+=targets->allocation_bytes();
+            field=m_frame_motion_targets.emplace(scene,std::move(targets)).first;
+            field->second->begin(storage.command_list.Get());
+        }
+        // Count both textures even across skipped flips. Re-register on each
+        // draw so a completed capacity drain cannot lose a still-active field's
+        // allocation accounting after resetting command-storage references.
+        storage.recorded_objects.hold(field->second->raw(),field->second->allocation_bytes());
+        auto match=m_motion_history.latest(m_motion_camera.prediction(),m_motion_camera.reach(m_scene_start_time));
+        // Unmatched objects still stamp their ID. The final table rejects them
+        // per pixel instead of inventing a previous pose or replaying colour.
+        const auto& previous=match.previous?*match.previous:*m_pending_motion_constants;
+        auto constants=d3d12::temporal::pack_motion_constants(*m_pending_motion_constants,previous,
+            m_current_vertex_shader->vertex_constant_ids,m_current_vertex_shader->vertex_constants_indexed,::narrow<u32>(draw_id));
+        const auto offset=m_buffer_data.alloc<D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT>(sizeof(constants));
+        std::memcpy(m_buffer_data.map<void>(CD3DX12_RANGE(offset,offset+sizeof(constants))),&constants,sizeof(constants));
+        m_buffer_data.unmap(CD3DX12_RANGE(offset,offset+sizeof(constants)));
+        storage.recorded_objects.hold(found->second.second.Get());
+        D3D12_CPU_DESCRIPTOR_HANDLE targets[]{m_rtts.current_rtts_handle,field->second->raw_rtv()};
+        D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{m_buffer_data.get_heap()->GetGPUVirtualAddress()+offset,sizeof(constants)};
+        m_device->CreateConstantBufferView(&cbv,CD3DX12_CPU_DESCRIPTOR_HANDLE(storage.descriptors_heap->GetCPUDescriptorHandleForHeapStart()).Offset(m_current_transform_constants_buffer_descriptor_id,m_descriptor_stride_srv_cbv_uav));
+        storage.command_list->SetPipelineState(found->second.second.Get());
+        const auto* depth=m_rtts.m_bound_depth_stencil.second?&m_rtts.current_ds_handle:nullptr;
+        storage.command_list->OMSetRenderTargets(2,targets,FALSE,depth);
+        m_pending_jitter_bank={m_buffer_data.get_heap(),offset};
+        m_motion_emitted[draw_id]=1;
+        return true;
+    }
+    catch(const std::exception& error)
+    { m_motion_target_failed=true;rsx_log.warning("D3D12 object motion failed: %s",error.what());return false; }
+}
+
+bool D3D12GSRender::bind_depth_jitter_draw()
+{
+    if(!m_taa_enabled||!m_scene_capture.active()||!m_pending_motion_constants||
+        !m_rtts.m_bound_depth_stencil.second||m_rtts.m_bound_depth_stencil.second->GetDesc().SampleDesc.Count!=1)return false;
+    const auto& clause=rsx::method_registers.current_draw_clause;
+    if(clause.command==rsx::draw_command::inlined_array||clause.is_immediate_draw)return false;
+    prepare_motion_shader(m_current_vertex_shader,true,false,true);
+    const auto vertex=m_motion_shaders.find((u64(m_current_vertex_shader->id)<<2)|3);
+    if(vertex==m_motion_shaders.end()||!vertex->second)return false;
+    try
+    {
+        auto* base=std::get<0>(m_current_pso).Get();
+        auto found=m_depth_jitter_pipelines.find(base);
+        if(found==m_depth_jitter_pipelines.end())
+        {
+            if(m_depth_jitter_pipelines.size()>=128)return false;
+            const auto ordinary=D3D12Traits::describe_pipeline(*m_current_vertex_shader,*m_current_fragment_shader,m_current_pipeline_properties,m_shared_root_signature.Get());
+            auto desc=d3d12::temporal::jitter_depth_pipeline_desc(ordinary,
+                {vertex->second->bytecode->GetBufferPointer(),vertex->second->bytecode->GetBufferSize()});
+            if(!desc)return false;
+            ComPtr<ID3D12PipelineState> pipeline;
+            CHECK_HRESULT(d3d12::create_with_shader_recovery(m_device.Get(),*desc,pipeline,
+                vertex->second->loaded_from_disk,m_current_fragment_shader->loaded_from_disk,
+                [&](const auto& d,auto& output){return d3d12::pso::create_cached(m_device.Get(),&d,output);},
+                [&](bool vs,D3D12_SHADER_BYTECODE& code){auto* shader=vs?vertex->second.get():m_current_fragment_shader;const HRESULT hr=shader->RecoverCachedBytecode();if(SUCCEEDED(hr))code={shader->bytecode->GetBufferPointer(),shader->bytecode->GetBufferSize()};return hr;}));
+            found=m_depth_jitter_pipelines.emplace(base,std::make_pair(ComPtr<ID3D12PipelineState>(base),pipeline)).first;
+        }
+        const auto constants=d3d12::temporal::pack_motion_constants(*m_pending_motion_constants,*m_pending_motion_constants,
+            m_current_vertex_shader->vertex_constant_ids,m_current_vertex_shader->vertex_constants_indexed);
+        const auto offset=m_buffer_data.alloc<D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT>(sizeof(constants));
+        std::memcpy(m_buffer_data.map<void>(CD3DX12_RANGE(offset,offset+sizeof(constants))),&constants,sizeof(constants));
+        m_buffer_data.unmap(CD3DX12_RANGE(offset,offset+sizeof(constants)));
+        auto& storage=get_current_resource_storage();storage.recorded_objects.hold(found->second.second.Get());
+        D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{m_buffer_data.get_heap()->GetGPUVirtualAddress()+offset,sizeof(constants)};
+        m_device->CreateConstantBufferView(&cbv,CD3DX12_CPU_DESCRIPTOR_HANDLE(storage.descriptors_heap->GetCPUDescriptorHandleForHeapStart()).Offset(m_current_transform_constants_buffer_descriptor_id,m_descriptor_stride_srv_cbv_uav));
+        storage.command_list->SetPipelineState(found->second.second.Get());
+        m_pending_jitter_bank={m_buffer_data.get_heap(),offset};return true;
+    }
+    catch(const std::exception& error)
+    {rsx_log.warning("D3D12 depth jitter variant failed: %s",error.what());return false;}
+}
+
+bool D3D12GSRender::record_motion_draw(unsigned slot, unsigned mask)
+{
+    auto& regs = rsx::method_registers;
+    const auto& clause = regs.current_draw_clause;
+    const bool blended=(regs.blend_enabled_mask() & (1u << slot))!=0;
+    if (!m_scene_capture.active() || !regs.depth_test_enabled() || !(mask & 7) ||
+        (blended && !d3d12::temporal::motion_alpha_blend_supported(m_current_pipeline_properties.Blend.RenderTarget[0])) ||
+        clause.command == rsx::draw_command::inlined_array || clause.is_immediate_draw ||
+        !m_pending_motion_constants) return false;
+    // Exact donor-style state identity. Address/format equality is a heuristic
+    // for mesh identity, not proof that dynamic vertex bytes stayed unchanged.
+    std::vector<u32> key{m_current_vertex_shader->id,m_current_fragment_shader->id,
+        static_cast<u32>(clause.primitive),static_cast<u32>(clause.command),
+        regs.vertex_data_base_offset(),regs.vertex_data_base_index(),
+        m_rtts.m_bound_render_targets[slot].first,m_rtts.m_bound_depth_stencil.first,blended?1u:0u};
+    if (clause.command == rsx::draw_command::indexed)
+    { key.push_back(regs.index_array_address());key.push_back(regs.index_array_location());key.push_back(static_cast<u32>(regs.index_type())); }
+    for (unsigned i=0;i<16;++i)
+    {
+        const auto& array=regs.vertex_arrays_info[i];
+        key.push_back(array.size());
+        if(!array.size())continue;
+        key.push_back(i);key.push_back(array.offset());key.push_back(array.stride());
+        key.push_back(static_cast<u32>(array.type()));key.push_back(array.frequency());
+    }
+    for(unsigned i=0;i<2;++i)
+    {
+        const auto& texture=regs.fragment_textures[i];
+        key.push_back(texture.enabled());
+        if(!texture.enabled())continue;
+        key.push_back(texture.offset());key.push_back(texture.location());key.push_back(texture.format());
+        key.push_back(texture.width());key.push_back(texture.height());key.push_back(texture.pitch());
+    }
+    const auto before = m_motion_history.current_size();
+    m_motion_history.add(std::move(key),clause.get_range().first,m_pending_motion_constants,blended);
+    const auto count = m_motion_history.current_size();
+    if (count == before) return false;
+    m_motion_emitted.resize(count+1,0);
+    return m_object_motion_enabled && (mask & 7) == 7 && bind_motion_draw(slot,count);
+}
+
+void D3D12GSRender::finish_scene_capture(ID3D12Resource* display, u32 width, u32 height)
+{
+    if (!m_scene_capture_enabled) return;
+    m_pending_jitter_patch.reset();m_pending_taa.reset();
+    m_pending_taa_jitter={};m_pending_taa_jitter.previous_clip=m_previous_jitter;
+    ++m_taa_sequence;
+    d3d12::temporal::selected_scene selected{};
+    const auto status = m_scene_capture.select(display,width,height,selected);
+    rsx_log.notice("D3D12 scene capture: status=%u incomplete=%u draws=%u resources=%u scene_draws=%u camera_draw=%u",
+        static_cast<u32>(status),static_cast<u32>(m_scene_capture.incomplete()),
+        static_cast<u32>(m_scene_capture.draw_count()),static_cast<u32>(m_scene_capture.resource_count()),
+        static_cast<u32>(selected.draw_count),static_cast<u32>(selected.camera_draw));
+    m_temporal_insertion.reset();m_current_temporal_depth.reset();m_current_temporal_motion.reset();
+    m_pending_temporal_boundary.reset();
+    if(status==d3d12::temporal::scene_status::ready&&m_temporal_split_capture)
+        m_pending_temporal_boundary=d3d12::temporal::select_copy_boundary(m_temporal_boundaries,selected,display,
+            m_scene_submission_epoch,m_submission_epoch,get_current_resource_storage().segments,m_temporal_prefix_tainted);
+    if(m_temporal_split_capture)rsx_log.notice("D3D12 temporal split capture: boundaries=%u selected=%u epoch=%u",
+        static_cast<u32>(m_temporal_boundaries.size()),static_cast<u32>(m_pending_temporal_boundary.has_value()),
+        static_cast<u32>(m_scene_submission_epoch==m_submission_epoch));
+    m_temporal_boundaries.clear();
+    d3d12::temporal::motion_statistics motion{};
+    const bool ready = status == d3d12::temporal::scene_status::ready;
+    const bool discontinuity = m_scene_capture.incomplete() || m_motion_history.overflow() || !display ||
+        (status != d3d12::temporal::scene_status::no_copy && !ready);
+    const auto motion_prefix=m_pending_temporal_boundary?m_pending_temporal_boundary->motion_candidates:
+        d3d12::temporal::motion_history::max_draws+1;
+    std::vector<d3d12::temporal::motion_match> matches;
+    if (!discontinuity) matches = m_motion_history.match(m_motion_camera.prediction(),m_motion_camera.reach(m_scene_start_time),motion,motion_prefix);
+    else motion.overflow = m_motion_history.overflow();
+    d3d12::temporal::camera_motion camera{};
+    if(discontinuity) m_motion_camera.clear();
+    else if(ready && m_motion_history.has_scene(motion_prefix))
+    {
+        camera = m_motion_camera.advance(selected.constants,m_scene_start_time,m_motion_history.camera_step(matches));
+    }
+    else m_motion_camera.gap();
+    rsx_log.notice("D3D12 motion capture: candidates=%u matches=%u distant=%u duplicate=%u overflow=%u measured=%u cut=%u widened=%u reproject=%u",
+        static_cast<u32>(motion.candidates),static_cast<u32>(motion.matched),
+        static_cast<u32>(motion.distant),static_cast<u32>(motion.duplicate),static_cast<u32>(motion.overflow),
+        static_cast<u32>(camera.measured),static_cast<u32>(camera.cut),static_cast<u32>(camera.widened),static_cast<u32>(camera.reproject));
+    if(m_pending_temporal_boundary && !m_temporal_depth_failed)
+    {
+        try
+        {
+            const auto& boundary=*m_pending_temporal_boundary;
+            std::vector<d3d12::temporal::jitter_upload_bank> jitter_banks;
+            if(m_taa_enabled&&!m_jitter_overflow&&boundary.jitter_draws<=m_jitter_draws.size())
+            {
+                const std::vector<d3d12::temporal::jitter_draw> draws(m_jitter_draws.begin(),m_jitter_draws.begin()+boundary.jitter_draws);
+                const auto plan=d3d12::temporal::plan_jitter(selected,draws);
+                for(size_t i=0;i<draws.size();++i)
+                {
+                    if(i<plan.eligible.size()&&plan.eligible[i])jitter_banks.push_back(m_jitter_banks[i]);
+                }
+                if(plan.complete)m_pending_taa_jitter.current_clip=m_jitter_sequence.sample(m_taa_sequence,selected.surface.width,selected.surface.height,true).clip;
+                else jitter_banks.clear();
+            }
+            auto depth=d3d12::temporal::create_depth_snapshot(m_device.Get(),boundary.depth.Get(),boundary.depth_state,m_temporal_depth_cache);
+            d3d12::command_segment insertion;insertion.boundary=boundary.tag;
+            CHECK_HRESULT(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&insertion.allocator)));
+            CHECK_HRESULT(m_device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,insertion.allocator.Get(),nullptr,IID_PPV_ARGS(&insertion.commands)));
+            auto& storage=get_current_resource_storage();storage.temporary_passes.push_back(depth);
+            storage.recorded_objects.hold(depth->copy.Get(),depth->allocation_bytes);
+            d3d12::temporal::record_depth_snapshot(m_device.Get(),insertion.commands.Get(),*depth);
+            std::shared_ptr<d3d12::temporal::motion_targets> motion_snapshot;
+            const auto field=m_frame_motion_targets.find(boundary.scene.Get());
+            if(!discontinuity&&!m_motion_target_failed&&boundary.motion_raw&&field!=m_frame_motion_targets.end()&&
+                field->second->raw()==boundary.motion_raw.Get()&&
+                !m_incomplete_motion_targets.contains(boundary.scene.Get()))
+            {
+                motion_snapshot=d3d12::temporal::create_motion_snapshot(m_device.Get(),*field->second);
+                storage.temporary_passes.push_back(motion_snapshot);
+                storage.recorded_objects.hold(motion_snapshot->allocation_identity(),motion_snapshot->allocation_bytes());
+                d3d12::temporal::record_motion_snapshot(insertion.commands.Get(),*motion_snapshot);
+                std::vector<u32> validity(matches.size()+1,0);
+                for(size_t i=0;i<matches.size();++i)
+                    if(matches[i].previous&&i+1<m_motion_emitted.size()&&m_motion_emitted[i+1])validity[i+1]=1;
+                d3d12::temporal::resolve_motion_targets(m_device.Get(),insertion.commands.Get(),*motion_snapshot,camera,m_motion_gpu_pipelines,validity,m_pending_taa_jitter.current_clip);
+            }
+            std::shared_ptr<d3d12::temporal::taa_scene_pass> taa_pass;
+            if(m_taa_enabled&&motion_snapshot)
+            {
+                m_pending_taa_identity={m_taa_sequence,selected.surface.id,0};
+                auto previous=m_taa_history.previous(m_device.Get(),boundary.scene->GetDesc(),m_pending_taa_identity,camera.reproject&&!camera.cut);
+                taa_pass=d3d12::temporal::create_taa_scene_pass(m_device.Get(),boundary.scene.Get(),boundary.scene_state,
+                    depth->image.Get(),motion_snapshot->image(),previous.Get(),camera,selected.camera,{},m_taa_pipelines,m_pending_taa_jitter);
+                storage.temporary_passes.push_back(taa_pass);
+                storage.recorded_objects.hold(taa_pass->input.Get(),taa_pass->allocation_bytes);
+                d3d12::temporal::record_taa_scene_pass(m_device.Get(),insertion.commands.Get(),*taa_pass);
+            }
+            CHECK_HRESULT(insertion.commands->Close());
+            if(taa_pass&&!jitter_banks.empty())m_pending_jitter_patch=std::make_unique<d3d12::temporal::jitter_upload_patch>(
+                m_device.Get(),jitter_banks,m_scene_submission_epoch,m_submission_epoch,m_pending_taa_jitter.current_clip);
+            m_pending_taa=std::move(taa_pass);
+            m_current_temporal_motion=std::move(motion_snapshot);
+            m_current_temporal_depth=std::move(depth);m_temporal_insertion=std::move(insertion);
+        }
+        catch(const std::exception& error)
+        {m_temporal_depth_failed=true;rsx_log.warning("D3D12 temporal depth insertion failed: %s",error.what());}
+    }
+    m_current_motion_targets.reset();
+    if (ready && !discontinuity && !m_motion_target_failed)
+    {
+        auto scene = m_scene_capture.resource(selected.surface.id);
+        if (scene && scene->GetDesc().SampleDesc.Count == 1 && scene->GetDesc().MipLevels == 1 &&
+            (!m_object_motion_enabled || !m_incomplete_motion_targets.contains(scene.Get())))
+        {
+            auto& storage = get_current_resource_storage();
+            auto* commands = storage.command_list.Get();
+            try
+            {
+                std::shared_ptr<d3d12::temporal::motion_targets> targets;
+                if (m_object_motion_enabled)
+                {
+                    const auto found=m_frame_motion_targets.find(scene.Get());
+                    if(found!=m_frame_motion_targets.end())targets=found->second;
+                }
+                else
+                {
+                    targets=d3d12::temporal::create_motion_targets(m_device.Get(),scene.Get());
+                    storage.temporary_passes.push_back(targets);
+                    targets->begin(commands);
+                }
+                if(targets)
+                {
+                    std::vector<u32> validity(matches.size()+1,0);
+                    for(size_t i=0;i<matches.size();++i)
+                        if(matches[i].previous && i+1<m_motion_emitted.size() && m_motion_emitted[i+1])validity[i+1]=1;
+                    d3d12::set_sample_positions(m_device.Get(),commands,d3d12::sample_pattern::center);
+                    d3d12::temporal::resolve_motion_targets(m_device.Get(),commands,*targets,camera,m_motion_gpu_pipelines,validity);
+                    m_current_motion_targets=std::move(targets);
+                }
+            }
+            catch (const std::exception& error)
+            { m_motion_target_failed = true; rsx_log.warning("D3D12 motion target diagnostics failed: %s",error.what()); }
+            d3d12::set_sample_positions(m_device.Get(),commands,m_active_sample_pattern);
+        }
+    }
+    if(m_taa_enabled&&!m_pending_taa)
+    {m_pending_jitter_patch.reset();m_taa_history.forget();m_taa_scene_owner.Reset();m_previous_jitter={};m_jitter_sequence.reset();}
+    m_jitter_draws.clear();m_jitter_banks.clear();m_pending_jitter_bank={};m_jitter_overflow=false;
+    m_frame_motion_targets.clear();m_incomplete_motion_targets.clear();m_frame_motion_bytes=0;m_motion_emitted.assign(1,0);
+    m_motion_history.finish(ready,discontinuity,motion_prefix);
+    m_scene_start_time = 0;
+    m_pending_motion_constants.reset();
+    m_scene_capture.reset();
+}
+
 void D3D12GSRender::flip(const rsx::display_flip_info_t& info)
 {
-    if (info.skip_frame) { GSRender::flip(info); return; }
+    if (info.skip_frame)
+    {
+        if(m_scene_start_time>0||get_current_resource_storage().segments.pending())m_temporal_prefix_tainted=true;
+        finish_scene_capture(nullptr,0,0);GSRender::flip(info);return;
+    }
     ensure(info.buffer < std::size(display_buffers));
     const auto& display = display_buffers[info.buffer];
     const u32 address = rsx::get_address(display.offset, CELL_GCM_LOCATION_LOCAL);
@@ -612,6 +1110,7 @@ void D3D12GSRender::flip(const rsx::display_flip_info_t& info)
     }
 
     ID3D12Resource* source = m_rtts.get_texture_from_render_target_if_applicable(address);
+    finish_scene_capture(source,static_cast<u32>(display.width),static_cast<u32>(display.height));
     auto& storage = get_current_resource_storage();
     auto* commands = storage.command_list.Get();
     bool bound = false;
@@ -655,61 +1154,130 @@ void D3D12GSRender::flip(const rsx::display_flip_info_t& info)
         source = resolved.Get();
         storage.dirty_textures.push_back(std::move(resolved));
     }
-    const UINT width = display.width, height = display.height;
+    const auto postprocess = d3d12::presentation().postprocess();
+    const UINT width = postprocess.width ? postprocess.width : static_cast<UINT>(display.width);
+    const UINT height = postprocess.height ? postprocess.height : static_cast<UINT>(display.height);
     ensure(width && height);
-    CHECK_HRESULT(m_device->CreateCommittedResource(
-        d3d12::address_of(CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT)), D3D12_HEAP_FLAG_NONE,
-        d3d12::address_of(CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R8G8B8A8_UNORM, width, height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)),
-        D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(output.GetAddressOf())));
-    if (!m_backbuffer_descriptor_heap[m_frame_index])
+    if (postprocess.color_space != d3d12::output_color_space::srgb && postprocess.transfer == d3d12::source_transfer::linear)
     {
-        const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
-        CHECK_HRESULT(m_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(m_backbuffer_descriptor_heap[m_frame_index].GetAddressOf())));
+        auto pass = d3d12::run_hdr_pass(m_device.Get(), commands, source, D3D12_RESOURCE_STATE_GENERIC_READ,
+            width, height, postprocess, m_hdr_pipelines, ram_source ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1,2,3,0) : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        output = pass->image;storage.temporary_passes.push_back(std::move(pass));
     }
-    const auto rtv = m_backbuffer_descriptor_heap[m_frame_index]->GetCPUDescriptorHandleForHeapStart();
-    m_device->CreateRenderTargetView(output.Get(), nullptr, rtv);
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    srv.Format = source->GetDesc().Format;
-    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srv.Texture2D.MipLevels = 1;
-    srv.Shader4ComponentMapping = ram_source ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 2, 3, 0)
-        : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    m_device->CreateShaderResourceView(source, &srv,
-        CD3DX12_CPU_DESCRIPTOR_HANDLE(m_output_scaling_pass.texture_descriptor_heap->GetCPUDescriptorHandleForHeapStart()).Offset(m_frame_index, m_descriptor_stride_srv_cbv_uav));
-    D3D12_SAMPLER_DESC sampler{};
-    sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sampler.MaxLOD = D3D12_FLOAT32_MAX;
-    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-    m_device->CreateSampler(&sampler,
-        CD3DX12_CPU_DESCRIPTOR_HANDLE(m_output_scaling_pass.sampler_descriptor_heap->GetCPUDescriptorHandleForHeapStart()).Offset(m_frame_index, m_descriptor_stride_samplers));
-    ID3D12DescriptorHeap* heaps[]{m_output_scaling_pass.texture_descriptor_heap, m_output_scaling_pass.sampler_descriptor_heap};
-    commands->SetDescriptorHeaps(2, heaps);
-    commands->SetGraphicsRootSignature(m_output_scaling_pass.root_signature);
-    commands->SetPipelineState(m_output_scaling_pass.pso);
-    commands->SetGraphicsRootDescriptorTable(0,
-        CD3DX12_GPU_DESCRIPTOR_HANDLE(heaps[0]->GetGPUDescriptorHandleForHeapStart()).Offset(m_frame_index, m_descriptor_stride_srv_cbv_uav));
-    commands->SetGraphicsRootDescriptorTable(1,
-        CD3DX12_GPU_DESCRIPTOR_HANDLE(heaps[1]->GetGPUDescriptorHandleForHeapStart()).Offset(m_frame_index, m_descriptor_stride_samplers));
-    const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
-    const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
-    commands->RSSetViewports(1, &viewport);
-    commands->RSSetScissorRects(1, &scissor);
-    commands->OMSetRenderTargets(1, &rtv, TRUE, nullptr);
-    const D3D12_VERTEX_BUFFER_VIEW vertices{m_output_scaling_pass.vertex_buffer->GetGPUVirtualAddress(), 16 * sizeof(float), 4 * sizeof(float)};
-    commands->IASetVertexBuffers(0, 1, &vertices);
-    commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-    commands->DrawInstanced(4, 1, 0, 0);
-    commands->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(output.Get(),
-        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)));
+    else
+    {
+        if (postprocess.high_quality_scale)
+        {
+            auto* input = source;
+            auto input_state = D3D12_RESOURCE_STATE_GENERIC_READ;
+            UINT mapping = ram_source ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1,2,3,0) : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            for (;;)
+            {
+                const auto desc = input->GetDesc();
+                const UINT next_width = desc.Width > UINT64(width) * 8 ? UINT((desc.Width + 7) / 8) : width;
+                const UINT next_height = desc.Height > height * 8 ? (desc.Height + 7) / 8 : height;
+                auto pass = d3d12::run_spatial_pass(m_device.Get(), commands, input, input_state,
+                    next_width, next_height, d3d12::spatial_pass::scale, m_spatial_pipelines, mapping);
+                output = pass->image;
+                storage.temporary_passes.push_back(std::move(pass));
+                if (next_width == width && next_height == height) break;
+                input = output.Get();input_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            }
+        }
+        else
+        {
+            CHECK_HRESULT(m_device->CreateCommittedResource(
+                d3d12::address_of(CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT)), D3D12_HEAP_FLAG_NONE,
+                d3d12::address_of(CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R8G8B8A8_UNORM, width, height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)),
+                D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(output.GetAddressOf())));
+            if (!m_backbuffer_descriptor_heap[m_frame_index])
+            {
+                const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+                CHECK_HRESULT(m_device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(m_backbuffer_descriptor_heap[m_frame_index].GetAddressOf())));
+            }
+            const auto rtv = m_backbuffer_descriptor_heap[m_frame_index]->GetCPUDescriptorHandleForHeapStart();
+            m_device->CreateRenderTargetView(output.Get(), nullptr, rtv);
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = source->GetDesc().Format;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Texture2D.MipLevels = 1;
+            srv.Shader4ComponentMapping = ram_source ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 2, 3, 0)
+                : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            m_device->CreateShaderResourceView(source, &srv,
+                CD3DX12_CPU_DESCRIPTOR_HANDLE(m_output_scaling_pass.texture_descriptor_heap->GetCPUDescriptorHandleForHeapStart()).Offset(m_frame_index, m_descriptor_stride_srv_cbv_uav));
+            D3D12_SAMPLER_DESC sampler{};
+            sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+            sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            sampler.MaxLOD = D3D12_FLOAT32_MAX;
+            sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            m_device->CreateSampler(&sampler,
+                CD3DX12_CPU_DESCRIPTOR_HANDLE(m_output_scaling_pass.sampler_descriptor_heap->GetCPUDescriptorHandleForHeapStart()).Offset(m_frame_index, m_descriptor_stride_samplers));
+            ID3D12DescriptorHeap* heaps[]{m_output_scaling_pass.texture_descriptor_heap, m_output_scaling_pass.sampler_descriptor_heap};
+            commands->SetDescriptorHeaps(2, heaps);
+            commands->SetGraphicsRootSignature(m_output_scaling_pass.root_signature);
+            commands->SetPipelineState(m_output_scaling_pass.pso);
+            commands->SetGraphicsRootDescriptorTable(0,
+                CD3DX12_GPU_DESCRIPTOR_HANDLE(heaps[0]->GetGPUDescriptorHandleForHeapStart()).Offset(m_frame_index, m_descriptor_stride_srv_cbv_uav));
+            commands->SetGraphicsRootDescriptorTable(1,
+                CD3DX12_GPU_DESCRIPTOR_HANDLE(heaps[1]->GetGPUDescriptorHandleForHeapStart()).Offset(m_frame_index, m_descriptor_stride_samplers));
+            const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
+            const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+            commands->RSSetViewports(1, &viewport);
+            commands->RSSetScissorRects(1, &scissor);
+            commands->OMSetRenderTargets(1, &rtv, TRUE, nullptr);
+            const D3D12_VERTEX_BUFFER_VIEW vertices{m_output_scaling_pass.vertex_buffer->GetGPUVirtualAddress(), 16 * sizeof(float), 4 * sizeof(float)};
+            commands->IASetVertexBuffers(0, 1, &vertices);
+            commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            commands->DrawInstanced(4, 1, 0, 0);
+            commands->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(output.Get(),
+                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)));
+        }
+        if (postprocess.fxaa)
+        {
+            auto pass = d3d12::run_spatial_pass(m_device.Get(), commands, output.Get(),
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, width, height,
+                d3d12::spatial_pass::fxaa, m_spatial_pipelines);
+            output = pass->image;storage.temporary_passes.push_back(std::move(pass));
+        }
+        if (postprocess.smaa)
+        {
+            auto pass = d3d12::run_smaa(m_device.Get(), commands, output.Get(),
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, m_smaa_pipelines);
+            output = pass->image;storage.temporary_passes.push_back(std::move(pass));
+        }
+        if (postprocess.sharpening > 0.f)
+        {
+            auto pass = d3d12::run_spatial_pass(m_device.Get(), commands, output.Get(),
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, width, height,
+                d3d12::spatial_pass::sharpen, m_spatial_pipelines,
+                D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, postprocess.sharpening);
+            output = pass->image;storage.temporary_passes.push_back(std::move(pass));
+        }
+        if (postprocess.color_space != d3d12::output_color_space::srgb)
+        {
+            auto pass = d3d12::run_hdr_pass(m_device.Get(), commands, output.Get(),
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, width, height, postprocess, m_hdr_pipelines);
+            output = pass->image;storage.temporary_passes.push_back(std::move(pass));
+        }
+    }
     if (bound)
         commands->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(original_source,
             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET)));
     CHECK_HRESULT(commands->Close());
-    ID3D12CommandList* list = commands;
-    m_command_queue->ExecuteCommandLists(1, &list);
+    storage.execute(m_command_queue.Get(),m_temporal_insertion?&*m_temporal_insertion:nullptr);
+    m_temporal_insertion.reset();
+    if(m_pending_jitter_patch){m_pending_jitter_patch->submitted();m_pending_jitter_patch.reset();}
+    if(m_pending_taa)
+    {
+        m_taa_history.commit(m_device.Get(),*m_pending_taa->frame,m_pending_taa_identity);
+        m_taa_scene_owner=m_pending_taa->scene;
+        m_previous_jitter=m_pending_taa_jitter.current_clip;
+        m_pending_taa.reset();
+    }
+    m_temporal_prefix_tainted=false;
     storage.dirty_textures.push_back(output); // retain through producer GPU completion
-    d3d12::presentation().publish(output.Get());
+    d3d12::presentation().publish(output.Get(), postprocess.color_space, postprocess.white_nits);
     CHECK_HRESULT(m_command_queue->Signal(storage.frame_finished_fence.Get(), storage.fence_value));
     CHECK_HRESULT(storage.frame_finished_fence->SetEventOnCompletion(storage.fence_value++, storage.frame_finished_handle));
     storage.in_use = true;
@@ -725,6 +1293,7 @@ void D3D12GSRender::flip(const rsx::display_flip_info_t& info)
         m_buffer_data.set_get_pos(next.buffer_heap_get_pos);
         m_readback_resources.set_get_pos(next.readback_heap_get_pos);
     }
+    m_buffer_data.begin_batch();
     reset_timer();
     GSRender::flip(info);
 }

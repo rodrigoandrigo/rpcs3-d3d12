@@ -3,11 +3,18 @@
 #include "stdafx_d3d12.h"
 #include "D3D12MemoryHelpers.h"
 #include "util/vm.hpp"
+#include "util/asm.hpp"
 
 
 void data_cache::store_and_protect_data(u64 key, u32 start, size_t size, u8 format, size_t w, size_t h, size_t d, size_t m, ComPtr<ID3D12Resource> data, u64 layout)
 {
+	ComPtr<ID3D12Device> owner;
+	CHECK_HRESULT(data->GetDevice(IID_PPV_ARGS(owner.GetAddressOf())));
+	const auto desc = data->GetDesc();
+	const auto allocation = owner->GetResourceAllocationInfo(0, 1, &desc);
+	ensure(allocation.SizeInBytes != UINT64_MAX);
 	std::lock_guard lock(m_mut);
+	m_usage.record(key, allocation.SizeInBytes);
 	m_address_to_data[key] = std::make_pair(texture_entry(format, w, h, d, m, layout), data);
 	protect_data_locked(key, start, size);
 }
@@ -31,6 +38,7 @@ void data_cache::protect_data_locked(u64 key, u32 start, size_t size)
 	const u64 range_end = utils::align(static_cast<u64>(start) + size, static_cast<u64>(memory_page_size));
 	if (range_end > (1ull << 32)) fmt::throw_exception("Invalid D3D12 texture protection range");
 	u32 protected_range_size = ::narrow<u32>(range_end - protected_range_start);
+	m_protected_ranges.remove_if([&](const auto& range) { return std::get<0>(range) == key; });
 	m_protected_ranges.push_back(std::make_tuple(key, protected_range_start, protected_range_size));
 	ensure(pages);
 	pages->set(key, protected_range_start, protected_range_size, d3d12::guest_protection::readonly, false);
@@ -63,6 +71,7 @@ std::optional<std::pair<texture_entry, ComPtr<ID3D12Resource>>> data_cache::find
     std::lock_guard lock(m_mut);
     const auto it = m_address_to_data.find(key);
     if (it == m_address_to_data.end()) return std::nullopt;
+    m_usage.touch(key);
     return it->second; // owning snapshot: never return a map pointer after unlock
 }
 
@@ -71,22 +80,80 @@ void data_cache::unprotect_all()
 	std::lock_guard lock(m_mut);
 	for (auto &protectedTexture : m_protected_ranges)
 	{
-		u32 protectedRangeStart = std::get<1>(protectedTexture), protectedRangeSize = std::get<2>(protectedTexture);
 		pages->remove(std::get<0>(protectedTexture));
 	}
 	m_protected_ranges.clear();
 }
 
+void data_cache::remove_protection_locked(u64 key)
+{
+	if (pages) pages->remove(key);
+	m_protected_ranges.remove_if([&](const auto& range) { return std::get<0>(range) == key; });
+}
+
 ComPtr<ID3D12Resource> data_cache::remove_from_cache(u64 key)
 {
 	std::lock_guard lock(m_mut);
-	auto result = m_address_to_data[key].second;
-	m_address_to_data.erase(key);
+	const auto it = m_address_to_data.find(key);
+	if (it == m_address_to_data.end()) return {};
+	auto result = it->second.second;
+	remove_protection_locked(key);
+	m_usage.erase(key);
+	m_address_to_data.erase(it);
 	return result;
+}
+
+std::vector<ComPtr<ID3D12Resource>> data_cache::trim_to_budget(u64 budget)
+{
+	std::lock_guard lock(m_mut);
+	std::vector<ComPtr<ID3D12Resource>> retired;
+	while (m_usage.bytes() > budget)
+	{
+		const auto key = m_usage.oldest();
+		ensure(key);
+		const auto it = m_address_to_data.find(*key);
+		ensure(it != m_address_to_data.end());
+		retired.push_back(it->second.second);
+		remove_protection_locked(*key);
+		m_usage.erase(*key);
+		m_address_to_data.erase(it);
+	}
+	return retired;
+}
+
+void resource_storage::reserve_draw_descriptors(size_t resources, size_t samplers)
+{
+	ensure(resources <= 50000 && samplers <= 2048);
+	if (resources > 50000 - descriptors_heap_index)
+	{
+		ComPtr<ID3D12DescriptorHeap> next;
+		const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+			50000, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+		CHECK_HRESULT(m_device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(next.GetAddressOf())));
+		retired_descriptor_heaps.push_back(descriptors_heap);
+		descriptors_heap = std::move(next);
+		descriptors_heap_index = 0;
+	}
+	if (samplers > 2048 - current_sampler_index)
+	{
+		if (sampler_descriptors_heap_index == 0)
+			sampler_descriptors_heap_index = 1;
+		else
+		{
+			ComPtr<ID3D12DescriptorHeap> next;
+			const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+				2048, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+			CHECK_HRESULT(m_device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(next.GetAddressOf())));
+			retired_descriptor_heaps.push_back(sampler_descriptor_heap[1]);
+			sampler_descriptor_heap[1] = std::move(next);
+		}
+		current_sampler_index = 0;
+	}
 }
 
 void resource_storage::reset()
 {
+    segments.clear_completed();
 	descriptors_heap_index = 0;
 	current_sampler_index = 0;
 	sampler_descriptors_heap_index = 0;
@@ -109,6 +176,29 @@ void resource_storage::set_new_command_list()
 	command_list->SetDescriptorHeaps(2, descriptors);
 }
 
+HRESULT resource_storage::split_command_list(std::uint64_t boundary)
+{
+    const auto hr=segments.split(m_device,command_allocator,command_list,boundary);
+    if(hr==S_OK)
+    {
+        ID3D12DescriptorHeap* heaps[]{descriptors_heap.Get(),sampler_descriptor_heap[sampler_descriptors_heap_index].Get()};
+        command_list->SetDescriptorHeaps(2,heaps);
+    }
+    return hr;
+}
+void resource_storage::note_submission()
+{
+    ++submissions;if(submission_epoch)++*submission_epoch;
+}
+void resource_storage::execute(ID3D12CommandQueue* queue,const d3d12::command_segment* insertion)
+{
+    if(segments.submit(queue,command_list.Get(),insertion))note_submission();
+}
+void resource_storage::execute_pending(ID3D12CommandQueue* queue)
+{
+    if(segments.submit(queue))note_submission();
+}
+
 void resource_storage::init(ID3D12Device *device)
 {
 	in_use = false;
@@ -128,12 +218,13 @@ void resource_storage::init(ID3D12Device *device)
 	CHECK_HRESULT(device->CreateDescriptorHeap(&sampler_heap_desc, IID_PPV_ARGS(&sampler_descriptor_heap[1])));
 
 	D3D12_DESCRIPTOR_HEAP_DESC ds_descriptor_heap_desc = { D3D12_DESCRIPTOR_HEAP_TYPE_DSV , 10000};
-	device->CreateDescriptorHeap(&ds_descriptor_heap_desc, IID_PPV_ARGS(&depth_stencil_descriptor_heap));
+	CHECK_HRESULT(device->CreateDescriptorHeap(&ds_descriptor_heap_desc, IID_PPV_ARGS(&depth_stencil_descriptor_heap)));
 
 	D3D12_DESCRIPTOR_HEAP_DESC rtv_descriptor_heap_desc = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV , 10000 };
-	device->CreateDescriptorHeap(&rtv_descriptor_heap_desc, IID_PPV_ARGS(&render_targets_descriptors_heap));
+	CHECK_HRESULT(device->CreateDescriptorHeap(&rtv_descriptor_heap_desc, IID_PPV_ARGS(&render_targets_descriptors_heap)));
 
-	frame_finished_handle = CreateEventEx(nullptr, FALSE, FALSE, EVENT_ALL_ACCESS);
+	frame_finished_handle = CreateEventEx(nullptr, FALSE, FALSE, EVENT_MODIFY_STATE | SYNCHRONIZE);
+	if (!frame_finished_handle) CHECK_HRESULT(HRESULT_FROM_WIN32(GetLastError()));
 	fence_value = 0;
 	CHECK_HRESULT(device->CreateFence(fence_value++, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(frame_finished_fence.GetAddressOf())));
 }
@@ -157,14 +248,19 @@ void resource_storage::wait_and_clean()
 
 	dirty_textures.clear();
 	temporary_passes.clear();
+	retired_descriptor_heaps.clear();
+	recorded_objects.clear_completed();
 
 	ram_framebuffer = nullptr;
 }
 
 void resource_storage::release()
 {
+    segments.discard_after_completion();
 	dirty_textures.clear();
 	temporary_passes.clear();
+	retired_descriptor_heaps.clear();
+	recorded_objects.clear_completed();
 	// NOTE: Should be released only after gfx pipeline last command has been finished.
 	CloseHandle(frame_finished_handle);
 }

@@ -6,6 +6,9 @@
 #include "D3D12FragmentProgramDecompiler.h"
 #include "D3D12ShaderSplat.h"
 #include "D3D12PipelineLibrary.h"
+#include "D3D12ShaderRecovery.h"
+#include "D3D12CompilePool.h"
+#include "D3D12DepthBias.h"
 #include "Utilities/File.h"
 #include "Emu/system_config.h"
 
@@ -22,6 +25,7 @@ struct D3D12PipelineProperties
 	D3D12_INDEX_BUFFER_STRIP_CUT_VALUE CutValue;
 	UINT SampleCount = 1;
 	UINT SampleMask = UINT_MAX;
+	u64 PolygonOffset = 0;
 
 	bool operator==(const D3D12PipelineProperties &in) const
 	{
@@ -31,7 +35,7 @@ struct D3D12PipelineProperties
 			return false;
 		if (memcmp(&Rasterization, &in.Rasterization, sizeof(D3D12_RASTERIZER_DESC)))
 			return false;
-		return Topology == in.Topology && DepthStencilFormat == in.DepthStencilFormat && numMRT == in.numMRT && RenderTargetsFormat == in.RenderTargetsFormat && CutValue == in.CutValue && SampleCount == in.SampleCount && SampleMask == in.SampleMask;
+		return Topology == in.Topology && DepthStencilFormat == in.DepthStencilFormat && numMRT == in.numMRT && RenderTargetsFormat == in.RenderTargetsFormat && CutValue == in.CutValue && SampleCount == in.SampleCount && SampleMask == in.SampleMask && PolygonOffset == in.PolygonOffset;
 	}
 };
 
@@ -60,6 +64,7 @@ namespace std
 			seed ^= hashStructContent(pipelineProperties.Rasterization);
 			seed ^= hash<unsigned>()(pipelineProperties.SampleCount) << 8;
 			seed ^= hash<unsigned>()(pipelineProperties.SampleMask) << 10;
+			seed ^= hash<u64>()(pipelineProperties.PolygonOffset);
 			return hash<size_t>()(seed);
 		}
 	};
@@ -82,7 +87,11 @@ public:
 	Shader(const Shader &) = delete;
 
 	u32 id = 0;
-	ComPtr<ID3DBlob> bytecode;
+	mutable ComPtr<ID3DBlob> bytecode;
+	mutable bool loaded_from_disk = false;
+	mutable d3d12::compile_pool::ticket pending_compile;
+	UINT compile_flags = 0;
+	SHADER_TYPE shader_type = SHADER_TYPE::SHADER_TYPE_VERTEX;
 	// For debugging
 	std::string content;
 	size_t vertex_shader_input_count = 0;
@@ -99,6 +108,8 @@ public:
 
 	/** Compile the decompiled fragment shader into a format we can use with OpenGL. */
 	void Compile(const std::string &code, enum SHADER_TYPE st);
+	HRESULT RecoverCachedBytecode() const;
+	void FinishCompile() const;
 };
 
 static
@@ -170,14 +181,14 @@ struct D3D12Traits
 	{
 	}
 
-	static
-	pipeline_type* build_pipeline(
-		const vertex_program_type &vertexProgramData, const fragment_program_type &fragmentProgramData, const pipeline_properties &pipelineProperties,
-		bool /*compile_async*/, const std::function<pipeline_type*(pipeline_storage_type&)>& callback,
-		ID3D12Device *device, ID3D12RootSignature* root_signatures)
-	{
-		std::tuple<ID3D12PipelineState *, std::vector<size_t>, size_t> result = {};
+	static D3D12_GRAPHICS_PIPELINE_STATE_DESC describe_pipeline(const vertex_program_type& vertexProgramData,
+        const fragment_program_type& fragmentProgramData,const pipeline_properties& pipelineProperties,
+        ID3D12RootSignature* root_signatures)
+    {
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC graphicPipelineStateDesc = {};
+
+		vertexProgramData.FinishCompile();
+		fragmentProgramData.FinishCompile();
 
 		if (vertexProgramData.bytecode == nullptr)
 			fmt::throw_exception("Vertex program compilation failure");
@@ -207,8 +218,27 @@ struct D3D12Traits
 
 		graphicPipelineStateDesc.IBStripCutValue = pipelineProperties.CutValue;
 
+        return graphicPipelineStateDesc;
+    }
+
+	static
+	pipeline_type* build_pipeline(
+		const vertex_program_type &vertexProgramData, const fragment_program_type &fragmentProgramData, const pipeline_properties &pipelineProperties,
+		bool /*compile_async*/, const std::function<pipeline_type*(pipeline_storage_type&)>& callback,
+		ID3D12Device *device, ID3D12RootSignature* root_signatures)
+	{
+		auto graphicPipelineStateDesc = describe_pipeline(vertexProgramData,fragmentProgramData,pipelineProperties,root_signatures);
+
 		ComPtr<ID3D12PipelineState> pso;
-		CHECK_HRESULT(d3d12::pso::create_cached(device, &graphicPipelineStateDesc, pso));
+		CHECK_HRESULT(d3d12::create_with_shader_recovery(device, graphicPipelineStateDesc, pso,
+			vertexProgramData.loaded_from_disk, fragmentProgramData.loaded_from_disk,
+			[&](const auto& desc, auto& output) { return d3d12::pso::create_cached(device, &desc, output); },
+			[&](bool vertex, D3D12_SHADER_BYTECODE& code) {
+				const auto& program = vertex ? vertexProgramData : fragmentProgramData;
+				const HRESULT hr = program.RecoverCachedBytecode();
+				if (SUCCEEDED(hr)) code = {program.bytecode->GetBufferPointer(), program.bytecode->GetBufferSize()};
+				return hr;
+			}));
 
 		std::wstring name = L"PSO_" + std::to_wstring(vertexProgramData.id) + L"_" + std::to_wstring(fragmentProgramData.id);
 		pso->SetName(name.c_str());

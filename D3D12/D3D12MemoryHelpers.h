@@ -1,8 +1,10 @@
 #pragma once
+#include "D3D12CommandSegments.h"
 #include "D3D12Utils.h"
 #include "d3dx12.h"
 #include "D3D12GuestPages.h"
-#include "../Common/ring_buffer_helper.h"
+#include "D3D12StreamingHeap.h"
+#include "D3D12ResourceLifetime.h"
 
 #include "Utilities/mutex.h"
 
@@ -11,64 +13,7 @@
 #include <optional>
 #include <memory>
 
-struct d3d12_data_heap : public rsx::data_heap
-{
-	ComPtr<ID3D12Resource> m_heap;
-public:
-	d3d12_data_heap() = default;
-	~d3d12_data_heap() = default;
-	d3d12_data_heap(const d3d12_data_heap&) = delete;
-	d3d12_data_heap(d3d12_data_heap&&) = delete;
-
-	template <typename... arg_type>
-	void init(ID3D12Device *device, size_t heap_size, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state)
-	{
-		rsx::data_heap::init(heap_size, "D3D12", 0);
-
-		D3D12_HEAP_PROPERTIES heap_properties = {};
-		heap_properties.Type = type;
-		CHECK_HRESULT(device->CreateCommittedResource(&heap_properties,
-			D3D12_HEAP_FLAG_NONE,
-			d3d12::address_of(CD3DX12_RESOURCE_DESC::Buffer(heap_size)),
-			state,
-			nullptr,
-			IID_PPV_ARGS(m_heap.GetAddressOf()))
-			);
-	}
-
-	template<typename T>
-	T* map(const D3D12_RANGE &range)
-	{
-		void *buffer;
-		CHECK_HRESULT(m_heap->Map(0, &range, &buffer));
-		void *mapped_buffer = (char*)buffer + range.Begin;
-		return static_cast<T*>(mapped_buffer);
-	}
-
-	template<typename T>
-	T* map(size_t heap_offset)
-	{
-		void *buffer;
-		CHECK_HRESULT(m_heap->Map(0, nullptr, &buffer));
-		void *mapped_buffer = (char*)buffer + heap_offset;
-		return static_cast<T*>(mapped_buffer);
-	}
-
-	void unmap(const D3D12_RANGE &range)
-	{
-		m_heap->Unmap(0, &range);
-	}
-
-	void unmap()
-	{
-		m_heap->Unmap(0, nullptr);
-	}
-
-	ID3D12Resource* get_heap()
-	{
-		return m_heap.Get();
-	}
-};
+using d3d12_data_heap = d3d12::streaming_heap;
 
 struct texture_entry
 {
@@ -107,6 +52,8 @@ private:
 
 	std::unordered_map<u64, std::pair<texture_entry, ComPtr<ID3D12Resource>> > m_address_to_data; // Storage
 	std::list <std::tuple<u64, u32, u32> > m_protected_ranges; // address, start of protected range, size of protected range
+	d3d12::cache_budget m_usage;
+	void remove_protection_locked(u64 key);
 	void protect_data_locked(u64 key, u32 start, size_t size);
 public:
 	d3d12::guest_pages* pages = nullptr;
@@ -138,6 +85,7 @@ public:
 	* The caller is responsible for releasing the ComPtr.
 	*/
 	ComPtr<ID3D12Resource> remove_from_cache(u64 key);
+	std::vector<ComPtr<ID3D12Resource>> trim_to_budget(u64 budget = 512ull * 1024 * 1024);
 };
 
 /**
@@ -162,6 +110,13 @@ struct resource_storage
 	ComPtr<ID3D12CommandAllocator> command_allocator;
 	ComPtr<ID3D12GraphicsCommandList> command_list;
 
+    d3d12::command_segments segments;
+    std::uint64_t submissions = 0;
+    std::uint64_t* submission_epoch = nullptr; // render-thread owner, optional
+    HRESULT split_command_list(std::uint64_t boundary);
+    void execute(ID3D12CommandQueue*,const d3d12::command_segment* insertion=nullptr);
+    void execute_pending(ID3D12CommandQueue*);
+    void note_submission();
 	// Descriptor heap
 	ComPtr<ID3D12DescriptorHeap> descriptors_heap;
 	size_t descriptors_heap_index;
@@ -181,15 +136,19 @@ struct resource_storage
 	/// Texture that were invalidated
 	std::list<ComPtr<ID3D12Resource> > dirty_textures;
 	std::list<std::shared_ptr<void>> temporary_passes;
+	d3d12::gpu_references recorded_objects;
 
 	/**
 	 * Start position in heaps of resources used for this frame.
 	 * This means newer resources shouldn't allocate memory crossing this position
 	 * until the frame rendering is over.
 	 */
-	size_t buffer_heap_get_pos;
-	size_t readback_heap_get_pos;
+	d3d12::streaming_heap::marker buffer_heap_get_pos;
+	d3d12::streaming_heap::marker readback_heap_get_pos;
 
+	// Old heaps remain owned until this storage slot's GPU fence completes.
+	std::list<ComPtr<ID3D12DescriptorHeap>> retired_descriptor_heaps;
+	void reserve_draw_descriptors(size_t resources, size_t samplers);
 	void reset();
 	void init(ID3D12Device *device);
 	void set_new_command_list();

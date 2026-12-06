@@ -5,6 +5,7 @@
 #include "D3D12GSRender.h"
 #include "D3D12Formats.h"
 #include "D3D12ShaderCache.h"
+#include "D3D12MRT.h"
 #include "../rsx_methods.h"
 #include "../Utils/rsx_utils.h"
 #include "../Common/TextureUtils.h"
@@ -17,31 +18,73 @@ extern pD3DCompile wrapD3DCompile;
 void Shader::Compile(const std::string &code, SHADER_TYPE st)
 {
 	content = code;
-	HRESULT hr = E_UNEXPECTED;
-	ComPtr<ID3DBlob> errorBlob;
-	UINT compileFlags;
-	if (g_cfg.video.debug_output)
-		compileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
-	else
-		compileFlags = 0;
-	switch (st)
-	{
-	case SHADER_TYPE::SHADER_TYPE_VERTEX:
-		// FXC through the disk cache (ps3recomp shader_cache companion): one
-		// DXBC file per (source, profile, flags); the compiler runs on a miss.
-		hr = d3d12::shader_cache::compile_cached(code.data(), code.size(), "VertexProgram.hlsl", nullptr, nullptr, "main", "vs_5_0", compileFlags, 0, bytecode.GetAddressOf(), errorBlob.GetAddressOf());
-		if (FAILED(hr))
-			rsx_log.error("VS build failed (0x%08x): %s", static_cast<u32>(hr), errorBlob ? static_cast<const char*>(errorBlob->GetBufferPointer()) : "No compiler diagnostics");
-		break;
-	case SHADER_TYPE::SHADER_TYPE_FRAGMENT:
-		hr = d3d12::shader_cache::compile_cached(code.data(), code.size(), "FragmentProgram.hlsl", nullptr, nullptr, "main", "ps_5_0", compileFlags, 0, bytecode.GetAddressOf(), errorBlob.GetAddressOf());
-		if (FAILED(hr))
-			rsx_log.error("FS build failed (0x%08x): %s", static_cast<u32>(hr), errorBlob ? static_cast<const char*>(errorBlob->GetBufferPointer()) : "No compiler diagnostics");
-		break;
-	default:
+	shader_type = st;
+	bytecode.Reset();
+	pending_compile.reset();
+	loaded_from_disk = false;
+	compile_flags = g_cfg.video.debug_output ? D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION : 0;
+	if (st != SHADER_TYPE::SHADER_TYPE_VERTEX && st != SHADER_TYPE::SHADER_TYPE_FRAGMENT)
 		fmt::throw_exception("Invalid D3D12 shader stage");
+	const bool vertex = st == SHADER_TYPE::SHADER_TYPE_VERTEX;
+	const char* profile = vertex ? "vs_5_0" : "ps_5_0";
+	ComPtr<ID3DBlob> errors;
+	const HRESULT hr = d3d12::shader_cache::compile_cached(code.data(), code.size(),
+		vertex ? "VertexProgram.hlsl" : "FragmentProgram.hlsl", nullptr, nullptr,
+		"main", profile, compile_flags, 0, bytecode.GetAddressOf(), errors.GetAddressOf(),
+		&loaded_from_disk, false, true);
+	if (hr == E_PENDING)
+	{
+		pending_compile = d3d12::shader_cache::compiler().submit(code, "main", profile, compile_flags, 0,
+			vertex ? "VertexProgram.hlsl" : "FragmentProgram.hlsl");
+		if (!pending_compile)
+		{
+			// Saturation is backpressure, never a missing draw or a fallback shader.
+			CHECK_HRESULT(d3d12::shader_cache::compile_cached(code.data(), code.size(),
+				vertex ? "VertexProgram.hlsl" : "FragmentProgram.hlsl", nullptr, nullptr,
+				"main", profile, compile_flags, 0, bytecode.GetAddressOf(), errors.GetAddressOf(), &loaded_from_disk));
+		}
+		return;
 	}
 	CHECK_HRESULT(hr);
+}
+
+void Shader::FinishCompile() const
+{
+	if (!pending_compile) return;
+	auto completed = pending_compile.get();
+	pending_compile.reset();
+	if (FAILED(completed->hr))
+	{
+		rsx_log.error("D3D12 FXC worker failed: %s", completed->errors ?
+			static_cast<const char*>(completed->errors->GetBufferPointer()) : "No compiler diagnostics");
+		CHECK_HRESULT(completed->hr);
+	}
+	const bool vertex = shader_type == SHADER_TYPE::SHADER_TYPE_VERTEX;
+	ComPtr<ID3DBlob> errors;
+	CHECK_HRESULT(d3d12::shader_cache::compile_cached(content.data(), content.size(),
+		vertex ? "VertexProgram.hlsl" : "FragmentProgram.hlsl", nullptr, nullptr,
+		"main", vertex ? "vs_5_0" : "ps_5_0", compile_flags, 0,
+		bytecode.ReleaseAndGetAddressOf(), errors.GetAddressOf(), &loaded_from_disk,
+		false, false, completed->code.Get()));
+}
+
+HRESULT Shader::RecoverCachedBytecode() const
+{
+	ComPtr<ID3DBlob> replacement, errors;
+	const bool vertex = shader_type == SHADER_TYPE::SHADER_TYPE_VERTEX;
+	const HRESULT hr = d3d12::shader_cache::compile_cached(content.data(), content.size(),
+		vertex ? "VertexProgram.hlsl" : "FragmentProgram.hlsl", nullptr, nullptr,
+		"main", vertex ? "vs_5_0" : "ps_5_0", compile_flags, 0,
+		replacement.GetAddressOf(), errors.GetAddressOf(), nullptr, true);
+	if (FAILED(hr) || !replacement)
+	{
+		rsx_log.error("D3D12 shader cache recovery failed: %s", errors ?
+			static_cast<const char*>(errors->GetBufferPointer()) : "No compiler diagnostics");
+		return FAILED(hr) ? hr : E_FAIL;
+	}
+	bytecode = std::move(replacement);
+	loaded_from_disk = false;
+	return S_OK;
 }
 
 void D3D12GSRender::load_program()
@@ -111,21 +154,15 @@ void D3D12GSRender::load_program()
 	D3D12PipelineProperties prop = {};
 	prop.Topology = get_primitive_topology_type(rsx::method_registers.current_draw_clause.primitive);
 
-	static D3D12_BLEND_DESC CD3D12_BLEND_DESC =
-	{
-		FALSE,
-		FALSE,
-		{
-			FALSE,FALSE,
-			D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+	// Every slot needs valid enum defaults when independent blending is enabled.
+	const D3D12_RENDER_TARGET_BLEND_DESC default_blend = {
+		FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
 		D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
-		D3D12_LOGIC_OP_NOOP,
-		D3D12_COLOR_WRITE_ENABLE_ALL,
-		}
-	};
-	prop.Blend = CD3D12_BLEND_DESC;
+		D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+	for (auto& target : prop.Blend.RenderTarget) target = default_blend;
+	const unsigned blend_enables = rsx::method_registers.blend_enabled_mask();
 
-	if (rsx::method_registers.blend_enabled())
+	if (blend_enables && !rsx::method_registers.logic_op_enabled())
 	{
 		//We can use the d3d blend factor as long as !(rgb_factor == alpha && a_factor == color)
 		rsx::blend_factor sfactor_rgb = rsx::method_registers.blend_func_sfactor_rgb();
@@ -183,73 +220,19 @@ void D3D12GSRender::load_program()
 		}
 		else
 		{
-			get_current_resource_storage().command_list->OMSetBlendFactor(BlendColor.data());
+			m_current_blend_factor=BlendColor;
+            get_current_resource_storage().command_list->OMSetBlendFactor(BlendColor.data());
 		}
 
-		prop.Blend.RenderTarget[0].BlendEnable = true;
-
-		if (rsx::method_registers.blend_enabled_surface_1())
-			prop.Blend.RenderTarget[1].BlendEnable = true;
-		if (rsx::method_registers.blend_enabled_surface_2())
-			prop.Blend.RenderTarget[2].BlendEnable = true;
-		if (rsx::method_registers.blend_enabled_surface_3())
-			prop.Blend.RenderTarget[3].BlendEnable = true;
-
-		prop.Blend.RenderTarget[0].BlendOp = get_blend_op(rsx::method_registers.blend_equation_rgb());
-		prop.Blend.RenderTarget[0].BlendOpAlpha = get_blend_op(rsx::method_registers.blend_equation_a());
-
-		if (rsx::method_registers.blend_enabled_surface_1())
+		for (auto& target : prop.Blend.RenderTarget)
 		{
-			prop.Blend.RenderTarget[1].BlendOp = get_blend_op(rsx::method_registers.blend_equation_rgb());
-			prop.Blend.RenderTarget[1].BlendOpAlpha = get_blend_op(rsx::method_registers.blend_equation_a());
+			target.BlendOp = get_blend_op(rsx::method_registers.blend_equation_rgb());
+			target.BlendOpAlpha = get_blend_op(rsx::method_registers.blend_equation_a());
+			target.SrcBlend = d3d_sfactor_rgb;
+			target.DestBlend = d3d_dfactor_rgb;
+			target.SrcBlendAlpha = d3d_sfactor_alpha;
+			target.DestBlendAlpha = d3d_dfactor_alpha;
 		}
-
-		if (rsx::method_registers.blend_enabled_surface_2())
-		{
-			prop.Blend.RenderTarget[2].BlendOp = get_blend_op(rsx::method_registers.blend_equation_rgb());
-			prop.Blend.RenderTarget[2].BlendOpAlpha = get_blend_op(rsx::method_registers.blend_equation_a());
-		}
-
-		if (rsx::method_registers.blend_enabled_surface_3())
-		{
-			prop.Blend.RenderTarget[3].BlendOp = get_blend_op(rsx::method_registers.blend_equation_rgb());
-			prop.Blend.RenderTarget[3].BlendOpAlpha = get_blend_op(rsx::method_registers.blend_equation_a());
-		}
-
-		prop.Blend.RenderTarget[0].SrcBlend = d3d_sfactor_rgb;
-		prop.Blend.RenderTarget[0].DestBlend = d3d_dfactor_rgb;
-		prop.Blend.RenderTarget[0].SrcBlendAlpha = d3d_sfactor_alpha;
-		prop.Blend.RenderTarget[0].DestBlendAlpha = d3d_dfactor_alpha;
-
-		if (rsx::method_registers.blend_enabled_surface_1())
-		{
-			prop.Blend.RenderTarget[1].SrcBlend = d3d_sfactor_rgb;
-			prop.Blend.RenderTarget[1].DestBlend = d3d_dfactor_rgb;
-			prop.Blend.RenderTarget[1].SrcBlendAlpha = d3d_sfactor_alpha;
-			prop.Blend.RenderTarget[1].DestBlendAlpha = d3d_dfactor_alpha;
-		}
-
-		if (rsx::method_registers.blend_enabled_surface_2())
-		{
-			prop.Blend.RenderTarget[2].SrcBlend = d3d_sfactor_rgb;
-			prop.Blend.RenderTarget[2].DestBlend = d3d_dfactor_rgb;
-			prop.Blend.RenderTarget[2].SrcBlendAlpha = d3d_sfactor_alpha;
-			prop.Blend.RenderTarget[2].DestBlendAlpha = d3d_dfactor_alpha;
-		}
-
-		if (rsx::method_registers.blend_enabled_surface_3())
-		{
-			prop.Blend.RenderTarget[3].SrcBlend = d3d_sfactor_rgb;
-			prop.Blend.RenderTarget[3].DestBlend = d3d_dfactor_rgb;
-			prop.Blend.RenderTarget[3].SrcBlendAlpha = d3d_sfactor_alpha;
-			prop.Blend.RenderTarget[3].DestBlendAlpha = d3d_dfactor_alpha;
-		}
-	}
-
-	if (rsx::method_registers.logic_op_enabled())
-	{
-		prop.Blend.RenderTarget[0].LogicOpEnable = true;
-		prop.Blend.RenderTarget[0].LogicOp = get_logic_op(rsx::method_registers.logic_operation());
 	}
 
 	prop.DepthStencilFormat = get_depth_stencil_surface_format(rsx::method_registers.surface_depth_fmt());
@@ -326,6 +309,9 @@ void D3D12GSRender::load_program()
 	};
 	prop.Rasterization = CD3D12_RASTERIZER_DESC;
 	prop.Rasterization.DepthClipEnable = rsx::method_registers.depth_clip_enabled();
+	prop.PolygonOffset = d3d12::polygon_offset(prop.Rasterization,
+		prop.Topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && rsx::method_registers.poly_offset_fill_enabled(),
+		rsx::method_registers.poly_offset_scale(), rsx::method_registers.poly_offset_bias());
 
 	if (rsx::method_registers.cull_face_enabled())
 	{
@@ -334,29 +320,38 @@ void D3D12GSRender::load_program()
 
 	prop.Rasterization.FrontCounterClockwise = get_front_face_ccw(rsx::method_registers.front_face_mode());
 
-	UINT8 mask = 0;
-	mask |= rsx::method_registers.color_mask_r(0) ? D3D12_COLOR_WRITE_ENABLE_RED : 0;
-	mask |= rsx::method_registers.color_mask_g(0) ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0;
-	mask |= rsx::method_registers.color_mask_b(0) ? D3D12_COLOR_WRITE_ENABLE_BLUE : 0;
-	mask |= rsx::method_registers.color_mask_a(0) ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0;
-	for (unsigned i = 0; i < prop.numMRT; i++)
-		prop.Blend.RenderTarget[i].RenderTargetWriteMask = mask;
-
-	if (rsx::method_registers.restart_index_enabled())
+	// Descriptors are packed in bound-surface order; retain each guest slot's state.
+	unsigned masks = 0, enables = 0, slot = 0;
+	for (unsigned guest = 0; guest < 4; ++guest)
 	{
-		rsx::index_array_type index_type = rsx::method_registers.current_draw_clause.is_immediate_draw?
-			rsx::index_array_type::u32:
-			rsx::method_registers.index_type();
-
-		if (index_type == rsx::index_array_type::u32)
-		{
-			prop.CutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
-		}
-		if (index_type == rsx::index_array_type::u16)
-		{
-			prop.CutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
-		}
+		if (!m_rtts.m_bound_render_targets[guest].second) continue;
+		unsigned mask = 0;
+		mask |= rsx::method_registers.color_mask_r(guest) ? D3D12_COLOR_WRITE_ENABLE_RED : 0;
+		mask |= rsx::method_registers.color_mask_g(guest) ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0;
+		mask |= rsx::method_registers.color_mask_b(guest) ? D3D12_COLOR_WRITE_ENABLE_BLUE : 0;
+		mask |= rsx::method_registers.color_mask_a(guest) ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0;
+		masks |= mask << (slot * 4);
+		if (blend_enables & (1u << guest)) enables |= 1u << slot;
+		++slot;
 	}
+	prop.numMRT = slot;
+	rsx_d3d12_write_masks(&prop.Blend, slot, masks);
+	rsx_d3d12_blend_enables(&prop.Blend, slot,
+		rsx::method_registers.logic_op_enabled() ? 0 : enables);
+	if (rsx::method_registers.logic_op_enabled())
+	{
+		// D3D12 forbids logic operations with IndependentBlendEnable. A shared
+		// mask is representable; differing masks require a shader implementation.
+		for (unsigned i = 1; i < slot; ++i)
+			ensure(((masks >> (i * 4)) & 15) == (masks & 15),
+				"D3D12 logic operations with independent MRT masks require shader emulation");
+		prop.Blend.IndependentBlendEnable = FALSE;
+		prop.Blend.RenderTarget[0].LogicOpEnable = TRUE;
+		prop.Blend.RenderTarget[0].LogicOp = get_logic_op(rsx::method_registers.logic_operation());
+	}
+
+	// Indexed restart is lowered in software; no value is a hardware cut.
+	prop.CutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
 
 	prop.numMRT = m_rtts.m_bound_render_targets_config.second;
 	prop.SampleCount = rsx::d3d12_sample_count(rsx::method_registers.surface_antialias());
@@ -374,6 +369,7 @@ void D3D12GSRender::load_program()
 		prop.DepthStencil.StencilEnable = FALSE;
 	auto [pipeline, vertex_shader, fragment_shader] = m_pso_cache.get_graphics_pipeline(nullptr, current_vertex_program, current_fragment_program, prop, false, false, m_device.Get(), m_shared_root_signature.Get());
 	ensure(pipeline && vertex_shader && fragment_shader);
+	m_current_pipeline_properties = prop;
 	m_current_vertex_shader = vertex_shader;
 	m_current_fragment_shader = fragment_shader;
 	ComPtr<ID3D12PipelineState> owned_pipeline = pipeline;

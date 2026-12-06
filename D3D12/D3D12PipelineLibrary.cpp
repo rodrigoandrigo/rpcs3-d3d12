@@ -54,9 +54,8 @@ namespace d3d12::pso
 			// for the library's lifetime because the driver reads from it lazily.
 			std::vector<u8> lib_blob;
 
-			// Load/Store path; Serialize runs without it (the backend's authors
-			// saw Serialize read a changed size against a concurrent Store and
-			// chose retry over holding the lock).
+			// Load/Store/Serialize share one lock. Sizing and serialization must
+			// observe the same library contents; retries still cover driver errors.
 			std::mutex lib_mutex;
 
 			// Manifest records read at startup, and the known-name set (name-set
@@ -81,6 +80,8 @@ namespace d3d12::pso
 			std::atomic<bool> stopping{false};
 
 			// Prebuild bookkeeping.
+			std::vector<std::thread> pre_threads;
+			std::thread save_thread;
 			std::atomic<u32> pre_next{0};
 			std::atomic<u32> pre_live{0};
 			std::atomic<u32> pre_built{0};
@@ -103,6 +104,8 @@ namespace d3d12::pso
 
 			bool open() const { return library_open && library && device && root_signature; }
 		};
+
+		using man_item = module_t::man_item;
 
 		module_t& m()
 		{
@@ -222,14 +225,20 @@ namespace d3d12::pso
 			for (int tries = 0; tries < 3; tries++)
 			{
 				const u64 pending = s.lib_new.exchange(0);
-				const u32 recs = s.manifest_n;
-				const SIZE_T n = s.library->GetSerializedSize();
+				u32 recs;
+				{ std::lock_guard lock(s.man_mutex); recs = s.manifest_n; }
+				SIZE_T n = 0;
 				HRESULT serialized = E_FAIL;
 				std::vector<u8> buf;
-				if (n && n <= REC_MAX_BLOBS)
 				{
-					buf.resize(n);
-					serialized = s.library->Serialize(buf.data(), n);
+					// Sizing and serialization see the same library generation.
+					std::lock_guard lock(s.lib_mutex);
+					n = s.library->GetSerializedSize();
+					if (n && n <= REC_MAX_BLOBS)
+					{
+						buf.resize(n);
+						serialized = s.library->Serialize(buf.data(), n);
+					}
 				}
 				if (SUCCEEDED(serialized))
 				{
@@ -250,7 +259,8 @@ namespace d3d12::pso
 		void lib_save_thread_main()
 		{
 			SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-			lib_save();
+			try { lib_save(); }
+			catch (...) { rsx_log.warning("D3D12 pipeline library background save failed"); }
 			m().lib_saving = false;
 		}
 
@@ -277,7 +287,7 @@ namespace d3d12::pso
 			std::lock_guard lk(s.man_mutex);
 			if (r->name && s.names.find(r->name) == s.names.end())
 			{
-				fs::file f{cache_leaf("pso_manifest.bin"), fs::append};
+				fs::file f{cache_leaf("pso_manifest.bin"), fs::write + fs::create + fs::append};
 				if (f && f.write(r, sizeof *r) == sizeof *r)
 				{
 					s.names.insert(r->name);
@@ -355,7 +365,7 @@ namespace d3d12::pso
 				pd->StreamOutput.NumEntries)
 				return;
 
-			auto* item = new man_item;
+			auto* item = new man_item{};
 			auto* row = &item->r;
 			row->magic = PSO_REC_MAGIC;
 			row->size = sizeof(pso_rec);
@@ -566,9 +576,16 @@ namespace d3d12::pso
 
 			s.pre_next = 0;
 			s.pre_live = count;
+			s.pre_threads.reserve(count);
 			for (u32 i = 0; i < count; i++)
 			{
-				std::thread(prebuild_thread_main).detach();
+				try { s.pre_threads.emplace_back(prebuild_thread_main); }
+				catch (...)
+				{
+					s.pre_live -= count - i;
+					rsx_log.warning("D3D12 pipeline prebuild could not start every worker");
+					break;
+				}
 			}
 		}
 
@@ -583,7 +600,7 @@ namespace d3d12::pso
 		const void* serialized_root_signature, usz size)
 	{
 		auto& s = m();
-		if (s.library)
+		if (s.device)
 			shutdown(); // re-initialization (another renderer boot in this process)
 
 		// shutdown()'s teardown flags are session-scoped: undo them so the
@@ -613,10 +630,10 @@ namespace d3d12::pso
 				had_blob = true;
 				// A blob from another driver or GPU is rejected here; the empty
 				// library of the fallback simply starts over.
-				if (FAILED(hr = d1->CreatePipelineLibrary(s.lib_blob.data(), static_cast<SIZE_T>(s.lib_blob.size()), lib.GetAddressOf())))
+				if (FAILED(hr = d1->CreatePipelineLibrary(s.lib_blob.data(), static_cast<SIZE_T>(s.lib_blob.size()), IID_PPV_ARGS(lib.ReleaseAndGetAddressOf()))))
 				{
 					rsx_log.error("D3D12 pipeline library blob rejected (0x%08x), likely from another driver or GPU; rebuilding it", static_cast<u32>(hr));
-					s.lib_blob.clear();
+					s.lib_blob.clear();had_blob = false;
 				}
 			}
 			else
@@ -626,7 +643,7 @@ namespace d3d12::pso
 		}
 		if (!lib)
 		{
-			if (FAILED(hr = d1->CreatePipelineLibrary(nullptr, 0, lib.GetAddressOf())))
+			if (FAILED(hr = d1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(lib.ReleaseAndGetAddressOf()))))
 			{
 				rsx_log.warning("D3D12 pipeline library is unavailable (0x%08x)", static_cast<u32>(hr));
 				return;
@@ -737,7 +754,7 @@ namespace d3d12::pso
 	void tick()
 	{
 		auto& s = m();
-		if (!s.open())
+		if (!s.open() || s.stopping)
 			return;
 
 		// Once per present, on the render thread. The backend's per-title index
@@ -761,30 +778,38 @@ namespace d3d12::pso
 		if (!s.lib_saving.exchange(true))
 		{
 			s.lib_quiet = 0;
-			std::thread(lib_save_thread_main).detach();
+			if (s.save_thread.joinable()) s.save_thread.join();
+			try { s.save_thread = std::thread(lib_save_thread_main); }
+			catch (...) { s.lib_saving = false; rsx_log.warning("D3D12 pipeline save worker could not start"); }
 		}
 	}
 
+	namespace
+	{
+		void stop_background()
+		{
+			auto& s = m();s.stopping = true;
+			{ std::lock_guard lock(s.user_mutex); s.device_frozen = true; }
+			s.man_cv.notify_all();
+			if (s.man_thread.joinable()) s.man_thread.join();
+			s.man_started = false;
+			for (auto& worker : s.pre_threads) if (worker.joinable()) worker.join();
+			s.pre_threads.clear();
+			if (s.save_thread.joinable()) s.save_thread.join();
+		}
+		void save_final() noexcept
+		{
+			auto& s = m();
+			if (!s.library) return;
+			s.lib_saving = true;
+			try { manifest_flush_queue(); lib_save(); }
+			catch (...) { rsx_log.warning("D3D12 pipeline library final save failed"); }
+			s.lib_saving = false;
+		}
+	}
 	void flush()
 	{
-		auto& s = m();
-		if (!s.library)
-			return;
-
-		// Join the manifest writer first (the same queue-drain protocol
-		// shutdown() uses): no item may be written from two threads at once.
-		s.stopping = true;
-		if (s.man_thread.joinable())
-			s.man_thread.join();
-		s.man_started = false;
-		manifest_flush_queue();
-
-		// A background save from tick() may be running: saves must not overlap
-		// (Serialize has no external lock), so take turns on lib_saving.
-		while (s.lib_saving.exchange(true))
-			std::this_thread::yield();
-		lib_save();
-		s.lib_saving = false;
+		stop_background();save_final();
 	}
 
 	void shutdown() noexcept
@@ -792,47 +817,20 @@ namespace d3d12::pso
 		auto& s = m();
 		s.stopping = true;
 
-		// Let prebuild workers drop the device before it is released. Bounded:
-		// after 2s carry on anyway; a worker holding a stale token cannot use it.
-		{
-			std::unique_lock lk(s.user_mutex);
-			s.device_frozen = true;
-			s.user_cv.notify_all();
-			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
-			while (s.device_users > 0 && std::chrono::steady_clock::now() < deadline)
-				s.user_cv.wait_for(lk, std::chrono::milliseconds{50});
-			if (s.device_users != 0)
-				rsx_log.warning("D3D12 pipeline prebuild workers are still active at shutdown");
-		}
-
-		// Records still queued wait for the writer thread; it exits when it sees
-		// the stopping flag with the queue drained through them.
-		if (s.man_thread.joinable())
-			s.man_thread.join();
-		s.man_started = false;
-
-		manifest_flush_queue();
-
-		// Same rule as flush(): no save may overlap lib_save.
-		if (s.library)
-		{
-			while (s.lib_saving.exchange(true))
-				std::this_thread::yield();
-			lib_save();
-			s.lib_saving = false;
-		}
+		stop_background();save_final();
 
 		s.manifest.reset();
 		s.manifest_n = s.manifest_read = 0;
 		s.lib_have = 0;
 		s.names.clear();
 		s.pre_started_once = false;
-		s.lib_blob.clear();
+		s.pre_next = 0; s.pre_live = 0; s.pre_built = 0; s.pre_had = 0;
+		s.lib_new = 0; s.lib_hits = 0; s.lib_compiles = 0; s.lib_quiet = 0;
 		s.library = nullptr;
+		s.lib_blob.clear();
 		s.library_open = false;
 		s.root_signature = nullptr;
 		s.device = nullptr;
 	}
-}
 }
 #endif
