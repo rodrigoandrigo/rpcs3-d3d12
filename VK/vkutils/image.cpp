@@ -6,7 +6,6 @@
 #include "sampler.h"
 
 #include "../VKResourceManager.h"
-#include "../VKHelpers.h"
 #include <memory>
 
 namespace vk
@@ -63,6 +62,17 @@ namespace vk
 		info.imageType = image_type;
 		info.format = format;
 		info.extent = { width, height, depth };
+#ifdef RPCS3_UWP
+		// A game can ask for an image with no width or height (3D Dot Game Heroes: 0x256). Desktop drivers
+		// put up with it; D3D12 rejects it, Dozen reports no size and the allocation ends the game.
+		if (!width || !height || !depth) [[unlikely]]
+		{
+			if (static atomic_t<bool> s_logged = false; !s_logged.exchange(true))
+				rsx_log.error("UWP: image with an empty extent (%ux%ux%u, format %d) created as 1 texel", width, height, depth, static_cast<int>(info.format));
+
+			info.extent = { std::max<u32>(width, 1), std::max<u32>(height, 1), std::max<u32>(depth, 1) };
+		}
+#endif
 		info.mipLevels = mipmaps;
 		info.arrayLayers = layers;
 		info.samples = samples;
@@ -129,11 +139,19 @@ namespace vk
 		info.flags &= ~VK_IMAGE_CREATE_SPECIAL_FLAGS_RPCS3;
 
 		CHECK_RESULT(vkCreateImage(m_device, &info, nullptr, &value));
-		try
-		{
 
 		VkMemoryRequirements memory_req;
 		vkGetImageMemoryRequirements(m_device, value, &memory_req);
+
+		if (memory_req.size == 0 || memory_req.size >= (1ull << 40) || memory_req.alignment == 0) [[unlikely]]
+		{
+			// Dozen reports UINT64_MAX when D3D12 rejects the resource description; VMA then fails with
+			// VK_ERROR_INITIALIZATION_FAILED. Name the image so the cause can be found.
+			rsx_log.error("Invalid memory requirements (size=0x%llx, align=0x%llx) for image: type=%d format=%d extent=%ux%ux%u mips=%u layers=%u samples=%d usage=0x%x flags=0x%x tiling=%d sharing=%d",
+				memory_req.size, memory_req.alignment, static_cast<int>(info.imageType), static_cast<int>(info.format),
+				info.extent.width, info.extent.height, info.extent.depth, info.mipLevels, info.arrayLayers,
+				static_cast<int>(info.samples), info.usage, info.flags, static_cast<int>(info.tiling), static_cast<int>(info.sharingMode));
+		}
 
 		const auto allocation_type_info = memory_type.get(dev, access_flags, memory_req.memoryTypeBits);
 		if (!allocation_type_info)
@@ -154,25 +172,7 @@ namespace vk
 		if (auto device_mem = memory->get_vk_device_memory();
 			device_mem != VK_NULL_HANDLE) [[likely]]
 		{
-			auto result = vkBindImageMemory(m_device, value, device_mem, memory->get_vk_device_memory_offset());
-#ifdef RPCS3_UWP_DZN
-			// Dozen creates the placed D3D12 resource at bind time, so allocation
-			// recovery alone does not cover resource residency failures.
-			if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !vk::is_uninterruptible())
-			{
-				if (vmm_handle_memory_pressure(rsx::problem_severity::fatal))
-					result = vkBindImageMemory(m_device, value, device_mem, memory->get_vk_device_memory_offset());
-			}
-#endif
-			if (result != VK_SUCCESS)
-			{
-				// Fault callbacks can start emulator teardown before the exception
-				// unwinds. Do not leave a tracked allocation live during that audit.
-				vkDestroyImage(m_device, value, nullptr);
-				value = VK_NULL_HANDLE;
-				memory.reset();
-			}
-			CHECK_RESULT(result);
+			CHECK_RESULT(vkBindImageMemory(m_device, value, device_mem, memory->get_vk_device_memory_offset()));
 			current_layout = info.initialLayout;
 		}
 		else
@@ -180,16 +180,6 @@ namespace vk
 			ensure(nullable);
 			vkDestroyImage(m_device, value, nullptr);
 			value = VK_NULL_HANDLE;
-		}
-		}
-		catch (...)
-		{
-			// A failed constructor never calls ~image. Release the image before
-			// its allocation, including errors during type selection or binding.
-			vkDestroyImage(m_device, value, nullptr);
-			value = VK_NULL_HANDLE;
-			memory.reset();
-			throw;
 		}
 	}
 

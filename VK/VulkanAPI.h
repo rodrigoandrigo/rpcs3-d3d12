@@ -40,7 +40,11 @@
 constexpr VkDriverId VK_DRIVER_ID_MESA_HONEYKRISP = static_cast<VkDriverId>(26);
 #endif
 
-#if VK_HEADER_VERSION < 332
+#if VK_HEADER_VERSION < 287
+constexpr VkDriverId VK_DRIVER_ID_MESA_KOSMICKRISP = static_cast<VkDriverId>(28);
+#endif
+
+#ifndef VK_EXT_shader_uniform_buffer_unsized_array
 #define VK_EXT_shader_uniform_buffer_unsized_array 1
 #define VK_EXT_SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY_SPEC_VERSION 1
 #define VK_EXT_SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY_EXTENSION_NAME "VK_EXT_shader_uniform_buffer_unsized_array"

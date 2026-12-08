@@ -1,6 +1,6 @@
 #pragma once
 
-#if defined(RPCS3_UWP_DZN)
+#if defined (_WIN32) && defined (RPCS3_UWP)
 #include "swapchain_uwp.hpp"
 #elif defined (_WIN32)
 #include "swapchain_win32.hpp"

@@ -60,12 +60,16 @@ namespace vk
 		info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
 		CHECK_RESULT(vkCreateBuffer(m_device, &info, nullptr, &value));
-		try
-		{
 
 		// Allocate vram for this buffer
 		VkMemoryRequirements memory_reqs;
 		vkGetBufferMemoryRequirements(m_device, value, &memory_reqs);
+
+		if (memory_reqs.size == 0 || memory_reqs.size >= (1ull << 40) || memory_reqs.alignment == 0) [[unlikely]]
+		{
+			rsx_log.error("Invalid memory requirements (size=0x%llx, align=0x%llx) for buffer: size=0x%llx usage=0x%x flags=0x%x",
+				memory_reqs.size, memory_reqs.alignment, info.size, info.usage, info.flags);
+		}
 
 		memory_type_info allocation_type_info = memory_type.get(dev, access_flags, memory_reqs.memoryTypeBits);
 		if (!allocation_type_info)
@@ -87,28 +91,13 @@ namespace vk
 		if (auto device_memory = memory->get_vk_device_memory();
 			device_memory != VK_NULL_HANDLE)
 		{
-			const auto result = vkBindBufferMemory(dev, value, device_memory, memory->get_vk_device_memory_offset());
-			if (result != VK_SUCCESS)
-			{
-				vkDestroyBuffer(m_device, value, nullptr);
-				value = VK_NULL_HANDLE;
-				memory.reset();
-			}
-			CHECK_RESULT(result);
+			vkBindBufferMemory(dev, value, device_memory, memory->get_vk_device_memory_offset());
 			return;
 		}
 
 		ensure(nullable);
 		vkDestroyBuffer(m_device, value, nullptr);
 		value = VK_NULL_HANDLE;
-		}
-		catch (...)
-		{
-			if (value) vkDestroyBuffer(m_device, value, nullptr);
-			value = VK_NULL_HANDLE;
-			memory.reset();
-			throw;
-		}
 	}
 
 	buffer::buffer(const vk::render_device& dev, VkBufferUsageFlags usage, void* host_pointer, u64 size)
@@ -127,8 +116,6 @@ namespace vk
 
 		info.pNext = &ex_info;
 		CHECK_RESULT(vkCreateBuffer(m_device, &info, nullptr, &value));
-		try
-		{
 
 		auto& memory_map = dev.get_memory_mapping();
 		ensure(_vkGetMemoryHostPointerPropertiesEXT);
@@ -158,22 +145,7 @@ namespace vk
 		}
 
 		memory = std::make_unique<memory_block_host>(m_device, host_pointer, size, allocation_type_info);
-		const auto result = vkBindBufferMemory(dev, value, memory->get_vk_device_memory(), memory->get_vk_device_memory_offset());
-		if (result != VK_SUCCESS)
-		{
-			vkDestroyBuffer(m_device, value, nullptr);
-			value = VK_NULL_HANDLE;
-			memory.reset();
-		}
-		CHECK_RESULT(result);
-		}
-		catch (...)
-		{
-			if (value) vkDestroyBuffer(m_device, value, nullptr);
-			value = VK_NULL_HANDLE;
-			memory.reset();
-			throw;
-		}
+		CHECK_RESULT(vkBindBufferMemory(dev, value, memory->get_vk_device_memory(), memory->get_vk_device_memory_offset()));
 	}
 
 	buffer::~buffer()

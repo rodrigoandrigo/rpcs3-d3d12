@@ -81,6 +81,7 @@ namespace vk
 
 			VkDescriptorSetLayoutBindingFlagsCreateInfo binding_infos = {};
 			rsx::simple_array<VkDescriptorBindingFlags> binding_flags;
+			VkFlags layout_flags = 0;
 
 			const auto deferred_mask = g_render_device->get_descriptor_update_after_bind_support();
 			binding_flags.resize(::size32(bindings));
@@ -89,12 +90,13 @@ namespace vk
 			{
 				if ((1ull << bindings[i].descriptorType) & ~deferred_mask)
 				{
+					// Not supported for UAB
 					binding_flags[i] = 0u;
+					continue;
 				}
-				else
-				{
-					binding_flags[i] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-				}
+
+				binding_flags[i] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+				layout_flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
 			}
 
 			binding_infos.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
@@ -103,7 +105,7 @@ namespace vk
 			binding_infos.pBindingFlags = binding_flags.data();
 
 			infos.pNext = &binding_infos;
-			infos.flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+			infos.flags |= layout_flags;
 
 			VkDescriptorSetLayout result;
 			CHECK_RESULT(vkCreateDescriptorSetLayout(*g_render_device, &infos, nullptr, &result));
@@ -136,6 +138,24 @@ namespace vk
 		return current_size;
 	}
 
+	// Live descriptor pools, for memory logs (Dozen backs each one with CPU descriptor heaps).
+	static atomic_t<u64> s_live_pools{0}, s_live_sets{0}, s_live_descriptors{0};
+
+	static u64 descriptors_per_set(const rsx::simple_array<VkDescriptorPoolSize>& sizes)
+	{
+		u64 count = 0;
+		for (const auto& size : sizes)
+		{
+			count += size.descriptorCount;
+		}
+		return count;
+	}
+
+	std::string get_descriptor_pool_stats()
+	{
+		return fmt::format("%llu descriptor pools, %llu sets, %llu descriptors", s_live_pools.load(), s_live_sets.load(), s_live_descriptors.load());
+	}
+
 	void descriptor_pool::create(const vk::render_device& dev, const rsx::simple_array<VkDescriptorPoolSize>& pool_sizes, u32 min_sets, u32 max_sets)
 	{
 		m_autoscaling_config.min_pool_size = std::max(min_sets, 16u);
@@ -163,6 +183,9 @@ namespace vk
 		{
 			vkDestroyDescriptorPool((*m_owner), pool.handle, nullptr);
 			pool.handle = VK_NULL_HANDLE;
+			s_live_pools--;
+			s_live_sets -= pool.size;
+			s_live_descriptors -= pool.size * descriptors_per_set(m_create_info_pool_sizes);
 		}
 
 		m_owner = nullptr;
@@ -333,6 +356,12 @@ namespace vk
 		{
 			// Roll back autoscaling
 			m_autoscaling_config = prev_scaling_config;
+		}
+		else
+		{
+			s_live_pools++;
+			s_live_sets += set_count;
+			s_live_descriptors += set_count * descriptors_per_set(m_create_info_pool_sizes);
 		}
 
 		// Cleanup

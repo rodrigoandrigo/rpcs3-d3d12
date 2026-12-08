@@ -2,7 +2,6 @@
 #include "VKResourceManager.h"
 #include "VKGSRender.h"
 #include "VKCommandStream.h"
-#include <chrono>
 
 namespace vk
 {
@@ -134,6 +133,21 @@ namespace vk
 			rsx_log.warning("Memory type 0x%x has allocated more than %04.2fG. Currently allocated %04.2fG",
 				memory_type, size_in_GiB(s_vmm_warn_threshold_size), size_in_GiB(vmm_size));
 		}
+
+#ifdef RPCS3_UWP
+		// The Xbox ends the app silently past its memory limit: keep a trace of video memory growth.
+		{
+			u64 total = 0;
+			for (const auto& [type, size] : g_vmm_stats.memory_usage)
+				total += size.load();
+			constexpr u64 step = 128ull << 20;
+			if (memory_size >= (32ull << 20) || total / step != (total - memory_size) / step)
+			{
+				rsx_log.notice("UWP VRAM: +%llu MB (type %u, pool %d), total %llu MB",
+					memory_size >> 20, memory_type, static_cast<int>(pool), total >> 20);
+			}
+		}
+#endif
 	}
 
 	void vmm_notify_memory_freed(void* handle)
@@ -199,6 +213,20 @@ namespace vk
 		return vmm_get_application_pool_usage_impl(pool);
 	}
 
+	std::string vmm_get_usage_summary()
+	{
+		reader_lock lock(g_vmm_stats.mutex);
+
+		static constexpr const char* pool_names[] = { "undefined", "system", "surfaces", "textures", "swapchain", "scratch", "samplers" };
+		std::string result;
+		for (u32 pool = 0; pool < std::size(pool_names); pool++)
+		{
+			fmt::append(result, "%s%s %llu", pool ? ", " : "", pool_names[pool],
+				vmm_get_application_pool_usage_impl(static_cast<vmm_allocation_pool>(pool)) >> 20);
+		}
+		return result;
+	}
+
 	rsx::problem_severity vmm_determine_memory_load_severity()
 	{
 		reader_lock lock(g_vmm_stats.mutex);
@@ -235,7 +263,6 @@ namespace vk
 			const auto local_memory_usage = vmm_get_application_memory_usage_impl(mem_info.device_local);
 
 			constexpr u64 _1M = 0x100000;
-#ifndef RPCS3_UWP_DZN
 			const auto res_scale = rsx::get_current_renderer()->resolution_scaling_config.scale_factor();
 			const auto mem_threshold_1 = static_cast<u64>(256 * res_scale * res_scale) * _1M;
 			const auto mem_threshold_2 = static_cast<u64>(64 * res_scale * res_scale) * _1M;
@@ -252,20 +279,8 @@ namespace vk
 				load_severity = rsx::problem_severity::moderate;
 			}
 
-#endif
-			// Dozen reports an OS/process budget, not total physical VRAM.
-			// Physical heap headroom must not override budget pressure on Xbox.
 			if (load_severity >= rsx::problem_severity::moderate)
 			{
-#ifdef RPCS3_UWP_DZN
-				// This query is also used by trimming. Do not emit two warnings per
-				// frame while a process-wide budget remains overcommitted.
-				static thread_local std::chrono::steady_clock::time_point next_warning{};
-				const auto now = std::chrono::steady_clock::now();
-				if (now < next_warning)
-					return load_severity;
-				next_warning = now + std::chrono::seconds(5);
-#endif
 				// NOTE: For some reason fmt::format with a sized float followed by percentage sign causes random crashing.
 				// This is a bug unrelated to this, but explains why we're going with integral percentages here.
 				const auto application_memory_load = (local_memory_usage * 100) / mem_info.device_local_total_bytes;
@@ -279,7 +294,7 @@ namespace vk
 
 	bool vmm_handle_memory_pressure(rsx::problem_severity severity)
 	{
-		if (auto vkthr = dynamic_cast<VKGSRender*>(rsx::get_current_renderer()))
+		if (auto vkthr = dynamic_cast<VKGSRender*>(rsx::get_current_render_backend()))
 		{
 			return vkthr->on_vram_exhausted(severity);
 		}
@@ -289,22 +304,9 @@ namespace vk
 
 	void vmm_check_memory_usage()
 	{
-#ifdef RPCS3_UWP_DZN
-		// Only throttle preventive recovery. Allocation-failure callers still
-		// invoke vmm_handle_memory_pressure directly and recover immediately.
-		// A hard GPU sync every frame cannot fix pressure from non-evictable
-		// resources or other process allocations and prevents forward progress.
-		static thread_local std::chrono::steady_clock::time_point next_recovery{};
-		const auto now = std::chrono::steady_clock::now();
-		if (now < next_recovery)
-			return;
-#endif
 		if (const auto load_severity = vmm_determine_memory_load_severity();
 			load_severity >= rsx::problem_severity::moderate)
 		{
-#ifdef RPCS3_UWP_DZN
-			next_recovery = now + std::chrono::seconds(1);
-#endif
 			vmm_handle_memory_pressure(load_severity);
 		}
 	}

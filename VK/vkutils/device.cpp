@@ -1,9 +1,13 @@
 #include "device.h"
-#include "Vulkan12FeaturePolicy.h"
 #include "instance.h"
 #include "util/logs.hpp"
 #include "Emu/system_config.h"
+#include "Utilities/File.h"
 #include <vulkan/vulkan_core.h>
+
+#ifdef RPCS3_UWP
+extern "C" void uwp_d3d12_watch_install(); // uwp/app/uwp_d3d12_watch.cpp
+#endif
 #ifdef __APPLE__
 #include <vulkan/vulkan_beta.h>
 #endif
@@ -30,7 +34,6 @@ namespace vk
 
 		VkPhysicalDeviceFloat16Int8FeaturesKHR shader_support_info{};
 		VkPhysicalDeviceDescriptorIndexingFeatures descriptor_indexing_info{};
-		VkPhysicalDeviceUniformBufferStandardLayoutFeatures uniform_buffer_layout_info{};
 		VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT fbo_loops_info{};
 		VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR shader_barycentric_info{};
 		VkPhysicalDeviceCustomBorderColorFeaturesEXT custom_border_color_info{};
@@ -38,6 +41,7 @@ namespace vk
 		VkPhysicalDeviceFaultFeaturesEXT device_fault_info{};
 		VkPhysicalDeviceMultiDrawFeaturesEXT multidraw_info{};
 		VkPhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex_info{};
+		VkPhysicalDeviceShaderDrawParametersFeatures shader_draw_parameters_info{};
 
 		// Core features
 		shader_support_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
@@ -48,9 +52,9 @@ namespace vk
 		features2.pNext                = &descriptor_indexing_info;
 		descriptor_indexing_support    = true;
 
-		uniform_buffer_layout_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES;
-		uniform_buffer_layout_info.pNext = features2.pNext;
-		features2.pNext                 = &uniform_buffer_layout_info;
+		shader_draw_parameters_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+		shader_draw_parameters_info.pNext = features2.pNext;
+		features2.pNext                   = &shader_draw_parameters_info;
 
 		// Optional features
 		if (device_extensions.is_supported(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME))
@@ -119,12 +123,11 @@ namespace vk
 		optional_features_support.framebuffer_loops   = !!fbo_loops_info.attachmentFeedbackLoopLayout;
 		optional_features_support.extended_device_fault = !!device_fault_info.deviceFault;
 		optional_features_support.provoking_vertex_last = !!provoking_vertex_info.provokingVertexLast;
+		optional_features_support.shader_draw_parameters = !!shader_draw_parameters_info.shaderDrawParameters;
 
 		features = features2.features;
 
 		descriptor_indexing_support.supported = true; // VK_API_VERSION_1_2
-		runtime_descriptor_array_support = !!descriptor_indexing_info.runtimeDescriptorArray;
-		uniform_buffer_standard_layout_support = !!uniform_buffer_layout_info.uniformBufferStandardLayout;
 #define SET_DESCRIPTOR_BITFLAG(field, bit) if (descriptor_indexing_info.field) descriptor_indexing_support.update_after_bind_mask |= (1ull << bit)
 		SET_DESCRIPTOR_BITFLAG(descriptorBindingUniformBufferUpdateAfterBind, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
 		SET_DESCRIPTOR_BITFLAG(descriptorBindingSampledImageUpdateAfterBind, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -157,6 +160,15 @@ namespace vk
 		// v3dv and PanVK support BC1-BC3 which is all we require, support is reported as false since not all formats are supported
 		optional_features_support.texture_compression_bc = features.textureCompressionBC
 				|| get_driver_vendor() == driver_vendor::V3DV || get_driver_vendor() == driver_vendor::PANVK;
+
+#ifdef RPCS3_UWP
+		// Test switch: an empty LocalState/no_bc file decompresses DXT textures on the CPU instead.
+		if (optional_features_support.texture_compression_bc && fs::is_file(fs::get_config_dir() + "../no_bc"))
+		{
+			rsx_log.warning("UWP: BC texture compression turned off (LocalState/no_bc)");
+			optional_features_support.texture_compression_bc = false;
+		}
+#endif
 
 		// Texel buffer UAB is reported to the trigger for some driver crashes on older NV cards
 		if (get_driver_vendor() == driver_vendor::NVIDIA &&
@@ -288,17 +300,24 @@ namespace vk
 
 	std::string physical_device::get_name() const
 	{
+#ifdef __APPLE__
+		// Both Apple drivers fail to include their names anywhere in the device name string, so we need to append the driver names here.
+		switch (get_driver_vendor())
+		{
+		case driver_vendor::KOSMICKRISP:
+			 return std::string(props.deviceName) + " (KosmicKrisp)";
+		case driver_vendor::MVK:
+			 return std::string(props.deviceName) + " (MoltenVK)";
+		default:
+			 break;
+		}
+#endif
+		// Return the raw device name otherwise.
 		return props.deviceName;
 	}
 
 	driver_vendor physical_device::get_driver_vendor() const
 	{
-#ifdef __APPLE__
-		// moltenVK currently returns DRIVER_ID_MOLTENVK (0).
-		// For now, assume the vendor is moltenVK on Apple devices.
-		return driver_vendor::MVK;
-#endif
-
 		if (!driver_properties.driverID)
 		{
 			const auto gpu_name = get_name();
@@ -349,7 +368,11 @@ namespace vk
 
 			if (gpu_name.find("Apple") != umax)
 			{
+#ifdef __APPLE__
+				return driver_vendor::KOSMICKRISP;
+#else
 				return driver_vendor::HONEYKRISP;
+#endif
 			}
 
 			if (gpu_name.find("Panfrost") != umax)
@@ -397,6 +420,8 @@ namespace vk
 				return driver_vendor::V3DV;
 			case VK_DRIVER_ID_MESA_HONEYKRISP:
 				return driver_vendor::HONEYKRISP;
+			case VK_DRIVER_ID_MESA_KOSMICKRISP:
+				return driver_vendor::KOSMICKRISP;
 			case VK_DRIVER_ID_MESA_PANVK:
 				return driver_vendor::PANVK;
 			case VK_DRIVER_ID_ARM_PROPRIETARY:
@@ -405,6 +430,8 @@ namespace vk
 				return driver_vendor::QUALCOMM;
 			case VK_DRIVER_ID_MESA_TURNIP:
 				return driver_vendor::TURNIP;
+			case VK_DRIVER_ID_MOLTENVK:
+				return driver_vendor::MVK;
 			default:
 				// Mobile?
 				return driver_vendor::unknown;
@@ -535,16 +562,7 @@ namespace vk
 		}
 
 		// Set up instance information
-		std::vector<const char*> requested_extensions;
-#ifdef RPCS3_UWP_DZN
-		const supported_extensions dzn_extensions(supported_extensions::device, nullptr, *pgpu);
-		if (!dzn_extensions.is_supported(VK_EXT_SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY_EXTENSION_NAME))
-			fmt::throw_exception("Mesa DZN lacks the unsized uniform buffer feature required by RPCS3");
-		requested_extensions.push_back(VK_EXT_SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY_EXTENSION_NAME);
-#endif
-#ifndef RPCS3_UWP_DZN
-		requested_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-#endif
+		std::vector<const char*> requested_extensions = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
 
 		// Enable hardware features manually
 		// Currently we require:
@@ -747,11 +765,21 @@ namespace vk
 		device.ppEnabledExtensionNames = requested_extensions.data();
 		device.pEnabledFeatures = &enabled_features;
 
+		// Ask the driver which of the always-requested features it really has. Layered drivers
+		// such as Mesa Dozen (Vulkan on D3D12, used by the Xbox build) lack some of them.
+		VkPhysicalDeviceShaderUniformBufferUnsizedArrayFeaturesEXT supported_ubo_unsized{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY_FEATURES_EXT };
+		VkPhysicalDeviceVulkan12Features supported_vulkan12{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &supported_ubo_unsized };
+		VkPhysicalDeviceFeatures2 supported_features2{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &supported_vulkan12 };
+		vkGetPhysicalDeviceFeatures2(*pgpu, &supported_features2);
+
 		VkPhysicalDeviceVulkan12Features vulkan12_features{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
-		const auto vulkan12_policy = select_vulkan12_features(
-			pgpu->runtime_descriptor_array_support, pgpu->uniform_buffer_standard_layout_support);
-		vulkan12_features.runtimeDescriptorArray = vulkan12_policy.runtime_descriptor_array;
-		vulkan12_features.uniformBufferStandardLayout = vulkan12_policy.uniform_buffer_standard_layout;
+		vulkan12_features.runtimeDescriptorArray = supported_vulkan12.runtimeDescriptorArray;
+		vulkan12_features.uniformBufferStandardLayout = supported_vulkan12.uniformBufferStandardLayout;
+		if (!supported_vulkan12.runtimeDescriptorArray || !supported_vulkan12.uniformBufferStandardLayout)
+		{
+			rsx_log.error("Your GPU driver lacks runtimeDescriptorArray (%d) or uniformBufferStandardLayout (%d). Graphics may not render correctly.",
+				supported_vulkan12.runtimeDescriptorArray, supported_vulkan12.uniformBufferStandardLayout);
+		}
 		vulkan12_features.pNext = const_cast<void*>(device.pNext);
 		device.pNext = &vulkan12_features;
 
@@ -783,8 +811,15 @@ namespace vk
 		VkPhysicalDeviceShaderUniformBufferUnsizedArrayFeaturesEXT ubo_unsized_array_feature{};
 		ubo_unsized_array_feature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY_FEATURES_EXT;
 		ubo_unsized_array_feature.shaderUniformBufferUnsizedArray = VK_TRUE;
-		ubo_unsized_array_feature.pNext = const_cast<void*>(device.pNext);
-		device.pNext = &ubo_unsized_array_feature;
+		if (supported_ubo_unsized.shaderUniformBufferUnsizedArray)
+		{
+			ubo_unsized_array_feature.pNext = const_cast<void*>(device.pNext);
+			device.pNext = &ubo_unsized_array_feature;
+		}
+		else
+		{
+			rsx_log.error("Your GPU driver does not support unsized uniform buffer arrays. The shader interpreter will not work.");
+		}
 
 		VkPhysicalDeviceCustomBorderColorFeaturesEXT custom_border_color_features{};
 		if (pgpu->custom_border_color_support)
@@ -794,6 +829,15 @@ namespace vk
 			custom_border_color_features.customBorderColorWithoutFormat = VK_TRUE;
 			custom_border_color_features.pNext = const_cast<void*>(device.pNext);
 			device.pNext = &custom_border_color_features;
+		}
+
+		VkPhysicalDeviceShaderDrawParametersFeatures shader_draw_parameters_features{};
+		if (pgpu->optional_features_support.shader_draw_parameters)
+		{
+			shader_draw_parameters_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+			shader_draw_parameters_features.shaderDrawParameters = VK_TRUE;
+			shader_draw_parameters_features.pNext = const_cast<void*>(device.pNext);
+			device.pNext = &shader_draw_parameters_features;
 		}
 
 		VkPhysicalDeviceMultiDrawFeaturesEXT multidraw_features{};
@@ -860,6 +904,9 @@ namespace vk
 			device.pNext = &provoking_vertex_info;
 		}
 
+#ifdef RPCS3_UWP
+		uwp_d3d12_watch_install();
+#endif
 		if (auto error = vkCreateDevice(*pgpu, &device, nullptr, &dev))
 		{
 			dump_debug_info(requested_extensions, enabled_features);
@@ -963,6 +1010,17 @@ namespace vk
 	{
 		// Rebalance device local memory types
 		memory_map.device_local.rebalance();
+	}
+
+	bool render_device::device_lost() const
+	{
+		if (m_is_lost.exchange(true))
+			return false;
+
+		if (m_error_handler)
+			m_error_handler();
+
+		return true;
 	}
 
 	bool render_device::get_debug_utils_support() const
@@ -1209,6 +1267,9 @@ namespace vk
 		{
 			result.d24_unorm_s8 = false;
 		}
+
+		// A4R4G4B4 textures: without R4G4B4A4, Dozen's B4G4R4A4 (D3D12 B4G4R4A4) holds the same bits with R and B swapped
+		result.rgba4_unorm = test_format_features(VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT, VK_FALSE);
 
 		// Checks if linear BGRA8 images can be used for present
 		result.bgra8_linear = test_format_features(VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_FEATURE_BLIT_SRC_BIT, VK_TRUE);

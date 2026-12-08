@@ -344,7 +344,12 @@ namespace vk
 			.imageExtent = { static_cast<u32>(w), static_cast<u32>(h), 1u }
 		};
 		change_image_layout(cmd, tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, range);
-		vkCmdCopyBufferToImage(cmd, upload_heap.heap->value, tex->value, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		if (w && h)
+		{
+			// A missing overlay icon has no pixels; an empty copy region is invalid Vulkan
+			// (and breaks the command list on D3D12-backed drivers such as Dozen).
+			vkCmdCopyBufferToImage(cmd, upload_heap.heap->value, tex->value, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		}
 		change_image_layout(cmd, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, range);
 	}
 
@@ -527,7 +532,8 @@ namespace vk
 		// 76: float blur_intensity;
 		// 80: vec4 sdf_params;
 		// 96: vec2 sdf_origin;
-		// 104: vec2 reserved;
+		// 104: float sdf_cutoff_angle;
+		// 108: float reserved;
 		// 112: vec4 sdf_border_color;
 
 		usz pos = 0;
@@ -578,7 +584,7 @@ namespace vk
 		push_buf[pos++] = m_sdf_config.bw;
 		push_buf[pos++] = m_sdf_config.cx;
 		push_buf[pos++] = m_sdf_config.cy;
-		push_buf[pos++] = 0.f;
+		push_buf[pos++] = m_sdf_config.ca;
 		push_buf[pos++] = 0.f;
 
 		write_to_ptr(push_buf, pos, m_sdf_config.border_color.rgba);
