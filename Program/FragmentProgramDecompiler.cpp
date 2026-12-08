@@ -941,14 +941,7 @@ std::string FragmentProgramDecompiler::BuildCode()
 		else
 		{
 			clamp_func +=
-			"$float4 clamp16($float4 x)\n"
-			"{\n"
-			"	if (!isnan(x.x) && !isinf(x.x)) x.x = clamp(x.x, -65504., +65504.);\n"
-			"	if (!isnan(x.x) && !isinf(x.x)) x.x = clamp(x.x, -65504., +65504.);\n"
-			"	if (!isnan(x.x) && !isinf(x.x)) x.x = clamp(x.x, -65504., +65504.);\n"
-			"	if (!isnan(x.x) && !isinf(x.x)) x.x = clamp(x.x, -65504., +65504.);\n"
-			"	return x;\n"
-			"}\n\n";
+			"#define clamp16 rsx_half_round\n\n";
 		}
 
 		OS << Format(clamp_func);
