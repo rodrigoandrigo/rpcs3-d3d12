@@ -3,7 +3,9 @@
 #include "D3D12Utils.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/System.h"
-#include "Emu/RSX/GSRender.h"
+#include "Emu/RSX/Core/RSXRenderBackend.h"
+#include "Emu/RSX/Core/RSXContext.h"
+#include "Emu/RSX/RSXThread.h"
 
 #include "D3D12RenderTargetSets.h"
 #include "D3D12PipelineState.h"
@@ -33,6 +35,7 @@
 #include <deque>
 #include <unordered_set>
 #include "D3D12CpuAccess.h"
+#include "util/uwp_performance_policy.h"
 
 
 // Experimental current-RSX backend. See PORTING.md for tested capabilities,
@@ -47,7 +50,8 @@ struct D3D12DLLManagement
 	~D3D12DLLManagement();
 };
 
-class D3D12GSRender : public GSRender
+namespace d3d12 {struct masked_clear_cache;}
+class D3D12GSRender : public rsx::render_backend
 {
 private:
 	/** D3D12 structures.
@@ -56,6 +60,7 @@ private:
 	D3D12DLLManagement m_d3d12_lib;
 	ComPtr<ID3D12Device> m_device;
 	ComPtr<ID3D12CommandQueue> m_command_queue;
+	utils::uwp_performance_policy m_performance_policy;
 	ComPtr<struct IDXGISwapChain3> m_swap_chain;
 	u32 m_frame_index = 0;
 	ComPtr<ID3D12Resource> m_backbuffer[2];
@@ -67,6 +72,7 @@ private:
 	d3d12::guest_pages m_guest_pages;
 	data_cache m_texture_cache;
 	d3d12::sample_pipeline_cache m_sample_pipeline_cache;
+	std::shared_ptr<d3d12::masked_clear_cache> m_masked_clear_cache;
 	d3d12::sample_pattern m_active_sample_pattern = d3d12::sample_pattern::center;
 	bool invalidate_address(u32 addr);
 	std::mutex m_surface_invalidation_mutex;
@@ -83,7 +89,7 @@ private:
 	std::unordered_map<u64, watched_surface> m_watched_surfaces;
 	d3d12::cpu_access_queue m_cpu_access_queue;
 	void watch_bound_surfaces(bool dirty = true);
-	void restore_bound_surfaces();
+	void restore_bound_surfaces(std::span<const u64> preserved);
 	void process_surface_requests();
 	void synchronize_surface_memory(u32 address, u32 length, bool write);
 	bool request_surface_memory(u32 address, u32 length, bool write, bool lease = false);
@@ -99,6 +105,7 @@ private:
 	std::array<float,4> m_current_blend_factor{1,1,1,1};
 	D3D12_PRIMITIVE_TOPOLOGY m_draw_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	void emit_draw();
+	void dump_diagnostic_targets();
 	void reclaim_batch_capacity();
 
 	struct
@@ -107,6 +114,9 @@ private:
 		size_t draw_calls_count;
 		size_t prepare_rtt_duration;
 		size_t vertex_index_duration;
+		size_t vertex_upload_duration;
+		size_t texture_upload_duration;
+		size_t texture_upload_bytes;
 		size_t buffer_upload_size;
 		size_t program_load_duration;
 		size_t constants_duration;
@@ -227,10 +237,33 @@ private:
 	ComPtr<ID3D12DescriptorHeap> m_current_sampler_descriptors;
 	ComPtr<ID3D12DescriptorHeap> m_current_vertex_texture_descriptors;
 	ComPtr<ID3D12DescriptorHeap> m_current_vertex_sampler_descriptors;
+	struct cpu_texture_binding
+	{
+		ComPtr<ID3D12Resource> resource;
+		D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+		D3D12_SAMPLER_DESC sampler{};
+		D3D12_CPU_DESCRIPTOR_HANDLE view_handle{}, sampler_handle{};
+		bool view_valid=false, sampler_valid=false;
+	};
+	std::array<cpu_texture_binding,20> m_cpu_texture_bindings{};
+	void write_texture_binding(u32, ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC&,
+		const D3D12_SAMPLER_DESC&, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE);
 
 public:
-	u64 get_cycles() override final;
-	explicit D3D12GSRender(utils::serial* ar = nullptr);
+	
+	D3D12GSRender(rsx::context* ctx, rsx::display_output* display);
+	std::unique_ptr<rsx::context_resources> create_context_resources(rsx::context*) override { return std::make_unique<rsx::context_resources>(); }
+	bool on_framebuffer_bound(const rsx::framebuffer_layout& layout) override;
+	bool is_framebuffer_bound() const override { return m_targets_bound; }
+	std::string logical_id() const override { return "D3D12"; }
+	std::string configured_logical_id() const override { return "D3D12"; }
+	bool resolve_sampler_state(rsx::flags32_t& invalidated_programs) override;
+	void clear() override;
+	void on_bind_context(rsx::context* ctx) override;
+	void on_unbind_context(rsx::context* ctx) override;
+	void on_release_context_resources(rsx::context* ctx) override;
+	bool m_targets_dirty = true, m_targets_bound = false;
+	rsx::framebuffer_layout m_framebuffer_layout{};
 	virtual ~D3D12GSRender();
 
 private:
@@ -284,21 +317,21 @@ private:
 	void copy_render_target_to_dma_location();
 
 protected:
-	virtual void on_init_thread() override;
-	virtual void on_exit() override;
-	virtual void do_local_task(rsx::FIFO::state state) override;
+	void on_init() override;
+	void on_shutdown() override;
+	bool on_local_task(rsx::FIFO::state state) override;
 	void on_pause_request() override;
 	bool release_GCM_label(u32 type, u32 address, u32 value) override;
 	void on_semaphore_acquire_wait() override;
 	void write_barrier(u32 address, u32 range) override;
 	bool begin_cpu_memory_access(u32 address, u32 length) override;
 	void end_cpu_memory_access() noexcept override;
-	void on_invalidate_memory_range(const utils::address_range32& range, rsx::invalidation_cause cause) override;
+	void on_invalidate_memory_range(rsx::context* ctx, const utils::address_range32& range, rsx::invalidation_cause cause) override;
 	rsx::flags32_t read_barrier(u32 address, u32 range, bool unconditional) override;
-	virtual void end() override;
-	virtual void flip(const rsx::display_flip_info_t& info) override;
+	bool end_draw() override;
+	bool present_frame(const rsx::display_flip_info_t& info) override;
 
-	virtual bool on_access_violation(u32 address, bool is_writing) override;
+	bool on_access_violation(rsx::context* ctx, u32 address, bool is_writing) override;
 
 	std::array<std::vector<std::byte>, 4> copy_render_targets_to_memory();
 	std::array<std::vector<std::byte>, 2> copy_depth_stencil_buffer_to_memory();

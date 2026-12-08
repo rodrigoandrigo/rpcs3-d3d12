@@ -53,17 +53,23 @@ bool data_cache::invalidate_range(u32 addr, u32 length)
 {
     std::lock_guard lock(m_mut);
     bool handled = false;
-    for (const auto& [key, start, size] : m_protected_ranges)
-        handled |= length && static_cast<u64>(start) < static_cast<u64>(addr) + length &&
-            static_cast<u64>(start) + size > addr;
-    if (!handled) return false;
-    // Ranges may share pages. Conservatively invalidate ALL cached entries
-    // before unprotecting: no overlapping resource can silently remain clean.
-    for (auto& [key, entry] : m_address_to_data) entry.first.m_is_dirty = true;
-    for (const auto& [key, start, size] : m_protected_ranges)
-        pages->remove(key);
-    m_protected_ranges.clear();
-    return true;
+    // Watches are page aligned: invalidate every alias of the written page,
+    // while unrelated textures retain both their data and protection.
+    for (auto it = m_protected_ranges.begin(); it != m_protected_ranges.end();)
+    {
+        const auto [key, start, size] = *it;
+        if (length && static_cast<u64>(start) < static_cast<u64>(addr) + length &&
+            static_cast<u64>(start) + size > addr)
+        {
+            if (auto entry = m_address_to_data.find(key); entry != m_address_to_data.end())
+                entry->second.first.m_is_dirty = true;
+            pages->remove(key);
+            it = m_protected_ranges.erase(it);
+            handled = true;
+        }
+        else ++it;
+    }
+    return handled;
 }
 
 std::optional<std::pair<texture_entry, ComPtr<ID3D12Resource>>> data_cache::find_data_if_available(u64 key)
@@ -167,6 +173,7 @@ void resource_storage::reset()
 void resource_storage::set_new_command_list()
 {
 	CHECK_HRESULT(command_list->Reset(command_allocator.Get(), nullptr));
+	pending_gpu_work = false;
 
 	ID3D12DescriptorHeap *descriptors[] =
 	{
@@ -193,6 +200,7 @@ void resource_storage::note_submission()
 void resource_storage::execute(ID3D12CommandQueue* queue,const d3d12::command_segment* insertion,const d3d12::command_replacement* replacement)
 {
     if(segments.submit(queue,command_list.Get(),insertion,replacement))note_submission();
+    pending_gpu_work = false;
 }
 void resource_storage::execute_pending(ID3D12CommandQueue* queue)
 {

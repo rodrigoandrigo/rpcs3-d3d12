@@ -10,6 +10,15 @@ inline constexpr std::string_view vertex_constant_fetch = "#define _fetch_consta
 inline constexpr std::string_view float_multiply_add = "#define fma mad\n";
 // Match the shared RSX helper's clamp expression for scalar/vector operands.
 inline constexpr std::string_view rsx_saturate = "#define _saturate(x) clamp((x), 0.0f, 1.0f)\n";
+inline constexpr std::string_view fragment_discard = "void _kill() { discard; }\n";
+// RSX conditional moves select bits; lerp contaminates the chosen value with
+// NaN/Inf from the rejected operand (including precision_clamp's NaN repair).
+inline constexpr std::string_view conditional_select = R"(
+float _select(float a, float b, bool c) { return c ? b : a; }
+float2 _select(float2 a, float2 b, bool2 c) { return float2(c.x?b.x:a.x,c.y?b.y:a.y); }
+float3 _select(float3 a, float3 b, bool3 c) { return float3(c.x?b.x:a.x,c.y?b.y:a.y,c.z?b.z:a.z); }
+float4 _select(float4 a, float4 b, bool4 c) { return float4(c.x?b.x:a.x,c.y?b.y:a.y,c.z?b.z:a.z,c.w?b.w:a.w); }
+)";
 
 // Shared GLSL decompilers emit scalar zero/one constructors. HLSL requires
 // explicit vector components. Only literal splats are expanded: expressions
@@ -45,6 +54,44 @@ inline std::string expand_literal_splats(std::string source)
 					else position += original.size();
 				}
 			}
+		}
+	}
+	return source;
+}
+
+// GLSL also broadcasts nonliteral scalar expressions (packing instructions
+// return a scalar). HLSL's explicit vector cast broadcasts scalars and keeps
+// vector expressions intact, evaluating the argument exactly once. Leave
+// multiargument constructors unchanged, including their nested commas.
+inline std::string cast_single_argument_vectors(std::string source)
+{
+	for (const std::string_view type : {"float", "int", "uint", "bool"})
+	for (unsigned width = 2; width <= 4; ++width)
+	{
+		const std::string name = std::string(type) + std::to_string(width);
+		const std::string token = name + "(";
+		size_t before = source.size();
+		while (before)
+		{
+			const size_t pos = source.rfind(token, before - 1);
+			if (pos == std::string::npos) break;
+			before = pos;
+			const char prev = pos ? source[pos - 1] : '\0';
+			if ((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+				(prev >= '0' && prev <= '9') || prev == '_') continue;
+			size_t end = pos + token.size();
+			unsigned depth = 1;
+			bool comma = false;
+			for (; end < source.size(); ++end)
+			{
+				const char c = source[end];
+				if (c == '(') ++depth;
+				else if (c == ')' && !--depth) break;
+				else if (c == ',' && depth == 1) comma = true;
+			}
+			if (depth || comma || end == pos + token.size()) continue;
+			source.insert(end, ")");
+			source.replace(pos, token.size(), "((" + name + ")(");
 		}
 	}
 	return source;

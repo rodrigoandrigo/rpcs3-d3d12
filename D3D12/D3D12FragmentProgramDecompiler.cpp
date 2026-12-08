@@ -1,7 +1,9 @@
-﻿#ifdef _MSC_VER
+#ifdef _MSC_VER
 #include "stdafx.h"
 #include "stdafx_d3d12.h"
 #include "D3D12FragmentProgramDecompiler.h"
+#include "D3D12FragmentBuiltins.h"
+#include "D3D12TexelConversion.h"
 #include "D3D12CommonDecompiler.h"
 #include "D3D12ShaderConstants.h"
 #include "Emu/Memory/vm.h"
@@ -87,11 +89,10 @@ void D3D12FragmentDecompiler::insertOutputs(std::stringstream & OS)
 		{ "ocol2", m_prog.ctrl & CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS ? "r3" : "h6" },
 		{ "ocol3", m_prog.ctrl & CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS ? "r4" : "h8" },
 	};
-	size_t idx = 0;
 	for (int i = 0; i < std::size(table); ++i)
 	{
 		if (m_parr.HasParam(PF_PARAM_NONE, "float4", table[i].second))
-			OS << "	" << "float4" << " " << table[i].first << " : SV_TARGET" << idx++ << ";\n";
+			OS << "	" << "float4" << " " << table[i].first << " : SV_TARGET" << i << ";\n";
 	}
 	if (m_prog.ctrl & CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT)
 		OS << "	float depth : SV_Depth;\n";
@@ -102,6 +103,8 @@ void D3D12FragmentDecompiler::insertConstants(std::stringstream & OS)
 {
 	OS << "cbuffer CONSTANT : register(b2)\n";
 	OS << "{\n";
+	if (!properties.constant_offsets.empty())
+		OS << "\tfloat4 fc[" << properties.constant_offsets.size() << "];\n";
 	for (const ParamType &PT : m_parr.params[PF_PARAM_UNIFORM])
 	{
 		if (PT.type == "sampler1D" || PT.type == "sampler2D" || PT.type == "samplerCube" || PT.type == "sampler3D")
@@ -110,6 +113,8 @@ void D3D12FragmentDecompiler::insertConstants(std::stringstream & OS)
 			OS << "	" << PT.type << " " << PI.name << ";\n";
 	}
 	OS << "};\n\n";
+	if (!properties.constant_offsets.empty())
+		OS << "#define _fetch_constant(x) fc[x]\n\n";
 
 	for (const ParamType &PT : m_parr.params[PF_PARAM_UNIFORM])
 	{
@@ -119,7 +124,7 @@ void D3D12FragmentDecompiler::insertConstants(std::stringstream & OS)
 			{
 				size_t textureIndex = atoi(PI.name.data() + 3);
 				OS << "Texture1D " << PI.name << " : register(t" << textureIndex << ");\n";
-				OS << "sampler " << PI.name << "sampler : register(s" << textureIndex << ");\n";
+				OS << ((properties.shadow_sampler_mask & (1u << textureIndex)) ? "SamplerComparisonState " : "SamplerState ") << PI.name << "sampler : register(s" << textureIndex << ");\n";
 			}
 		}
 		else if (PT.type == "sampler2D")
@@ -128,7 +133,7 @@ void D3D12FragmentDecompiler::insertConstants(std::stringstream & OS)
 			{
 				size_t textureIndex = atoi(PI.name.data() + 3);
 				OS << "Texture2D " << PI.name << " : register(t" << textureIndex << ");\n";
-				OS << "sampler " << PI.name << "sampler : register(s" << textureIndex << ");\n";
+				OS << ((properties.shadow_sampler_mask & (1u << textureIndex)) ? "SamplerComparisonState " : "SamplerState ") << PI.name << "sampler : register(s" << textureIndex << ");\n";
 			}
 		}
 		else if (PT.type == "sampler3D")
@@ -137,7 +142,7 @@ void D3D12FragmentDecompiler::insertConstants(std::stringstream & OS)
 			{
 				size_t textureIndex = atoi(PI.name.data() + 3);
 				OS << "Texture3D " << PI.name << " : register(t" << textureIndex << ");\n";
-				OS << "sampler " << PI.name << "sampler : register(s" << textureIndex << ");\n";
+				OS << ((properties.shadow_sampler_mask & (1u << textureIndex)) ? "SamplerComparisonState " : "SamplerState ") << PI.name << "sampler : register(s" << textureIndex << ");\n";
 			}
 		}
 		else if (PT.type == "samplerCube")
@@ -146,7 +151,7 @@ void D3D12FragmentDecompiler::insertConstants(std::stringstream & OS)
 			{
 				size_t textureIndex = atoi(PI.name.data() + 3);
 				OS << "TextureCube " << PI.name << " : register(t" << textureIndex << ");\n";
-				OS << "sampler " << PI.name << "sampler : register(s" << textureIndex << ");\n";
+				OS << ((properties.shadow_sampler_mask & (1u << textureIndex)) ? "SamplerComparisonState " : "SamplerState ") << PI.name << "sampler : register(s" << textureIndex << ");\n";
 			}
 		}
 	}
@@ -174,15 +179,18 @@ namespace
 
 void D3D12FragmentDecompiler::insertGlobalFunctions(std::stringstream &OS)
 {
+	OS << d3d12::fragment_discard;
+	OS << "float shadow_reference(float value, uint index) { return (asuint(texture_parameters[index * 3 + 2].w) & "
+		<< (1u << rsx::texture_control_bits::DEPTH_FLOAT) << "u) != 0u ? value : min(value, 1.); }\n";
+	OS << d3d12::fragment_color_conversion;
 	insert_d3d12_legacy_function(OS, true);
 	OS << "float2 texture_coords(float2 coords, uint index)\n{\n";
 	OS << " float4 p0 = texture_parameters[index * 3];\n float4 p1 = texture_parameters[index * 3 + 1];\n float4 p2 = texture_parameters[index * 3 + 2];\n";
 	OS << " float2 result = coords * p0.xy + float2(p0.w, p1.x);\n";
 	OS << " if ((asuint(p2.w) & " << (1u << rsx::texture_control_bits::CLAMP_TEXCOORDS_BIT) << "u) != 0u) result = clamp(result, p1.zw, p2.xy);\n";
 	OS << " return result;\n}\n";
-	OS << "float4 process_texel(float4 rgba, uint control)\n{\n";
-	OS << " if ((control & " << (1u << rsx::texture_control_bits::ALPHAKILL) << "u) != 0u && rgba.a < 0.000001) discard;\n";
-	OS << " return rgba;\n}\n";
+	static_assert(rsx::GAMMA_A==0 && rsx::ALPHAKILL==4 && rsx::RENORMALIZE==5 && rsx::EXPAND_A==6 && rsx::SEXT_A==10 && rsx::FF_BIASED_RENORM_BIT==26 && rsx::FF_16BIT_CHANNELS_BIT==28);
+	OS << d3d12::texel_conversion;
 }
 
 void D3D12FragmentDecompiler::insertMainStart(std::stringstream & OS)
@@ -229,6 +237,10 @@ void D3D12FragmentDecompiler::insertMainStart(std::stringstream & OS)
 	}
 
 	//NOTE: Framebuffer scaling not actually supported. wpos_scale is used to reconstruct the true window height
+	// Shared RSX source loads use GLSL reciprocal clip-W. SV_Position.w
+	// has the same meaning in HLSL's pixel stage, before origin adjustment.
+	OS << "\tfloat4 gl_FragCoord = In.Position;\n";
+	if (properties.has_w_access) OS << "\tfloat in_w = 1. / In.Position.w;\n";
 	OS << "	float4 wpos = In.Position;\n";
 	OS << "	wpos.xy *= float2(abs(wpos_scale), wpos_scale);\n";
 	OS << "	wpos.y += wpos_bias;\n";
@@ -293,7 +305,7 @@ void D3D12FragmentDecompiler::insertMainEnd(std::stringstream & OS)
 	}
 	if (m_prog.ctrl & CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT)
 	{
-		if (m_parr.HasParam(PF_PARAM_NONE, "vec4", "r1"))
+		if (m_parr.HasParam(PF_PARAM_NONE, "float4", "r1"))
 		{
 			//Depth writes are always from a fp32 register. See issues section on nvidia's NV_fragment_program spec
 			//https://www.khronos.org/registry/OpenGL/extensions/NV/NV_fragment_program.txt
@@ -331,7 +343,11 @@ void D3D12FragmentDecompiler::insertMainEnd(std::stringstream & OS)
 		OS << "	if ((alpha_test & 0x11) != 0 && !comparison_passes(Out." << first_output_name << ".a, alpha_ref, alpha_func)) discard;\n";
 		
 	}
-	OS << "	return Out;\n";
+	if (m_prog.ctrl & RSX_SHADER_CONTROL_SRGB_FRAMEBUFFER)
+        for (const auto& output : table)
+            if (m_parr.HasParam(PF_PARAM_NONE, "float4", output.second))
+                OS << "\tOut." << output.first << ".rgb = linear_to_srgb(Out." << output.first << ").rgb;\n";
+    OS << "	return Out;\n";
 	OS << "}\n";
 }
 #endif

@@ -140,8 +140,12 @@ struct D3D12Traits
 	{
 		u32 size;
 		D3D12FragmentDecompiler FS(RSXFP, size);
-		const std::string shader = d3d12::expand_literal_splats(FS.Decompile());
+		const std::string shader = d3d12::cast_single_argument_vectors(d3d12::expand_literal_splats(FS.Decompile()));
 		fragmentProgramData.Compile(shader, Shader::SHADER_TYPE::SHADER_TYPE_FRAGMENT);
+		// The current decompiler records literal locations in properties, not
+		// as legacy fc<offset> uniforms. Preserve its packed-array order for
+		// program_state_cache::fill_fragment_constants_buffer().
+		fragmentProgramData.constant_offsets.assign(FS.properties.constant_offsets.begin(), FS.properties.constant_offsets.end());
 		fragmentProgramData.m_textureCount = 0;
 		for (const ParamType& PT : FS.m_parr.params[PF_PARAM_UNIFORM])
 		{
@@ -153,8 +157,6 @@ struct D3D12Traits
 					fragmentProgramData.m_textureCount = std::max(texture_unit + 1, fragmentProgramData.m_textureCount);
 					continue;
 				}
-				size_t offset = atoi(PI.name.c_str() + 2);
-				fragmentProgramData.constant_offsets.push_back(::narrow<u32>(offset));
 			}
 		}
 		if (g_cfg.video.log_programs)
@@ -166,7 +168,7 @@ struct D3D12Traits
 	void recompile_vertex_program(const RSXVertexProgram &RSXVP, vertex_program_type& vertexProgramData, size_t ID)
 	{
 		D3D12VertexProgramDecompiler VS(RSXVP);
-		std::string shaderCode = d3d12::expand_literal_splats(VS.Decompile());
+		std::string shaderCode = d3d12::cast_single_argument_vectors(d3d12::expand_literal_splats(VS.Decompile()));
 		vertexProgramData.Compile(shaderCode, Shader::SHADER_TYPE::SHADER_TYPE_VERTEX);
 		vertexProgramData.vertex_constant_ids.assign(VS.m_constant_ids.begin(), VS.m_constant_ids.end());
 		vertexProgramData.vertex_constants_indexed = VS.properties.has_indexed_constants;

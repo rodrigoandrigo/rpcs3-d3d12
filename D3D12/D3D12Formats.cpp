@@ -1,4 +1,4 @@
-﻿#ifdef _MSC_VER
+#ifdef _MSC_VER
 #include "stdafx.h"
 #include "D3D12Formats.h"
 #include "Emu/RSX/GCM.h"

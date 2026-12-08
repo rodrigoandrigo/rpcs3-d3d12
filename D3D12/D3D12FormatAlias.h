@@ -50,11 +50,12 @@ inline std::shared_ptr<aliased_image> make_format_alias(ID3D12Device* device,
     if (!device || !commands || !source) throw std::invalid_argument("Missing format alias input");
     const auto src = source->GetDesc();
     const bool depth = mode == format_alias::depth24_to_rgba8;
+    const bool float_depth = src.Format == DXGI_FORMAT_R32G8X24_TYPELESS || src.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
     const bool rgba = src.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
     const bool bgra = src.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
     if (src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || src.SampleDesc.Count != 1 ||
         src.DepthOrArraySize != 1 || src.MipLevels != 1 || !src.Width || !src.Height || src.Width > UINT32_MAX ||
-        (depth ? src.Format != DXGI_FORMAT_R24G8_TYPELESS && src.Format != DXGI_FORMAT_D24_UNORM_S8_UINT : !rgba && !bgra))
+        (depth ? !float_depth && src.Format != DXGI_FORMAT_R24G8_TYPELESS && src.Format != DXGI_FORMAT_D24_UNORM_S8_UINT : !rgba && !bgra))
         throw std::invalid_argument("Unsupported format alias source/layout");
     if (cache.device && cache.device.Get() != device) throw std::invalid_argument("Format alias cache device mismatch");
     cache.device = device;
@@ -67,7 +68,7 @@ inline std::shared_ptr<aliased_image> make_format_alias(ID3D12Device* device,
         parameter[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         parameter[0].DescriptorTable = {2,range};
         parameter[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        parameter[1].Constants = {0,0,3};
+        parameter[1].Constants = {0,0,4};
         D3D12_ROOT_SIGNATURE_DESC desc{};desc.NumParameters = 2;desc.pParameters = parameter;
         ComPtr<ID3DBlob> serialized, errors;
         alias_check(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&serialized,&errors));
@@ -78,10 +79,10 @@ inline std::shared_ptr<aliased_image> make_format_alias(ID3D12Device* device,
     {
         const char* hlsl = depth ?
             "ByteAddressBuffer source:register(t0);RWTexture2D<float4> target:register(u0);"
-            "cbuffer Layout:register(b0){uint depth_pitch;uint stencil_offset;uint stencil_pitch;}"
+            "cbuffer Layout:register(b0){uint depth_pitch;uint stencil_offset;uint stencil_pitch;uint float_depth;}"
             "[numthreads(8,8,1)]void main(uint3 p:SV_DispatchThreadID){"
             "uint w,h;target.GetDimensions(w,h);if(p.x>=w||p.y>=h)return;"
-            "uint z=source.Load(p.y*depth_pitch+p.x*4)&0xffffff;"
+            "uint z=source.Load(p.y*depth_pitch+p.x*4);z=float_depth?((z>>7)&0xffffff):(z&0xffffff);"
             "uint a=stencil_offset+p.y*stencil_pitch+p.x;"
             "uint s=(source.Load(a&~3u)>>((a&3)*8))&255;"
             "target[p.xy]=float4((z>>8)&255,z&255,s,(z>>16)&255)/255.;}" :
@@ -113,7 +114,7 @@ inline std::shared_ptr<aliased_image> make_format_alias(ID3D12Device* device,
     auto cpu = result->descriptors->GetCPUDescriptorHandleForHeapStart();
     const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    UINT constants[3]{};
+    UINT constants[4]{};
     if (depth)
     {
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[2]{};UINT64 bytes = 0;
@@ -137,6 +138,7 @@ inline std::shared_ptr<aliased_image> make_format_alias(ID3D12Device* device,
         srv.Buffer.NumElements = UINT(bytes/4);srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
         device->CreateShaderResourceView(result->planes.Get(),&srv,cpu);
         constants[0] = footprints[0].Footprint.RowPitch;constants[1] = UINT(footprints[1].Offset);constants[2] = footprints[1].Footprint.RowPitch;
+        constants[3] = float_depth;
     }
     else
     {
@@ -149,7 +151,7 @@ inline std::shared_ptr<aliased_image> make_format_alias(ID3D12Device* device,
     auto* descriptor_heap = result->descriptors.Get();commands->SetDescriptorHeaps(1,&descriptor_heap);
     commands->SetComputeRootSignature(result->root.Get());commands->SetPipelineState(result->pipeline.Get());
     commands->SetComputeRootDescriptorTable(0,result->descriptors->GetGPUDescriptorHandleForHeapStart());
-    commands->SetComputeRoot32BitConstants(1,3,constants,0);
+    commands->SetComputeRoot32BitConstants(1,4,constants,0);
     commands->Dispatch((UINT(src.Width)+7)/8,(src.Height+7)/8,1);
     alias_transition(commands,result->image.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_GENERIC_READ);
     if (!depth) alias_transition(commands,source,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,source_state);

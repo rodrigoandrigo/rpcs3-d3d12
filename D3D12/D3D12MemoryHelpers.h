@@ -100,6 +100,7 @@ struct resource_storage
 	resource_storage(const resource_storage&) = delete;
 	resource_storage(resource_storage&&) = delete;
 
+	bool pending_gpu_work = false; // Work since the last queue submission/reset.
 	bool in_use; // False until command list has been populated at least once
 	ComPtr<ID3D12Fence> frame_finished_fence;
 	UINT64 fence_value;

@@ -47,6 +47,18 @@ class streaming_heap
     size_t capacity = 0, put = 0, get = 0;
     uint64_t generation = 0, allocated = 0;
     resource heap;
+    ID3D12Resource* mapped_heap = nullptr;
+    void* persistent_upload = nullptr;
+    void* upload_mapping()
+    {
+        if (mapped_heap != heap.Get())
+        {
+            const D3D12_RANGE no_read{0, 0};
+            check(heap->Map(0, &no_read, &persistent_upload));
+            mapped_heap = heap.Get();
+        }
+        return persistent_upload;
+    }
     std::function<void(resource)> retain;
 
     static void check(HRESULT hr)
@@ -121,6 +133,8 @@ public:
     template<typename T> T* map(const D3D12_RANGE& range)
     {
         if (range.Begin > range.End || range.End > capacity) throw std::out_of_range("Invalid streaming map range");
+        if (type == D3D12_HEAP_TYPE_UPLOAD)
+            return reinterpret_cast<T*>(static_cast<char*>(upload_mapping()) + range.Begin);
         void* data = nullptr; const D3D12_RANGE no_read{0, 0};
         check(heap->Map(0, type == D3D12_HEAP_TYPE_UPLOAD ? &no_read : &range, &data));
         return reinterpret_cast<T*>(static_cast<char*>(data) + range.Begin);
@@ -128,12 +142,14 @@ public:
     template<typename T> T* map(size_t offset)
     {
         if (offset >= capacity) throw std::out_of_range("Invalid streaming map offset");
+        if (type == D3D12_HEAP_TYPE_UPLOAD)
+            return reinterpret_cast<T*>(static_cast<char*>(upload_mapping()) + offset);
         void* data = nullptr;
         const D3D12_RANGE read_range{0, 0};
         check(heap->Map(0, type == D3D12_HEAP_TYPE_UPLOAD ? &read_range : nullptr, &data));
         return reinterpret_cast<T*>(static_cast<char*>(data) + offset);
     }
-    void unmap(const D3D12_RANGE& range) { heap->Unmap(0, &range); }
-    void unmap() { heap->Unmap(0, nullptr); }
+    void unmap(const D3D12_RANGE& range) { if (type != D3D12_HEAP_TYPE_UPLOAD) heap->Unmap(0, &range); }
+    void unmap() { if (type != D3D12_HEAP_TYPE_UPLOAD) heap->Unmap(0, nullptr); }
 };
 }

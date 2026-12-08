@@ -1,5 +1,8 @@
-﻿#ifdef _MSC_VER
+#ifdef _MSC_VER
 #include "stdafx.h"
+#include "D3D12FragmentBuiltins.h"
+#include "D3D12ShaderSplat.h"
+#include "D3D12Packing.h"
 #include "stdafx_d3d12.h"
 #include "D3D12CommonDecompiler.h"
 
@@ -25,6 +28,8 @@ std::string getFunctionImp(FUNCTION f)
 	switch (f)
 	{
 	default:
+		rsx_log.error("Unsupported D3D12 program function %u", static_cast<u32>(f));
+		logs::listener::sync_all();
 		fmt::throw_exception("Unsupported program function %d", (u32)f);
 	case FUNCTION::DP2:
 		return "dot($0.xy, $1.xy).xxxx";
@@ -65,6 +70,10 @@ std::string getFunctionImp(FUNCTION f)
 		return "$t.SampleLevel($tsampler, $0.xy * $t_scale, $1)";
 	case FUNCTION::TEXTURE_SAMPLE2D_GRAD:
 		return "$t.SampleGrad($tsampler, $0.xy * $t_scale, $1.xy * $t_scale, $2.xy * $t_scale)";
+	case FUNCTION::TEXTURE_SAMPLE2D_SHADOW:
+		return "$t.SampleCmpLevelZero($tsampler, texture_coords($0.xy, $_i), shadow_reference($0.z, $_i))";
+	case FUNCTION::TEXTURE_SAMPLE2D_SHADOW_PROJ:
+		return "$t.SampleCmpLevelZero($tsampler, texture_coords(($0.xy / $0.w), $_i), shadow_reference(($0.z / $0.w), $_i))";
 	case FUNCTION::TEXTURE_SAMPLE3D:
 		return "$t.Sample($tsampler, $0.xyz)";
 	case FUNCTION::TEXTURE_SAMPLE3D_PROJ:
@@ -91,23 +100,39 @@ std::string compareFunctionImp(COMPARE f, const std::string &Op0, const std::str
 	default:
 		fmt::throw_exception("Unsupported HLSL comparison %u", static_cast<u32>(f));
 	case COMPARE::SEQ:
-		return "(" + Op0 + " == " + Op1 + ")";
+		return "_hlsl_seq(" + Op0 + ", " + Op1 + ")";
 	case COMPARE::SGE:
-		return "(" + Op0 + " >= " + Op1 + ")";
+		return "_hlsl_sge(" + Op0 + ", " + Op1 + ")";
 	case COMPARE::SGT:
-		return "(" + Op0 + " > " + Op1 + ")";
+		return "_hlsl_sgt(" + Op0 + ", " + Op1 + ")";
 	case COMPARE::SLE:
-		return "(" + Op0 + " <= " + Op1 + ")";
+		return "_hlsl_sle(" + Op0 + ", " + Op1 + ")";
 	case COMPARE::SLT:
-		return "(" + Op0 + " < " + Op1 + ")";
+		return "_hlsl_slt(" + Op0 + ", " + Op1 + ")";
 	case COMPARE::SNE:
-		return "(" + Op0 + " != " + Op1 + ")";
+		return "_hlsl_sne(" + Op0 + ", " + Op1 + ")";
 	}
 }
 
 void insert_d3d12_legacy_function(std::ostream& OS, bool is_fragment_program)
 {
-	OS << "#define _select lerp\n\n";
+	OS << d3d12::rsx_lighting;
+	OS << "#define bvec2 bool2\n#define bvec3 bool3\n#define bvec4 bool4\n";
+	OS << "#define vec2 float2\n#define vec3 float3\n#define vec4 float4\n"
+		"#define mix lerp\n#define floatBitsToUint asuint\n#define uintBitsToFloat asfloat\n";
+	// The shared condition/swizzle parser treats '=' as a chained assignment.
+	// Keep relational operators inside HLSL helpers rather than parsed operands.
+	for (const auto& [name, op] : {std::pair{"seq", "=="}, {"sge", ">="}, {"sgt", ">"},
+		{"sle", "<="}, {"slt", "<"}, {"sne", "!="}})
+	{
+		for (u32 width = 1; width <= 4; ++width)
+		{
+			const std::string suffix = width == 1 ? "" : std::to_string(width);
+			OS << "bool" << suffix << " _hlsl_" << name << "(float" << suffix << " a, float" << suffix
+				<< " b) { return a " << op << " b; }\n";
+		}
+	}
+	OS << d3d12::conditional_select;
 
 	OS << "float4 lit_legacy(float4 val)";
 	OS << "{\n";
@@ -143,70 +168,7 @@ bool comparison_passes(float a, float b, uint func)
 }
 )";
 
-	OS << "uint packSnorm2x16(float2 val)";
-	OS << "{\n";
-	OS << "	uint high_bits = round(clamp(val.x, -1., 1.) * 32767.);\n";
-	OS << "	uint low_bits = round(clamp(val.y, -1., 1.) * 32767.);\n";
-	OS << "	return (high_bits << 16)|low_bits;\n";
-	OS << "}\n\n";
-
-	OS << "uint packSnorm4x8(float4 val)";
-	OS << "{\n";
-	OS << "	uint high_bits_a = round(clamp(val.x, -1., 1.) * 127.);\n";
-	OS << "	uint high_bits_b = round(clamp(val.y, -1., 1.) * 127.);\n";
-	OS << "	uint low_bits_a = round(clamp(val.z, -1., 1.) * 127.);\n";
-	OS << "	uint low_bits_b = round(clamp(val.z, -1., 1.) * 127.);\n";
-	OS << "	return (high_bits_a << 24)|(high_bits_b << 16)|(low_bits_a << 8)|low_bits_b;\n";
-	OS << "}\n\n";
-
-	OS << "float2 unpackSnorm2x16(uint val)";
-	OS << "{\n";
-	OS << "	float high = clamp((val >> 16) / 32767., -1., 1.);\n";
-	OS << "	float low = clamp((val & 0x0000FFFF) / 32767., -1., 1.);\n";
-	OS << "	return float2(high, low);\n";
-	OS << "}\n\n";
-
-	OS << "float4 unpackSnorm4x8(uint val)";
-	OS << "{\n";
-	OS << "	float high_a = clamp((val >> 24) / 127., -1., 1.);\n";
-	OS << "	float high_b = clamp(((val >> 16) & 0xFF) / 127., -1., 1.);\n";
-	OS << "	float low_a = clamp(((val >> 8) & 0xFF) / 127., -1., 1.);\n";
-	OS << "	float low_b = clamp((val & 0xFF) / 127., -1., 1.);\n";
-	OS << "	return float4(high_a, high_b, low_a, low_b);\n";
-	OS << "}\n\n";
-
-	OS << "uint packUnorm4x8(float4 val)";
-	OS << "{\n";
-	OS << "	uint high_bits_a = round(clamp(val.x, -1., 1.) * 255.);\n";
-	OS << "	uint high_bits_b = round(clamp(val.y, -1., 1.) * 255.);\n";
-	OS << "	uint low_bits_a = round(clamp(val.z, -1., 1.) * 255.);\n";
-	OS << "	uint low_bits_b = round(clamp(val.z, -1., 1.) * 255.);\n";
-	OS << "	return (high_bits_a << 24)|(high_bits_b << 16)|(low_bits_a << 8)|low_bits_b;\n";
-	OS << "}\n\n";
-
-	OS << "float4 unpackUnorm4x8(uint val)";
-	OS << "{\n";
-	OS << "	float high_a = clamp((val >> 24) / 255., -1., 1.);\n";
-	OS << "	float high_b = clamp(((val >> 16) & 0xFF) / 255., -1., 1.);\n";
-	OS << "	float low_a = clamp(((val >> 8) & 0xFF) / 255., -1., 1.);\n";
-	OS << "	float low_b = clamp((val & 0xFF) / 255., -1., 1.);\n";
-	OS << "	return float4(high_a, high_b, low_a, low_b);\n";
-	OS << "}\n\n";
-
-	/**
-	* There is no easy way to do this in a shader since we cant recast the f16 blocks to u16
-	* Fake it and hope the program requests the corresponding f16 unpack
-	**/
-	OS << "uint packHalf2x16(float2 val)";
-	OS << "{\n";
-    OS << "\treturn f32tof16(val.x) | (f32tof16(val.y) << 16);\n";
-	OS << "}\n\n";
-
-	OS << "float2 unpackHalf2x16(uint val)";
-	OS << "{\n";
-    OS << "\treturn float2(f16tof32(val & 0xffffu), f16tof32(val >> 16));\n";
-	OS << "}\n\n";
-
+	OS << d3d12::fragment_packing;
 	OS << "float read_value(float4 src, uint remap_index)\n";
 	OS << "{\n";
 	OS << "	switch (remap_index)\n";

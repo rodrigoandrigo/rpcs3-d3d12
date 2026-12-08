@@ -1,11 +1,13 @@
-﻿#ifdef _MSC_VER
+#ifdef _MSC_VER
 #include "stdafx.h"
 #include "stdafx_d3d12.h"
 #include "D3D12PipelineState.h"
+// Fragment literal uploads follow the current decompiler's offset table.
 #include "D3D12GSRender.h"
 #include "D3D12Formats.h"
 #include "D3D12ShaderCache.h"
 #include "D3D12MRT.h"
+#include "Utilities/File.h"
 #include "../rsx_methods.h"
 #include "../Utils/rsx_utils.h"
 #include "../Common/TextureUtils.h"
@@ -18,6 +20,11 @@ extern pD3DCompile wrapD3DCompile;
 void Shader::Compile(const std::string &code, SHADER_TYPE st)
 {
 	content = code;
+	if (g_cfg.video.debug_output)
+	{
+		static u32 serial = 0;
+		if (serial < 64) fs::write_file(fs::get_cache_dir() + fmt::format("d3d12-shader-%u.hlsl", serial++), fs::rewrite, code);
+	}
 	shader_type = st;
 	bytecode.Reset();
 	pending_compile.reset();
@@ -55,6 +62,8 @@ void Shader::FinishCompile() const
 	pending_compile.reset();
 	if (FAILED(completed->hr))
 	{
+		fs::write_file(fs::get_cache_dir() + (shader_type == SHADER_TYPE::SHADER_TYPE_VERTEX ?
+			"d3d12-failed-vertex.hlsl" : "d3d12-failed-fragment.hlsl"), fs::rewrite, content);
 		rsx_log.error("D3D12 FXC worker failed: %s", completed->errors ?
 			static_cast<const char*>(completed->errors->GetBufferPointer()) : "No compiler diagnostics");
 		CHECK_HRESULT(completed->hr);
@@ -87,31 +96,30 @@ HRESULT Shader::RecoverCachedBytecode() const
 	return S_OK;
 }
 
-void D3D12GSRender::load_program()
+bool D3D12GSRender::resolve_sampler_state(rsx::flags32_t& invalidated_programs)
 {
-	analyse_current_rsx_pipeline();
-
 	struct descriptor final : rsx::sampled_image_descriptor_base
 	{
 		u32 remap = 0;
 		u32 encoded_component_map() const override { return remap; }
 	};
-	std::array<std::unique_ptr<rsx::sampled_image_descriptor_base>, 16> samplers;
+	auto& samplers = m_fs_sampler_descriptors;
 	for (u32 index = 0; index < samplers.size(); ++index)
 	{
 		auto image = std::make_unique<descriptor>();
-		const auto& texture = rsx::method_registers.fragment_textures[index];
+		const auto& texture = m_ctx->register_state->fragment_textures[index];
 		image->texcoord_xform = {};
 		if (texture.enabled() && texture.width() && texture.height())
 		{
 			image->image_type = texture.get_extended_texture_dimension();
 			image->format_class = rsx::classify_format(texture.format() & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN));
-			image->format_ex = texture.format();
-			image->ref_address = rsx::get_address(texture.offset(), texture.location());
+			image->format_ex = texture.format_ex();
+			image->ref_address = rsx::get_address(m_ctx, texture.offset(), texture.location());
 			image->remap = texture.remap();
 			float physical[3] = {float(texture.width()), float(texture.height()), float(std::max<u16>(1, texture.depth()))};
-			auto* target = m_rtts.get_texture_from_render_target_if_applicable(image->ref_address);
-			if (!target) target = m_rtts.get_texture_from_depth_stencil_if_applicable(image->ref_address);
+			const bool direct_surface = image->image_type == rsx::texture_dimension_extended::texture_dimension_2d;
+			auto* target = direct_surface ? m_rtts.get_texture_from_render_target_if_applicable(image->ref_address) : nullptr;
+			if (!target && direct_surface) target = m_rtts.get_texture_from_depth_stencil_if_applicable(image->ref_address);
 			if (target)
 			{
 				const auto description = target->GetDesc();
@@ -130,29 +138,38 @@ void D3D12GSRender::load_program()
 		}
 		samplers[index] = std::move(image);
 	}
-	get_current_fragment_program(samplers);
-	std::array<std::unique_ptr<rsx::sampled_image_descriptor_base>, 4> vertex_samplers;
+
+	auto& vertex_samplers = m_vs_sampler_descriptors;
 	for (u32 index = 0; index < vertex_samplers.size(); ++index)
 	{
 		auto image = std::make_unique<descriptor>();
-		const auto& texture = rsx::method_registers.vertex_textures[index];
+		const auto& texture = m_ctx->register_state->vertex_textures[index];
 		if (texture.enabled())
 		{
 			image->image_type = texture.get_extended_texture_dimension();
 			image->format_class = rsx::classify_format(texture.format() & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN));
 			image->format_ex = texture.format();
-			image->ref_address = rsx::get_address(texture.offset(), texture.location());
+			image->ref_address = rsx::get_address(m_ctx, texture.offset(), texture.location());
 			image->remap = texture.remap();
 		}
 		vertex_samplers[index] = std::move(image);
 	}
-	get_current_vertex_program(vertex_samplers);
 
-	if (!current_fragment_program.valid)
+
+	invalidated_programs |= rsx::vertex_program_state_dirty | rsx::fragment_program_state_dirty;
+	return true;
+}
+
+void D3D12GSRender::load_program()
+{
+
+
+
+	if (!m_ctx->program.fragment_program.valid)
 		return;
 
 	D3D12PipelineProperties prop = {};
-	prop.Topology = get_primitive_topology_type(rsx::method_registers.current_draw_clause.primitive);
+	prop.Topology = get_primitive_topology_type(m_ctx->register_state->current_draw_clause.primitive);
 
 	// Every slot needs valid enum defaults when independent blending is enabled.
 	const D3D12_RENDER_TARGET_BLEND_DESC default_blend = {
@@ -160,22 +177,22 @@ void D3D12GSRender::load_program()
 		D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
 		D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
 	for (auto& target : prop.Blend.RenderTarget) target = default_blend;
-	const unsigned blend_enables = rsx::method_registers.blend_enabled_mask();
+	const unsigned blend_enables = m_ctx->register_state->blend_enabled_mask();
 
-	if (blend_enables && !rsx::method_registers.logic_op_enabled())
+	if (blend_enables && !m_ctx->register_state->logic_op_enabled())
 	{
 		//We can use the d3d blend factor as long as !(rgb_factor == alpha && a_factor == color)
-		rsx::blend_factor sfactor_rgb = rsx::method_registers.blend_func_sfactor_rgb();
-		rsx::blend_factor dfactor_rgb = rsx::method_registers.blend_func_dfactor_rgb();
-		rsx::blend_factor sfactor_a = rsx::method_registers.blend_func_sfactor_a();
-		rsx::blend_factor dfactor_a = rsx::method_registers.blend_func_dfactor_a();
+		rsx::blend_factor sfactor_rgb = m_ctx->register_state->blend_func_sfactor_rgb();
+		rsx::blend_factor dfactor_rgb = m_ctx->register_state->blend_func_dfactor_rgb();
+		rsx::blend_factor sfactor_a = m_ctx->register_state->blend_func_sfactor_a();
+		rsx::blend_factor dfactor_a = m_ctx->register_state->blend_func_dfactor_a();
 
 		D3D12_BLEND d3d_sfactor_rgb = get_blend_factor(sfactor_rgb);
 		D3D12_BLEND d3d_dfactor_rgb = get_blend_factor(dfactor_rgb);;
 		D3D12_BLEND d3d_sfactor_alpha = get_blend_factor_alpha(sfactor_a);
 		D3D12_BLEND d3d_dfactor_alpha = get_blend_factor_alpha(dfactor_a);
 		
-		auto BlendColor = rsx::get_constant_blend_colors();
+		auto BlendColor = m_ctx->draw_state.blend.constant_color;
 		bool color_blend_possible = true;
 
 		if (sfactor_rgb == rsx::blend_factor::constant_alpha ||
@@ -226,8 +243,8 @@ void D3D12GSRender::load_program()
 
 		for (auto& target : prop.Blend.RenderTarget)
 		{
-			target.BlendOp = get_blend_op(rsx::method_registers.blend_equation_rgb());
-			target.BlendOpAlpha = get_blend_op(rsx::method_registers.blend_equation_a());
+			target.BlendOp = get_blend_op(m_ctx->register_state->blend_equation_rgb());
+			target.BlendOpAlpha = get_blend_op(m_ctx->register_state->blend_equation_a());
 			target.SrcBlend = d3d_sfactor_rgb;
 			target.DestBlend = d3d_dfactor_rgb;
 			target.SrcBlendAlpha = d3d_sfactor_alpha;
@@ -235,10 +252,10 @@ void D3D12GSRender::load_program()
 		}
 	}
 
-	prop.DepthStencilFormat = get_depth_stencil_surface_format(rsx::method_registers.surface_depth_fmt());
-	prop.RenderTargetsFormat = get_color_surface_format(rsx::method_registers.surface_color());
+	prop.DepthStencilFormat = get_depth_stencil_surface_format(m_ctx->register_state->surface_depth_fmt());
+	prop.RenderTargetsFormat = get_color_surface_format(m_ctx->register_state->surface_color());
 
-	switch (rsx::method_registers.surface_color_target())
+	switch (m_ctx->register_state->surface_color_target())
 	{
 	case rsx::surface_target::surface_a:
 	case rsx::surface_target::surface_b:
@@ -256,39 +273,39 @@ void D3D12GSRender::load_program()
 	default:
 		break;
 	}
-	if (rsx::method_registers.depth_test_enabled())
+	if (m_ctx->register_state->depth_test_enabled())
 	{
 		prop.DepthStencil.DepthEnable = TRUE;
-		prop.DepthStencil.DepthFunc = get_compare_func(rsx::method_registers.depth_func());
+		prop.DepthStencil.DepthFunc = get_compare_func(m_ctx->register_state->depth_func());
 	}
 	else
 		prop.DepthStencil.DepthEnable = FALSE;
 
-	prop.DepthStencil.DepthWriteMask = rsx::method_registers.depth_write_enabled() ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+	prop.DepthStencil.DepthWriteMask = m_ctx->register_state->depth_write_enabled() ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
 
-	if (rsx::method_registers.stencil_test_enabled())
+	if (m_ctx->register_state->stencil_test_enabled())
 	{
 		prop.DepthStencil.StencilEnable = TRUE;
-		prop.DepthStencil.StencilReadMask = rsx::method_registers.stencil_func_mask();
-		prop.DepthStencil.StencilWriteMask = rsx::method_registers.stencil_mask();
-		prop.DepthStencil.FrontFace.StencilPassOp = get_stencil_op(rsx::method_registers.stencil_op_zpass());
-		prop.DepthStencil.FrontFace.StencilDepthFailOp = get_stencil_op(rsx::method_registers.stencil_op_zfail());
-		prop.DepthStencil.FrontFace.StencilFailOp = get_stencil_op(rsx::method_registers.stencil_op_fail());
-		prop.DepthStencil.FrontFace.StencilFunc = get_compare_func(rsx::method_registers.stencil_func());
+		prop.DepthStencil.StencilReadMask = m_ctx->register_state->stencil_func_mask();
+		prop.DepthStencil.StencilWriteMask = m_ctx->register_state->stencil_mask();
+		prop.DepthStencil.FrontFace.StencilPassOp = get_stencil_op(m_ctx->register_state->stencil_op_zpass());
+		prop.DepthStencil.FrontFace.StencilDepthFailOp = get_stencil_op(m_ctx->register_state->stencil_op_zfail());
+		prop.DepthStencil.FrontFace.StencilFailOp = get_stencil_op(m_ctx->register_state->stencil_op_fail());
+		prop.DepthStencil.FrontFace.StencilFunc = get_compare_func(m_ctx->register_state->stencil_func());
 
-		if (rsx::method_registers.two_sided_stencil_test_enabled())
+		if (m_ctx->register_state->two_sided_stencil_test_enabled())
 		{
-			prop.DepthStencil.BackFace.StencilFailOp = get_stencil_op(rsx::method_registers.back_stencil_op_fail());
-			prop.DepthStencil.BackFace.StencilFunc = get_compare_func(rsx::method_registers.back_stencil_func());
-			prop.DepthStencil.BackFace.StencilPassOp = get_stencil_op(rsx::method_registers.back_stencil_op_zpass());
-			prop.DepthStencil.BackFace.StencilDepthFailOp = get_stencil_op(rsx::method_registers.back_stencil_op_zfail());
+			prop.DepthStencil.BackFace.StencilFailOp = get_stencil_op(m_ctx->register_state->back_stencil_op_fail());
+			prop.DepthStencil.BackFace.StencilFunc = get_compare_func(m_ctx->register_state->back_stencil_func());
+			prop.DepthStencil.BackFace.StencilPassOp = get_stencil_op(m_ctx->register_state->back_stencil_op_zpass());
+			prop.DepthStencil.BackFace.StencilDepthFailOp = get_stencil_op(m_ctx->register_state->back_stencil_op_zfail());
 		}
 		else
 		{
-			prop.DepthStencil.BackFace.StencilPassOp = get_stencil_op(rsx::method_registers.stencil_op_zpass());
-			prop.DepthStencil.BackFace.StencilDepthFailOp = get_stencil_op(rsx::method_registers.stencil_op_zfail());
-			prop.DepthStencil.BackFace.StencilFailOp = get_stencil_op(rsx::method_registers.stencil_op_fail());
-			prop.DepthStencil.BackFace.StencilFunc = get_compare_func(rsx::method_registers.stencil_func());
+			prop.DepthStencil.BackFace.StencilPassOp = get_stencil_op(m_ctx->register_state->stencil_op_zpass());
+			prop.DepthStencil.BackFace.StencilDepthFailOp = get_stencil_op(m_ctx->register_state->stencil_op_zfail());
+			prop.DepthStencil.BackFace.StencilFailOp = get_stencil_op(m_ctx->register_state->stencil_op_fail());
+			prop.DepthStencil.BackFace.StencilFunc = get_compare_func(m_ctx->register_state->stencil_func());
 		}
 	}
 
@@ -308,17 +325,17 @@ void D3D12GSRender::load_program()
 		D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
 	};
 	prop.Rasterization = CD3D12_RASTERIZER_DESC;
-	prop.Rasterization.DepthClipEnable = rsx::method_registers.depth_clip_enabled();
+	prop.Rasterization.DepthClipEnable = m_ctx->register_state->depth_clip_enabled();
 	prop.PolygonOffset = d3d12::polygon_offset(prop.Rasterization,
-		prop.Topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && rsx::method_registers.poly_offset_fill_enabled(),
-		rsx::method_registers.poly_offset_scale(), rsx::method_registers.poly_offset_bias());
+		prop.Topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && m_ctx->register_state->poly_offset_fill_enabled(),
+		m_ctx->register_state->poly_offset_scale(), m_ctx->register_state->poly_offset_bias());
 
-	if (rsx::method_registers.cull_face_enabled())
+	if (m_ctx->register_state->cull_face_enabled())
 	{
-		prop.Rasterization.CullMode = get_cull_face(rsx::method_registers.cull_face_mode());
+		prop.Rasterization.CullMode = get_cull_face(m_ctx->register_state->cull_face_mode());
 	}
 
-	prop.Rasterization.FrontCounterClockwise = get_front_face_ccw(rsx::method_registers.front_face_mode());
+	prop.Rasterization.FrontCounterClockwise = get_front_face_ccw(m_ctx->register_state->front_face_mode());
 
 	// Descriptors are packed in bound-surface order; retain each guest slot's state.
 	unsigned masks = 0, enables = 0, slot = 0;
@@ -326,10 +343,10 @@ void D3D12GSRender::load_program()
 	{
 		if (!m_rtts.m_bound_render_targets[guest].second) continue;
 		unsigned mask = 0;
-		mask |= rsx::method_registers.color_mask_r(guest) ? D3D12_COLOR_WRITE_ENABLE_RED : 0;
-		mask |= rsx::method_registers.color_mask_g(guest) ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0;
-		mask |= rsx::method_registers.color_mask_b(guest) ? D3D12_COLOR_WRITE_ENABLE_BLUE : 0;
-		mask |= rsx::method_registers.color_mask_a(guest) ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0;
+		mask |= m_ctx->register_state->color_mask_r(guest) ? D3D12_COLOR_WRITE_ENABLE_RED : 0;
+		mask |= m_ctx->register_state->color_mask_g(guest) ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0;
+		mask |= m_ctx->register_state->color_mask_b(guest) ? D3D12_COLOR_WRITE_ENABLE_BLUE : 0;
+		mask |= m_ctx->register_state->color_mask_a(guest) ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0;
 		masks |= mask << (slot * 4);
 		if (blend_enables & (1u << guest)) enables |= 1u << slot;
 		++slot;
@@ -337,8 +354,8 @@ void D3D12GSRender::load_program()
 	prop.numMRT = slot;
 	rsx_d3d12_write_masks(&prop.Blend, slot, masks);
 	rsx_d3d12_blend_enables(&prop.Blend, slot,
-		rsx::method_registers.logic_op_enabled() ? 0 : enables);
-	if (rsx::method_registers.logic_op_enabled())
+		m_ctx->register_state->logic_op_enabled() ? 0 : enables);
+	if (m_ctx->register_state->logic_op_enabled())
 	{
 		// D3D12 forbids logic operations with IndependentBlendEnable. A shared
 		// mask is representable; differing masks require a shader implementation.
@@ -347,17 +364,17 @@ void D3D12GSRender::load_program()
 				"D3D12 logic operations with independent MRT masks require shader emulation");
 		prop.Blend.IndependentBlendEnable = FALSE;
 		prop.Blend.RenderTarget[0].LogicOpEnable = TRUE;
-		prop.Blend.RenderTarget[0].LogicOp = get_logic_op(rsx::method_registers.logic_operation());
+		prop.Blend.RenderTarget[0].LogicOp = get_logic_op(m_ctx->register_state->logic_operation());
 	}
 
 	// Indexed restart is lowered in software; no value is a hardware cut.
 	prop.CutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
 
 	prop.numMRT = m_rtts.m_bound_render_targets_config.second;
-	prop.SampleCount = rsx::d3d12_sample_count(rsx::method_registers.surface_antialias());
-	prop.SampleMask = prop.SampleCount > 1 && rsx::method_registers.msaa_enabled()
-		? rsx::method_registers.msaa_sample_mask() : UINT_MAX;
-	prop.Blend.AlphaToCoverageEnable = prop.SampleCount > 1 && rsx::method_registers.msaa_alpha_to_coverage_enabled();
+	prop.SampleCount = rsx::d3d12_sample_count(m_ctx->register_state->surface_antialias());
+	prop.SampleMask = prop.SampleCount > 1 && m_ctx->register_state->msaa_enabled()
+		? m_ctx->register_state->msaa_sample_mask() : UINT_MAX;
+	prop.Blend.AlphaToCoverageEnable = prop.SampleCount > 1 && m_ctx->register_state->msaa_alpha_to_coverage_enabled();
 	prop.Rasterization.MultisampleEnable = prop.SampleCount > 1;
 	if (!m_rtts.m_bound_depth_stencil.second)
 	{
@@ -365,9 +382,9 @@ void D3D12GSRender::load_program()
 		prop.DepthStencil.DepthEnable = FALSE;
 		prop.DepthStencil.StencilEnable = FALSE;
 	}
-	else if (rsx::method_registers.surface_depth_fmt() == rsx::surface_depth_format::z16)
+	else if (m_ctx->register_state->surface_depth_fmt() == rsx::surface_depth_format::z16)
 		prop.DepthStencil.StencilEnable = FALSE;
-	auto [pipeline, vertex_shader, fragment_shader] = m_pso_cache.get_graphics_pipeline(nullptr, current_vertex_program, current_fragment_program, prop, false, false, m_device.Get(), m_shared_root_signature.Get());
+	auto [pipeline, vertex_shader, fragment_shader] = m_pso_cache.get_graphics_pipeline(nullptr, m_ctx->program.vertex_program, m_ctx->program.fragment_program, prop, false, false, m_device.Get(), m_shared_root_signature.Get());
 	ensure(pipeline && vertex_shader && fragment_shader);
 	m_current_pipeline_properties = prop;
 	m_current_vertex_shader = vertex_shader;

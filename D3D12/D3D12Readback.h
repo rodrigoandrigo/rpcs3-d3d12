@@ -14,6 +14,22 @@
 
 namespace d3d12
 {
+// Script-triggered probe. Accessed only by the renderer command thread.
+struct captured_cube
+{
+    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+    UINT shader=0, unit=0, mapping=0;
+};
+struct cube_capture_state
+{
+    bool active=false;
+    std::vector<captured_cube> images;
+};
+inline cube_capture_state& diagnostic_cube_capture()
+{
+    static cube_capture_state state;
+    return state;
+}
 // RSX Z16F is unsigned e4m12, not IEEE half. Matches the current RSX/VK codec.
 inline std::uint16_t pack_depth_e4m12(std::uint32_t bits)
 {
@@ -101,7 +117,8 @@ inline readback_plane download_plane(ID3D12Device* device, ID3D12CommandQueue* q
     readback_plane result;
     result.format = footprint.Footprint.Format;
     result.width = footprint.Footprint.Width;
-    result.height = rows;
+    // Compressed formats have four pixel rows per storage row.
+    result.height = footprint.Footprint.Height;
     result.row_bytes = static_cast<std::size_t>(row_bytes);
     result.bytes.resize(result.row_bytes * rows);
     const D3D12_RANGE range{0, static_cast<SIZE_T>(size)};

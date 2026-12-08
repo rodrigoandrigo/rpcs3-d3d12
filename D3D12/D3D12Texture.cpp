@@ -1,7 +1,10 @@
-﻿#ifdef _MSC_VER
+#ifdef _MSC_VER
 #include "stdafx.h"
 #include "stdafx_d3d12.h"
 #include "D3D12GSRender.h"
+#include "D3D12TextureRemap.h"
+#include "D3D12Readback.h"
+#include "D3D12SamplerLod.h"
 #include "d3dx12.h"
 #include "../Common/TextureUtils.h"
 // For clarity this code deals with texture but belongs to D3D12GSRender class
@@ -60,8 +63,17 @@ D3D12_SAMPLER_DESC get_sampler_desc(const Texture &texture)
 	samplerDesc.BorderColor[1] = border.g;
 	samplerDesc.BorderColor[2] = border.b;
 	samplerDesc.BorderColor[3] = border.a;
-	samplerDesc.MinLOD = texture.min_lod();
-	samplerDesc.MaxLOD = texture.max_lod();
+samplerDesc.MinLOD = texture.min_lod();
+    samplerDesc.MaxLOD = texture.max_lod();
+    if constexpr (std::is_same_v<Texture, rsx::fragment_texture>)
+    {
+        const auto filter = texture.min_filter();
+        const bool mipmapped = filter != rsx::texture_minify_filter::nearest &&
+            filter != rsx::texture_minify_filter::linear &&
+            filter != rsx::texture_minify_filter::convolution_min;
+        d3d12::configure_sampler_lod(samplerDesc, mipmapped, texture.get_exact_mipmap_count(),
+            texture.min_lod(), texture.max_lod(), texture.bias());
+    }
 	return samplerDesc;
 }
 
@@ -104,7 +116,7 @@ namespace {
 	 * Allocate buffer in texture_buffer_heap big enough and upload data into existing_texture which should be in COPY_DEST state
 	 */
 	template <typename Texture>
-void update_existing_texture(
+size_t update_existing_texture(const rsx::context* ctx,
 		const Texture &texture,
 		ID3D12GraphicsCommandList *command_list,
 		d3d12_data_heap &texture_buffer_heap,
@@ -121,7 +133,7 @@ void update_existing_texture(
 
 		void *mapped_buffer_ptr = texture_buffer_heap.map<void>(CD3DX12_RANGE(heap_offset, heap_offset + buffer_size));
 		std::span<std::byte> mapped_buffer{ (std::byte*)mapped_buffer_ptr, buffer_size };
-		const auto input_layouts = rsx::get_subresources_layout(texture);
+		const auto input_layouts = rsx::get_subresources_layout(ctx, texture);
 		u8 block_size_in_bytes = rsx::get_format_block_size_in_bytes(format);
 		u8 block_size_in_texel = rsx::get_format_block_size_in_texel(format);
 		rsx::texture_uploader_capabilities capabilities{};
@@ -154,6 +166,7 @@ void update_existing_texture(
 		texture_buffer_heap.unmap(CD3DX12_RANGE(heap_offset, heap_offset + buffer_size));
 
 		command_list->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(existing_texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)));
+		return buffer_size;
 	}
 }
 
@@ -208,26 +221,53 @@ D3D12_SHADER_RESOURCE_VIEW_DESC get_srv_descriptor_with_dimensions(const Texture
 }
 }
 
+void D3D12GSRender::write_texture_binding(u32 slot, ID3D12Resource* resource,
+	const D3D12_SHADER_RESOURCE_VIEW_DESC& view, const D3D12_SAMPLER_DESC& sampler,
+	D3D12_CPU_DESCRIPTOR_HANDLE view_handle, D3D12_CPU_DESCRIPTOR_HANDLE sampler_handle)
+{
+	auto& cached=m_cpu_texture_bindings[slot];
+	if (!cached.view_valid || cached.resource.Get()!=resource || cached.view_handle.ptr!=view_handle.ptr ||
+		std::memcmp(&cached.view,&view,sizeof(view)))
+	{
+		m_device->CreateShaderResourceView(resource,&view,view_handle);
+		cached.resource=resource; cached.view=view; cached.view_handle=view_handle; cached.view_valid=true;
+	}
+	if (!cached.sampler_valid || cached.sampler_handle.ptr!=sampler_handle.ptr ||
+		std::memcmp(&cached.sampler,&sampler,sizeof(sampler)))
+	{
+		m_device->CreateSampler(&sampler,sampler_handle);
+		cached.sampler=sampler; cached.sampler_handle=sampler_handle; cached.sampler_valid=true;
+	}
+}
+
 template <typename Texture>
 void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list, size_t texture_count,
 	Texture* textures, ID3D12DescriptorHeap* texture_descriptors, ID3D12DescriptorHeap* sampler_descriptors)
 {
+	const u32 referenced = [&]
+	{
+		if constexpr (std::is_same_v<Texture, rsx::vertex_texture>) return m_ctx->program.vp_metadata.referenced_textures_mask;
+		else return m_ctx->program.fp_metadata.referenced_textures_mask;
+	}();
 	for (u32 i = 0; i < texture_count; ++i)
 	{
+		const u32 slot=i+(std::is_same_v<Texture,rsx::vertex_texture> ? 16u : 0u);
+		const auto view_handle=CD3DX12_CPU_DESCRIPTOR_HANDLE(texture_descriptors->GetCPUDescriptorHandleForHeapStart(),i,m_descriptor_stride_srv_cbv_uav);
+		const auto sampler_handle=CD3DX12_CPU_DESCRIPTOR_HANDLE(sampler_descriptors->GetCPUDescriptorHandleForHeapStart(),i,m_descriptor_stride_samplers);
 		// CPU invalidation is independent of changes to texture registers.
 		// Revisit cache entries and attachment feedback on every draw.
-		if constexpr (std::is_same_v<Texture, rsx::vertex_texture>) m_vertex_textures_dirty[i] = false;
-		else m_textures_dirty[i] = false;
+		if constexpr (std::is_same_v<Texture, rsx::vertex_texture>) m_ctx->textures.vertex_textures_dirty &= ~(1u << i);
+		else m_ctx->textures.fragment_textures_dirty &= ~(1u << i);
 
-		if (!textures[i].enabled())
+		if (!(referenced & (1u << i)) || !textures[i].enabled())
 		{
 			// Now fill remaining texture slots with dummy texture/sampler
 
 			D3D12_SHADER_RESOURCE_VIEW_DESC shader_resource_view_desc = {};
 			const auto dimension = [&]()
 			{
-				if constexpr (std::is_same_v<Texture, rsx::vertex_texture>) return current_vertex_program.get_texture_dimension(i);
-				else return current_fragment_program.get_texture_dimension(i);
+				if constexpr (std::is_same_v<Texture, rsx::vertex_texture>) return m_ctx->program.vertex_program.get_texture_dimension(i);
+				else return m_ctx->program.fragment_program.get_texture_dimension(i);
 			}();
 			switch (dimension)
 			{
@@ -255,11 +295,6 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 				D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
 				D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0);
 
-			m_device->CreateShaderResourceView(nullptr, &shader_resource_view_desc,
-				CD3DX12_CPU_DESCRIPTOR_HANDLE(texture_descriptors->GetCPUDescriptorHandleForHeapStart())
-				.Offset((UINT)i, m_descriptor_stride_srv_cbv_uav)
-				);
-
 			D3D12_SAMPLER_DESC sampler_desc = {};
 			sampler_desc.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
 			sampler_desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
@@ -268,9 +303,7 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			sampler_desc.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
 			sampler_desc.MaxAnisotropy = 1;
 
-			m_device->CreateSampler(&sampler_desc,
-				CD3DX12_CPU_DESCRIPTOR_HANDLE(sampler_descriptors->GetCPUDescriptorHandleForHeapStart())
-				.Offset((UINT)i, m_descriptor_stride_samplers));
+			write_texture_binding(slot,nullptr,shader_resource_view_desc,sampler_desc,view_handle,sampler_handle);
 
 			continue;
 		}
@@ -281,7 +314,7 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			fmt::throw_exception("D3D12 texture upload requested with zero dimensions");
 		}
 
-		const u32 texaddr = rsx::get_address(textures[i].offset(), textures[i].location());
+		const u32 texaddr = rsx::get_address(m_ctx, textures[i].offset(), textures[i].location());
 
 		const u8 format = textures[i].format() & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN);
 		bool is_swizzled = !(textures[i].format() & CELL_GCM_TEXTURE_LN);
@@ -292,14 +325,15 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 		auto cached_texture = m_texture_cache.find_data_if_available(texaddr);
 		bool is_render_target = false, is_depth_stencil_texture = false;
 
-		if (vram_texture = m_rtts.get_texture_from_render_target_if_applicable(texaddr))
+		const bool direct_surface = textures[i].get_extended_texture_dimension() == rsx::texture_dimension_extended::texture_dimension_2d;
+		if (direct_surface && (vram_texture = m_rtts.get_texture_from_render_target_if_applicable(texaddr)))
 		{
 			is_render_target = true;
             if constexpr (!std::is_same_v<Texture, rsx::vertex_texture>)
                 m_scene_capture.sample(m_device.Get(),static_cast<unsigned>(i),vram_texture);
 
 		}
-		else if (vram_texture = m_rtts.get_texture_from_depth_stencil_if_applicable(texaddr))
+		else if (direct_surface && (vram_texture = m_rtts.get_texture_from_depth_stencil_if_applicable(texaddr)))
 		{
 			is_depth_stencil_texture = true;
 		}
@@ -309,7 +343,7 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			{
 				command_list->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(cached_texture->second.Get(), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_DEST)));
 				m_texture_cache.protect_data(texaddr, texaddr, get_texture_size(textures[i]));
-				update_existing_texture(textures[i], command_list, m_buffer_data, cached_texture->second.Get());
+				m_timers.texture_upload_bytes += update_existing_texture(m_ctx, textures[i], command_list, m_buffer_data, cached_texture->second.Get());
 			}
 			vram_texture = cached_texture->second.Get();
 		}
@@ -324,7 +358,7 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			m_texture_cache.store_and_protect_data(texaddr, texaddr, get_texture_size(textures[i]), format, w, h, textures[i].depth(), textures[i].get_exact_mipmap_count(), tex, texture_layout);
 			// Protect before reading guest bytes, not after the upload. A CPU
 			// write racing the copy must leave this entry dirty for the next draw.
-			update_existing_texture(textures[i], command_list, m_buffer_data, tex.Get());
+			m_timers.texture_upload_bytes += update_existing_texture(m_ctx, textures[i], command_list, m_buffer_data, tex.Get());
 		}
 
 		D3D12_SHADER_RESOURCE_VIEW_DESC shared_resource_view_desc = get_srv_descriptor_with_dimensions(textures[i]);
@@ -333,9 +367,11 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			bool bound = is_depth_stencil_texture && m_rtts.m_bound_depth_stencil.second == vram_texture;
 			for (const auto& target : m_rtts.m_bound_render_targets)
 				bound |= target.second && target.second == vram_texture;
-			if (is_depth_stencil_texture && format == CELL_GCM_TEXTURE_A8R8G8B8 &&
+            if (is_depth_stencil_texture && (format == CELL_GCM_TEXTURE_A8R8G8B8 || format == CELL_GCM_TEXTURE_D8R8G8B8) &&
 				(vram_texture->GetDesc().Format == DXGI_FORMAT_R24G8_TYPELESS ||
-				 vram_texture->GetDesc().Format == DXGI_FORMAT_D24_UNORM_S8_UINT))
+                 vram_texture->GetDesc().Format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                 vram_texture->GetDesc().Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+                 vram_texture->GetDesc().Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT))
 			{
 				const auto state = bound ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_GENERIC_READ;
 				auto converted = d3d12::make_format_alias(m_device.Get(), command_list, vram_texture,
@@ -400,11 +436,17 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 		case CELL_GCM_TEXTURE_COMPRESSED_DXT1:
 		case CELL_GCM_TEXTURE_COMPRESSED_DXT23:
 		case CELL_GCM_TEXTURE_COMPRESSED_DXT45:
+			shared_resource_view_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			break;
 		case CELL_GCM_TEXTURE_DEPTH24_D8:
 		case CELL_GCM_TEXTURE_DEPTH24_D8_FLOAT:
 		case CELL_GCM_TEXTURE_DEPTH16:
 		case CELL_GCM_TEXTURE_DEPTH16_FLOAT:
+			shared_resource_view_desc.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0,0,0,0);
+			break;
 		case CELL_GCM_TEXTURE_X32_FLOAT:
+			shared_resource_view_desc.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0,0,0,0);
+			break;
 		case CELL_GCM_TEXTURE_W16_Z16_Y16_X16_FLOAT:
 		case CELL_GCM_TEXTURE_W32_Z32_Y32_X32_FLOAT:
 		case CELL_GCM_TEXTURE_R5G5B5A1:
@@ -420,7 +462,7 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
 				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
 				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
-				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0);
+				D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
 			break;
 
 		case CELL_GCM_TEXTURE_G8B8:
@@ -508,9 +550,9 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 				
 		case CELL_GCM_TEXTURE_D8R8G8B8:	
 			shared_resource_view_desc.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
-				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
-				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
-				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3,
+				is_render_target ? 0 : 2,
+				1,
+				is_render_target ? 2 : 0,
 				D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
 			break;
 			
@@ -548,13 +590,14 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			else
 			{
 				// ARGB format
-				// Data comes from RSX mem, stored as ARGB already
+				// The shared uploader swaps each 32-bit ARGB guest word to host
+				// byte order. An RGBA8 view therefore sees B,G,R,A, not A,R,G,B.
 				const int RemapValue[4] =
 				{
-					D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
-					D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
+					D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3,
 					D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2,
-					D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3
+					D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
+					D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0
 				};
 
 				channel_mapping = { RemapValue[remap_r], RemapValue[remap_g], RemapValue[remap_b], RemapValue[remap_a] };
@@ -565,6 +608,12 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 		}
 		}
 
+		if (!requires_remap)
+		{
+			const auto decoded = textures[i].decoded_remap();
+			shared_resource_view_desc.Shader4ComponentMapping = d3d12::compose_texture_remap(
+				shared_resource_view_desc.Shader4ComponentMapping, decoded.channel_map, decoded.control_map);
+		}
 		if (requires_remap)
 		{
 			auto decoded_remap = textures[i].decoded_remap();
@@ -612,25 +661,49 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			}
 		}
 		get_current_resource_storage().recorded_objects.hold(m_device.Get(), vram_texture);
-		m_device->CreateShaderResourceView(vram_texture, &shared_resource_view_desc,
-			CD3DX12_CPU_DESCRIPTOR_HANDLE(texture_descriptors->GetCPUDescriptorHandleForHeapStart())
-			.Offset((UINT)i, m_descriptor_stride_srv_cbv_uav)
-			);
 
-		m_device->CreateSampler(d3d12::address_of(get_sampler_desc(textures[i])),
-			CD3DX12_CPU_DESCRIPTOR_HANDLE(sampler_descriptors->GetCPUDescriptorHandleForHeapStart())
-			.Offset((UINT)i, m_descriptor_stride_samplers));
+		auto sampler = get_sampler_desc(textures[i]);
+		if constexpr (std::is_same_v<Texture, rsx::fragment_texture>)
+		{
+			if (g_cfg.video.log_programs)
+			{
+				if (textures[i].get_extended_texture_dimension()==rsx::texture_dimension_extended::texture_dimension_cubemap)
+				{
+					auto& probe=d3d12::diagnostic_cube_capture();
+					if (probe.active && probe.images.size()<8 && std::none_of(probe.images.begin(),probe.images.end(),[&](const auto& image){return image.resource.Get()==vram_texture;}))
+					{
+						d3d12::captured_cube image;image.resource=vram_texture;
+						image.shader=m_current_fragment_shader->id;image.unit=u32(i);image.mapping=shared_resource_view_desc.Shader4ComponentMapping;
+						probe.images.push_back(std::move(image));
+					}
+				}
+				static std::vector<std::string> recorded;
+				const auto control=m_ctx->program.fragment_program.texture_params[i].control;
+				const auto details=fmt::format("fp=%u unit=%u guest=%x host=%u control=%x remap=%x mapping=%x two_sided=%u",
+					m_current_fragment_shader->id,u32(i),u32(format),u32(shared_resource_view_desc.Format),
+					control,textures[i].remap(),shared_resource_view_desc.Shader4ComponentMapping,m_ctx->program.fragment_program.two_sided_lighting);
+				if (recorded.size()<512 && std::find(recorded.begin(),recorded.end(),details)==recorded.end())
+				{
+					recorded.push_back(details);
+					rsx_log.notice("D3D12 material binding: %s",details);
+				}
+			}
+		}
+		if constexpr (std::is_same_v<Texture, rsx::fragment_texture>)
+			if (m_ctx->program.fragment_program.texture_state.shadow_textures & (1u << i))
+				sampler.Filter = static_cast<D3D12_FILTER>(sampler.Filter | D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT);
+		write_texture_binding(slot,vram_texture,shared_resource_view_desc,sampler,view_handle,sampler_handle);
 	}
 }
 void D3D12GSRender::upload_textures(ID3D12GraphicsCommandList* command_list, size_t texture_count)
 {
-	upload_texture_bank(command_list, texture_count, rsx::method_registers.fragment_textures.data(),
+	upload_texture_bank(command_list, texture_count, m_ctx->register_state->fragment_textures.data(),
 		m_current_texture_descriptors.Get(), m_current_sampler_descriptors.Get());
 }
 
 void D3D12GSRender::upload_vertex_textures(ID3D12GraphicsCommandList* command_list)
 {
-	upload_texture_bank(command_list, 4, rsx::method_registers.vertex_textures.data(),
+	upload_texture_bank(command_list, 4, m_ctx->register_state->vertex_textures.data(),
 		m_current_vertex_texture_descriptors.Get(), m_current_vertex_sampler_descriptors.Get());
 }
 #endif

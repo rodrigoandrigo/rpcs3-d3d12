@@ -1,5 +1,9 @@
 # Embedded legacy D3D12 renderer
 
+> Historical notes imported with the donor renderer. The host, build commands
+> and test results below belong to that project. For this repository's current
+> integration and verification scope, see [uwp/NATIVE_D3D12.md](../../../../uwp/NATIVE_D3D12.md).
+
 The renderer was imported from rpcs3-0.0.7 (22 source/header files and 37
 minidx12 helper files). It is now adapted sufficiently to compile and link
 into the Qt-free WindowsStore DLL, but remains EXPERIMENTAL. A successful
@@ -1568,3 +1572,26 @@ For that next integration, donor fp_addr is the raw shader_program command word
 start offset. RSXThread::prefetch_fragment_program can advance the latter past
 leading instructions, so using current_fragment_program.offset as the raw donor
 identifier would silently select a different address in those cases.
+
+## Material and lighting conversion regressions (2026-12-08)
+
+The native fragment helpers now use the shared RSX/GLSL lane ordering for
+normalized 8/16-bit packing: x occupies the low bits, w is independent of z,
+and signed unpacking sign-extends each lane. Half-register writes use explicit
+nearest-even float16 rounding on all four lanes; the previous HLSL fallback
+clamped x four times and left y/z/w untouched. The vector implementation avoids
+expanding nested scalar conversion branches at every half-register write.
+
+Fragment samplers with nearest, linear or convolution minification disable
+mip selection rather than merely choosing point interpolation between mips.
+Mipmapped filters retain their guest LOD range, limited to the available levels.
+Vertex sampler behavior is unchanged. Diagnostic compressed readbacks report
+pixel height separately from the number of storage rows.
+
+`d3d12_texel_conversion_test` checks GPU output against independent CPU
+references: 1,232 packing/half cases and 2,471 texel/remap/LOD cases (including
+six distinct-mip sampler cases). Negative controls `--unpatched-packing`,
+`--unpatched-half` and `--unpatched-lod` reproduce the respective mismatches.
+These component passes do not establish visual parity. Ground Zeroes menu and
+mission captures still require comparison with the supplied references; do not
+classify a nonblack frame as corrected lighting or as a performance pass.

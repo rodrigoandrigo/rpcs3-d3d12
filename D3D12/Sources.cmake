@@ -1,0 +1,21 @@
+set(RPCS3_D3D12_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12Backend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12Buffer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12CommonDecompiler.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12CompilePool.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12DRED.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12Formats.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12FragmentProgramDecompiler.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12GSRender.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12MemoryHelpers.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12PipelineLibrary.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12PipelineState.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12PostProcessAPI.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12RenderTargetSets.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12ShaderCache.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12SMAA.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12Texture.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12Utils.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12UwpPresentation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/D3D12VertexProgramDecompiler.cpp
+)

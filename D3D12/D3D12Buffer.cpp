@@ -1,4 +1,4 @@
-﻿#ifdef _MSC_VER
+#ifdef _MSC_VER
 #include "stdafx.h"
 #include "stdafx_d3d12.h"
 
@@ -25,33 +25,48 @@ void D3D12GSRender::upload_and_bind_scale_offset_matrix(size_t descriptorIndex)
 	void *mapped_buffer = m_buffer_data.map<void>(CD3DX12_RANGE(heap_offset, heap_offset + allocation_size));
 	std::memset(mapped_buffer, 0, allocation_size);
 	d3d12::shader_constants constants{};
-	GRAPH_frontend().fill_scale_offset_data(constants.scale_offset, true);
+	m_ctx->draw_processor.fill_scale_offset_data(constants.scale_offset, true);
+	if (g_cfg.video.log_programs && m_ctx->register_state->depth_test_enabled())
+	{
+		static u32 trace=0;
+		if (trace++<64) rsx_log.notice("D3D12 transform: vp=%u fp=%u ctrl_vp=0x%x ctrl_fp=0x%x scale_z=%f offset_z=%f clip=%f,%f depth_format=%u depth_func=%u cull=%u",
+			m_current_vertex_shader->id,m_current_fragment_shader->id,m_ctx->program.vertex_program.ctrl,m_ctx->program.fragment_program.ctrl,
+			m_ctx->register_state->viewport_scale_z(),m_ctx->register_state->viewport_offset_z(),m_ctx->register_state->clip_min(),m_ctx->register_state->clip_max(),
+			u32(m_ctx->register_state->surface_depth_fmt()),u32(m_ctx->register_state->depth_func()),m_ctx->register_state->cull_face_enabled());
+	}
+	if (g_cfg.video.debug_output)
+	{
+		static u32 trace = 0;
+		if (trace++ < 8) rsx_log.warning("D3D12 scale trace: %f,%f,%f,%f translation=%f,%f,%f",
+			constants.scale_offset[0], constants.scale_offset[5], constants.scale_offset[10], constants.scale_offset[15],
+			constants.scale_offset[3], constants.scale_offset[7], constants.scale_offset[11]);
+	}
 	u32 clip_configuration = 0;
-	GRAPH_frontend().fill_user_clip_data(&clip_configuration);
+	m_ctx->draw_processor.fill_user_clip_data(&clip_configuration);
 	d3d12::expand_clip_configuration(constants, clip_configuration);
-	constants.fog_param0 = rsx::method_registers.fog_params_0();
-	constants.fog_param1 = rsx::method_registers.fog_params_1();
-	constants.fog_mode = static_cast<u32>(rsx::method_registers.fog_equation());
-	constants.alpha_test = rsx::method_registers.alpha_test_enabled() ? 1 : 0;
-	constants.alpha_ref = rsx::method_registers.alpha_ref();
-	constants.alpha_func = static_cast<u32>(rsx::method_registers.alpha_func());
-	const bool top_origin = rsx::method_registers.shader_window_origin() == rsx::window_origin::top;
+	constants.fog_param0 = m_ctx->register_state->fog_params_0();
+	constants.fog_param1 = m_ctx->register_state->fog_params_1();
+	constants.fog_mode = static_cast<u32>(m_ctx->register_state->fog_equation());
+	constants.alpha_test = m_ctx->register_state->alpha_test_enabled() ? 1 : 0;
+	constants.alpha_ref = m_ctx->register_state->alpha_ref();
+	constants.alpha_func = static_cast<u32>(m_ctx->register_state->alpha_func());
+	const bool top_origin = m_ctx->register_state->shader_window_origin() == rsx::window_origin::top;
 	constants.wpos_scale = top_origin ? 1.f : -1.f;
-	constants.wpos_bias = top_origin ? 0.f : static_cast<float>(rsx::method_registers.shader_window_height());
-	static_assert(sizeof(constants.textures) == sizeof(current_fragment_program.texture_params));
+	constants.wpos_bias = top_origin ? 0.f : static_cast<float>(m_ctx->register_state->shader_window_height());
+	static_assert(sizeof(constants.textures) == sizeof(m_ctx->program.fragment_program.texture_params));
 	static_assert(sizeof(d3d12::texture_constants) == sizeof(rsx::fragment_program_texture_config::TIU_slot));
 	static_assert(offsetof(d3d12::texture_constants, control) == offsetof(rsx::fragment_program_texture_config::TIU_slot, control));
-	std::memcpy(constants.textures, &current_fragment_program.texture_params, sizeof(constants.textures));
+	std::memcpy(constants.textures, &m_ctx->program.fragment_program.texture_params, sizeof(constants.textures));
 	std::memcpy(constants.input_attributes, m_vertex_layout_state.data(), sizeof(constants.input_attributes));
 	constants.vertex_index_offset = m_vertex_index_offset;
 	for (u32 unit = 0; unit < 4; ++unit)
 	{
-		const auto& texture = rsx::method_registers.vertex_textures[unit];
+		const auto& texture = m_ctx->register_state->vertex_textures[unit];
 		const float logical[] = {float(texture.width()), float(texture.height()), float(std::max<u16>(1, texture.depth()))};
 		float physical[] = {logical[0], logical[1], logical[2]};
-		if (texture.enabled())
+		if (texture.enabled() && texture.get_extended_texture_dimension() == rsx::texture_dimension_extended::texture_dimension_2d)
 		{
-			const auto address = rsx::get_address(texture.offset(), texture.location());
+			const auto address = rsx::get_address(m_ctx, texture.offset(), texture.location());
 			auto* target = m_rtts.get_texture_from_render_target_if_applicable(address);
 			if (!target) target = m_rtts.get_texture_from_depth_stencil_if_applicable(address);
 			if (target)
@@ -92,17 +107,27 @@ void D3D12GSRender::upload_and_bind_vertex_shader_constants(size_t descriptor_in
 	ensure(m_current_vertex_shader);
 	const auto constant_ids = d3d12::vertex_constant_upload_ids(
 		m_current_vertex_shader->vertex_constants_indexed, m_current_vertex_shader->vertex_constant_ids);
-	GRAPH_frontend().fill_vertex_program_constants_data(mapped_buffer, constant_ids);
+	m_ctx->draw_processor.fill_vertex_program_constants_data(mapped_buffer, constant_ids);
+	if (g_cfg.video.debug_output)
+	{
+		static u32 trace = 0;
+		if (trace++ < 8)
+		{
+			const auto* v = static_cast<const float*>(mapped_buffer);
+			rsx_log.warning("D3D12 vertex constants: id=%u ids=%u c0=%f,%f,%f,%f c1=%f,%f,%f,%f c2=%f,%f,%f,%f",
+				m_current_vertex_shader->id, u32(constant_ids.size()), v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11]);
+		}
+	}
     if (m_scene_capture.active())
     {
         // Capture the full unrelocated CPU bank for a previous-object twin.
         // Do not read upload-heap memory back or confuse compact IDs with c0-c3.
         d3d12::temporal::motion_constants bank{};
-        GRAPH_frontend().fill_vertex_program_constants_data(bank.values.data(),{});
-        bank.zs = rsx::method_registers.viewport_scale_z();
-        bank.zo = rsx::method_registers.viewport_offset_z();
-        bank.branch_bits = rsx::method_registers.transform_branch_bits();
-        GRAPH_frontend().fill_scale_offset_data(bank.scale_offset.data(),true);
+        m_ctx->draw_processor.fill_vertex_program_constants_data(bank.values.data(),{});
+        bank.zs = m_ctx->register_state->viewport_scale_z();
+        bank.zo = m_ctx->register_state->viewport_offset_z();
+        bank.branch_bits = m_ctx->register_state->transform_branch_bits();
+        m_ctx->draw_processor.fill_scale_offset_data(bank.scale_offset.data(),true);
         m_pending_motion_constants = m_motion_history.keep(bank);
         d3d12::temporal::camera_constants camera{};
         std::memcpy(camera.c,bank.values.data(),sizeof(camera.c));
@@ -111,7 +136,7 @@ void D3D12GSRender::upload_and_bind_vertex_shader_constants(size_t descriptor_in
         m_scene_capture.camera(camera);
     }
 
-	*(reinterpret_cast<u32*>((char *)mapped_buffer + (468 * 4 * sizeof(float)))) = rsx::method_registers.transform_branch_bits();
+	*(reinterpret_cast<u32*>((char *)mapped_buffer + (468 * 4 * sizeof(float)))) = m_ctx->register_state->transform_branch_bits();
 	m_buffer_data.unmap(CD3DX12_RANGE(heap_offset, heap_offset + buffer_size));
 
 	D3D12_CONSTANT_BUFFER_VIEW_DESC constant_buffer_view_desc = {
@@ -136,7 +161,7 @@ D3D12_CONSTANT_BUFFER_VIEW_DESC D3D12GSRender::upload_fragment_shader_constants(
 	size_t offset = 0;
 	float *mapped_buffer = m_buffer_data.map<float>(CD3DX12_RANGE(heap_offset, heap_offset + buffer_size));
 	std::memset(mapped_buffer, 0, buffer_size);
-	m_pso_cache.fill_fragment_constants_buffer({ mapped_buffer, buffer_size / sizeof(float) }, *m_current_fragment_shader, current_fragment_program);
+	m_pso_cache.fill_fragment_constants_buffer({ mapped_buffer, buffer_size / sizeof(float) }, *m_current_fragment_shader, m_ctx->program.fragment_program);
 	m_buffer_data.unmap(CD3DX12_RANGE(heap_offset, heap_offset + buffer_size));
 
 	return {
@@ -147,9 +172,10 @@ D3D12_CONSTANT_BUFFER_VIEW_DESC D3D12GSRender::upload_fragment_shader_constants(
 std::tuple<bool, size_t, std::vector<D3D12_SHADER_RESOURCE_VIEW_DESC>>
 D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* command_list)
 {
-    auto& clause = rsx::method_registers.current_draw_clause;
+    auto& clause = m_ctx->register_state->current_draw_clause;
     rsx::vertex_input_layout layout;
-    GRAPH_frontend().analyse_inputs_interleaved(layout, current_vp_metadata);
+    layout.set_context(m_ctx);
+    m_ctx->draw_processor.analyse_inputs_interleaved(layout, m_ctx->program.vp_metadata);
     u32 count = clause.command == rsx::draw_command::inlined_array
         ? 0 : clause.get_elements_count();
     u32 vertex_count = count;
@@ -177,10 +203,10 @@ D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* comma
         d3d12::assembled_indices assembled;
         if (indexed)
         {
-            const auto source = GRAPH_frontend().get_raw_index_array(clause);
-            const auto type = clause.is_immediate_draw ? rsx::index_array_type::u32 : rsx::method_registers.index_type();
+            const auto source = m_ctx->draw_processor.get_raw_index_array(clause);
+            const auto type = clause.is_immediate_draw ? rsx::index_array_type::u32 : m_ctx->register_state->index_type();
             assembled = d3d12::assemble_big_endian(mode, source.data(), source.size_bytes(), get_index_type_size(type),
-                rsx::method_registers.restart_index_enabled(), rsx::method_registers.restart_index());
+                m_ctx->register_state->restart_index_enabled(), m_ctx->register_state->restart_index());
             if (!assembled.values.empty())
             {
                 ensure(assembled.maximum != UINT32_MAX, "RSX index cannot address a 2^32 vertex stream");
@@ -213,9 +239,10 @@ D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* comma
         vertex_count += m_vertex_index_offset;
     }
     if (!count) return {indexed, 0, {}};
-    const auto [persistent_bytes, volatile_bytes] = calculate_memory_requirements(layout, 0, vertex_count);
+    const auto [persistent_bytes, volatile_bytes] = m_ctx->draw_processor.calculate_memory_requirements(layout, 0, vertex_count);
     const usz volatile_base = utils::align(persistent_bytes, 4u);
     const usz total = utils::align(volatile_base + volatile_bytes, 4u);
+	m_timers.buffer_upload_size += total;
     d3d12::reserve_buffer(m_device.Get(), m_vertex_buffer_data, total,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, [this](ComPtr<ID3D12Resource> old) {
             get_current_resource_storage().dirty_textures.push_back(std::move(old));
@@ -223,10 +250,19 @@ D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* comma
     const auto offset = m_buffer_data.alloc<256>(total);
     auto* data = m_buffer_data.map<std::byte>(offset);
     std::memset(data, 0, total);
-    GRAPH_frontend().write_vertex_data_to_memory(layout, 0, vertex_count,
+    m_ctx->draw_processor.write_vertex_data_to_memory(layout, 0, vertex_count,
         persistent_bytes ? data : nullptr, volatile_bytes ? data + volatile_base : nullptr);
+	if (g_cfg.video.debug_output && total >= 32)
+	{
+		static u32 trace = 0;
+		if (trace++ < 8)
+		{
+			const auto* v = reinterpret_cast<const u32*>(data);
+			rsx_log.warning("D3D12 vertex bytes: %08x %08x %08x %08x %08x %08x %08x %08x",v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]);
+		}
+	}
     m_vertex_layout_state.fill(0);
-    GRAPH_frontend().fill_vertex_layout_state(layout, current_vp_metadata, 0, vertex_count,
+    m_ctx->draw_processor.fill_vertex_layout_state(layout, m_ctx->program.vp_metadata, 0, vertex_count,
         m_vertex_layout_state.data(), 0, ::narrow<u32>(volatile_base));
     m_buffer_data.unmap(CD3DX12_RANGE(offset, offset + total));
     const auto before = CD3DX12_RESOURCE_BARRIER::Transition(m_vertex_buffer_data.Get(),

@@ -17,20 +17,28 @@ class guest_pages
     struct watch { std::uint64_t begin, end; guest_protection protection; bool surface; };
     std::mutex mutex;
     std::unordered_map<std::uint64_t, watch> watches;
-    std::function<void(std::uint32_t, guest_protection)> apply;
+    std::function<void(std::uint32_t, std::uint64_t, guest_protection)> apply;
     void refresh(std::uint64_t begin, std::uint64_t end)
     {
+        auto run_begin = begin;
+        auto run_protection = guest_protection::writable;
         for (auto page = begin; page < end; page += 4096)
         {
             auto protection = guest_protection::writable;
             for (const auto& [key, entry] : watches)
                 if (entry.begin < page + 4096 && entry.end > page &&
                     unsigned(entry.protection) > unsigned(protection)) protection = entry.protection;
-            apply(static_cast<std::uint32_t>(page), protection);
+            if (page != begin && protection != run_protection)
+            {
+                apply(static_cast<std::uint32_t>(run_begin), page - run_begin, run_protection);
+                run_begin = page;
+            }
+            run_protection = protection;
         }
+        if (end > run_begin) apply(static_cast<std::uint32_t>(run_begin), end - run_begin, run_protection);
     }
 public:
-    explicit guest_pages(std::function<void(std::uint32_t, guest_protection)> callback) : apply(std::move(callback)) {}
+    explicit guest_pages(std::function<void(std::uint32_t, std::uint64_t, guest_protection)> callback) : apply(std::move(callback)) {}
     void set(std::uint64_t key, std::uint32_t address, std::uint64_t size, guest_protection protection, bool surface)
     {
         if (!size || size > (1ull << 32) - address) throw std::invalid_argument("Invalid guest protection range");
@@ -39,7 +47,12 @@ public:
         std::lock_guard lock(mutex);
         auto old = watches.find(key);
         std::uint64_t old_begin = begin, old_end = end;
-        if (old != watches.end()) { old_begin = old->second.begin; old_end = old->second.end; }
+        if (old != watches.end())
+        {
+            if (old->second.begin == begin && old->second.end == end &&
+                old->second.protection == protection && old->second.surface == surface) return;
+            old_begin = old->second.begin; old_end = old->second.end;
+        }
         watches[key] = {begin, end, protection, surface};
         refresh(old_begin, old_end);
         if (begin != old_begin || end != old_end) refresh(begin, end);

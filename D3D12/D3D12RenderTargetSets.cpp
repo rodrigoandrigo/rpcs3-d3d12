@@ -1,15 +1,16 @@
-﻿#ifdef _MSC_VER
+#ifdef _MSC_VER
 #include "stdafx.h"
 #include "stdafx_d3d12.h"
 #include "D3D12RenderTargetSets.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/System.h"
-#include "Emu/RSX/GSRender.h"
+#include "Emu/RSX/Core/RSXRenderBackend.h"
 #include "../rsx_methods.h"
 
 #include <D3D12.h>
 #include "D3D12GSRender.h"
 #include "D3D12Formats.h"
+#include "D3D12MaskedClear.h"
 #include "D3D12Readback.h"
 #include "D3D12MSAA.h"
 #include "D3D12SamplePositions.h"
@@ -116,15 +117,20 @@ std::vector<u8> rsx::utility::get_d3d12_rtt_indexes(surface_target target)
 void D3D12GSRender::clear_surface(u32 arg)
 {
 
+	const auto& clear = m_ctx->draw_state.clear;
+	arg = (clear.mask & 3u) | clear.color_mask;
 	if ((arg & 0xf3) == 0) return;
+	const auto& clip = m_ctx->draw_state.scissor;
+	const D3D12_RECT scissor{clip.x1, clip.y1, clip.x2, clip.y2};
 	reclaim_batch_capacity();
+    get_current_resource_storage().pending_gpu_work = true;
 
 	std::chrono::time_point<steady_clock> start_duration = steady_clock::now();
 
 	std::chrono::time_point<steady_clock> rtt_duration_start = steady_clock::now();
 	prepare_render_targets(get_current_resource_storage().command_list.Get());
 
-	if (!m_graphics_state.test(rsx::pipeline_state::rtt_config_valid)) return;
+	if (!m_ctx->graphics_state.test(rsx::pipeline_state::rtt_config_valid)) return;
     if (m_object_motion_enabled && (arg & 0xf0))
         for (const auto& target : m_rtts.m_bound_render_targets)
             if (target.second && m_frame_motion_targets.contains(target.second))
@@ -140,16 +146,25 @@ void D3D12GSRender::clear_surface(u32 arg)
 
 		if (arg & 0x1)
 		{
-			auto depth_format = rsx::method_registers.surface_depth_fmt();
-			u32 clear_depth = rsx::method_registers.z_clear_value(depth_format == rsx::surface_depth_format::z24s8);
-			u32 max_depth_value = rsx::get_max_depth_value(depth_format);
-			get_current_resource_storage().command_list->ClearDepthStencilView(m_rtts.current_ds_handle, D3D12_CLEAR_FLAG_DEPTH, clear_depth / (float)max_depth_value, 0,
-				1, d3d12::address_of(::get_scissor(rsx::method_registers.scissor_origin_x(), rsx::method_registers.scissor_origin_y(), rsx::method_registers.scissor_width(), rsx::method_registers.scissor_height())));
+			get_current_resource_storage().command_list->ClearDepthStencilView(m_rtts.current_ds_handle, D3D12_CLEAR_FLAG_DEPTH, clear.depth_value, 0,
+				1, &scissor);
 		}
 
-		if ((arg & 0x2) && rsx::method_registers.surface_depth_fmt() == rsx::surface_depth_format::z24s8)
-			get_current_resource_storage().command_list->ClearDepthStencilView(m_rtts.current_ds_handle, D3D12_CLEAR_FLAG_STENCIL, 0.f, get_clear_stencil(rsx::method_registers.stencil_clear_value()),
-				1, d3d12::address_of(::get_scissor(rsx::method_registers.scissor_origin_x(), rsx::method_registers.scissor_origin_y(), rsx::method_registers.scissor_width(), rsx::method_registers.scissor_height())));
+		if ((arg & 0x2) && m_ctx->register_state->surface_depth_fmt() == rsx::surface_depth_format::z24s8)
+		{
+			if (clear.stencil_write_mask == 255)
+				get_current_resource_storage().command_list->ClearDepthStencilView(m_rtts.current_ds_handle, D3D12_CLEAR_FLAG_STENCIL, 0.f, clear.stencil_value,1,&scissor);
+			else if (clear.stencil_write_mask)
+			{
+				static unsigned trace=0;
+				if (trace++<8) rsx_log.notice("D3D12 masked stencil clear: mask=0x%x value=0x%x",clear.stencil_write_mask,clear.stencil_value);
+				if (!m_masked_clear_cache) m_masked_clear_cache=std::make_shared<d3d12::masked_clear_cache>();
+				const auto desc=m_rtts.m_bound_depth_stencil.second->GetDesc();
+				d3d12::record_masked_clear(*m_masked_clear_cache,m_device.Get(),get_current_resource_storage().command_list.Get(),
+					m_rtts.current_ds_handle,get_depth_stencil_surface_format(m_ctx->register_state->surface_depth_fmt()),
+					desc.SampleDesc.Count,static_cast<UINT>(desc.Width),desc.Height,scissor,0,{},clear.stencil_write_mask,clear.stencil_value);
+			}
+		}
 	}
 
 	if (arg & 0xF0)
@@ -159,14 +174,33 @@ void D3D12GSRender::clear_surface(u32 arg)
 		get_current_resource_storage().render_targets_descriptors_heap_index += rtt_index;
 		std::array<float, 4> clear_color =
 		{
-			rsx::method_registers.clear_color_r() / 255.f,
-			rsx::method_registers.clear_color_g() / 255.f,
-			rsx::method_registers.clear_color_b() / 255.f,
-			rsx::method_registers.clear_color_a() / 255.f,
+			clear.color_r / 255.f,
+			clear.color_g / 255.f,
+			clear.color_b / 255.f,
+			clear.color_a / 255.f,
 		};
-		for (unsigned i = 0; i < rtt_index; i++)
-			get_current_resource_storage().command_list->ClearRenderTargetView(CD3DX12_CPU_DESCRIPTOR_HANDLE(handle).Offset(::narrow<INT>(i), m_descriptor_stride_rtv), clear_color.data(),
-				1, d3d12::address_of(::get_scissor(rsx::method_registers.scissor_origin_x(), rsx::method_registers.scissor_origin_y(), rsx::method_registers.scissor_width(), rsx::method_registers.scissor_height())));
+		unsigned i=0;
+		for (const auto& target:m_rtts.m_bound_render_targets)
+		{
+			if (!target.second) continue;
+			const auto view=CD3DX12_CPU_DESCRIPTOR_HANDLE(handle,static_cast<INT>(i++),m_descriptor_stride_rtv);
+			if (clear.color_mask_full)
+				get_current_resource_storage().command_list->ClearRenderTargetView(view,clear_color.data(),1,&scissor);
+			else
+			{
+				static unsigned trace=0;
+				if (trace++<8) rsx_log.notice("D3D12 masked color clear: mask=0x%x",clear.color_mask);
+				if (!m_masked_clear_cache) m_masked_clear_cache=std::make_shared<d3d12::masked_clear_cache>();
+				const auto desc=target.second->GetDesc();
+				const UINT mask=(clear.color_mask & 0x10 ? D3D12_COLOR_WRITE_ENABLE_RED : 0) |
+					(clear.color_mask & 0x20 ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0) |
+					(clear.color_mask & 0x40 ? D3D12_COLOR_WRITE_ENABLE_BLUE : 0) |
+					(clear.color_mask & 0x80 ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0);
+				d3d12::record_masked_clear(*m_masked_clear_cache,m_device.Get(),get_current_resource_storage().command_list.Get(),
+					view,get_color_surface_format(m_ctx->register_state->surface_color()),desc.SampleDesc.Count,
+					static_cast<UINT>(desc.Width),desc.Height,scissor,mask,clear_color);
+			}
+		}
 	}
 
 	std::chrono::time_point<steady_clock> end_duration = steady_clock::now();
@@ -185,34 +219,58 @@ void D3D12GSRender::prepare_render_targets(ID3D12GraphicsCommandList *copycmdlis
 {
 	apply_surface_invalidations();
 	// Exit early if there is no rtt changes
-	if (!m_graphics_state.test(rsx::pipeline_state::rtt_config_dirty))
+	if (!m_targets_dirty && !m_ctx->graphics_state.test(rsx::pipeline_state::rtt_config_dirty))
 		return;
-	m_graphics_state.clear(rsx::pipeline_state::rtt_config_dirty);
+	m_targets_dirty = false;
+	m_ctx->graphics_state.clear(rsx::pipeline_state::rtt_config_dirty);
 
 	std::array<float, 4> clear_color =
 	{
-		rsx::method_registers.clear_color_r() / 255.f,
-		rsx::method_registers.clear_color_g() / 255.f,
-		rsx::method_registers.clear_color_b() / 255.f,
-		rsx::method_registers.clear_color_a() / 255.f,
+		m_ctx->register_state->clear_color_r() / 255.f,
+		m_ctx->register_state->clear_color_g() / 255.f,
+		m_ctx->register_state->clear_color_b() / 255.f,
+		m_ctx->register_state->clear_color_a() / 255.f,
 	};
 
-	rsx::framebuffer_layout layout;
-	get_framebuffer_layout(rsx::framebuffer_creation_context::context_draw, layout);
-	if (!m_graphics_state.test(rsx::pipeline_state::rtt_config_valid))
+	const auto layout = m_ctx->fb.layout;
+	if (!m_ctx->graphics_state.test(rsx::pipeline_state::rtt_config_valid))
 		return;
 	if (layout.raster_type != rsx::surface_raster_type::linear)
 		fmt::throw_exception("D3D12 surface coherence requires a linear guest raster layout");
 
-	// Conservative alias policy: commit old surfaces before changing the
-	// framebuffer layout, then restore replacements from coherent guest RAM.
-	// This avoids unordered old/new GPU aliases overwriting one another.
-	while (!m_watched_surfaces.empty())
+	// A framebuffer switch is not a CPU write. Keep compatible GPU-owned
+	// surfaces resident; only conflicting aliases must be committed to RAM.
+	const UINT samples = rsx::d3d12_sample_count(layout.aa_mode);
+	const u64 rows = u64(layout.height) * (samples > 1 ? samples / 2 : 1);
+	u64 resident_bytes = 0;
+	for (const auto& [key, record] : m_watched_surfaces)
+		resident_bytes += u64(record.pitch) * record.resource->GetDesc().Height *
+			(record.resource->GetDesc().SampleDesc.Count > 1 ? record.resource->GetDesc().SampleDesc.Count / 2 : 1);
+	const bool trim = resident_bytes > 256ull * 1024 * 1024 || m_watched_surfaces.size() > 64;
+	std::vector<u32> retire;
+	for (const auto& [key, record] : m_watched_surfaces)
 	{
-		const auto address = m_watched_surfaces.begin()->second.address;
-		synchronize_surface_memory(address, 1, true);
+		const auto desc = record.resource->GetDesc();
+		const u64 old_size = u64(record.pitch) * desc.Height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
+		bool conflict = false, reused = false;
+		const auto consider = [&](u32 address, u32 pitch, bool depth)
+		{
+			if (!address || u64(record.address) >= u64(address) + u64(pitch) * rows || u64(address) >= u64(record.address) + old_size) return;
+			const bool compatible = address == record.address && record.is_depth == depth && record.pitch == pitch &&
+				desc.Width == layout.width && desc.Height == layout.height && desc.SampleDesc.Count == samples &&
+				(depth ? record.depth == layout.depth_format : record.color == layout.color_format);
+			reused |= compatible;
+			conflict |= !compatible;
+		};
+		for (auto slot : rsx::utility::get_d3d12_rtt_indexes(layout.target)) consider(layout.color_addresses[slot], layout.actual_color_pitch[slot], false);
+		consider(layout.zeta_address, layout.actual_zeta_pitch, true);
+		if (conflict || (trim && !reused)) retire.push_back(record.address);
 	}
-	m_graphics_state.clear(rsx::pipeline_state::rtt_config_dirty);
+	for (u32 address : retire) synchronize_surface_memory(address, 1, true);
+	std::vector<u64> preserved;
+	for (const auto& [key, record] : m_watched_surfaces) preserved.push_back(key);
+	m_targets_dirty = false;
+	m_ctx->graphics_state.clear(rsx::pipeline_state::rtt_config_dirty);
 	switch (layout.aa_mode)
 	{
 	case rsx::surface_antialiasing::center_1_sample: m_active_sample_pattern = d3d12::sample_pattern::center; break;
@@ -232,12 +290,13 @@ void D3D12GSRender::prepare_render_targets(ID3D12GraphicsCommandList *copycmdlis
 	// Commit the exact layout used for the new resources before coherence,
 	// watch/readback and layout notification consume the cached member.
 	m_framebuffer_layout = layout;
-	on_framebuffer_layout_updated();
+	m_targets_bound = true;
 	watch_bound_surfaces(false);
-	restore_bound_surfaces();
+	restore_bound_surfaces(preserved);
+    get_current_resource_storage().pending_gpu_work = true;
 
 	// write descriptors
-	DXGI_FORMAT dxgi_format = get_color_surface_format(rsx::method_registers.surface_color());
+	DXGI_FORMAT dxgi_format = get_color_surface_format(m_ctx->register_state->surface_color());
 	D3D12_RENDER_TARGET_VIEW_DESC rtt_view_desc = {};
 	rtt_view_desc.ViewDimension = rsx::d3d12_sample_count(layout.aa_mode) > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
 	rtt_view_desc.Format = dxgi_format;
@@ -245,7 +304,7 @@ void D3D12GSRender::prepare_render_targets(ID3D12GraphicsCommandList *copycmdlis
 	m_rtts.current_rtts_handle = CD3DX12_CPU_DESCRIPTOR_HANDLE(get_current_resource_storage().render_targets_descriptors_heap->GetCPUDescriptorHandleForHeapStart())
 		.Offset((INT)get_current_resource_storage().render_targets_descriptors_heap_index * m_descriptor_stride_rtv);
 	size_t rtt_index = 0;
-	for (u8 i : get_rtt_indexes(rsx::method_registers.surface_color_target()))
+	for (u8 i : get_rtt_indexes(m_ctx->register_state->surface_color_target()))
 	{
 		if (std::get<1>(m_rtts.m_bound_render_targets[i]) == nullptr)
 			continue;
@@ -261,15 +320,16 @@ void D3D12GSRender::prepare_render_targets(ID3D12GraphicsCommandList *copycmdlis
 		.Offset((INT)get_current_resource_storage().depth_stencil_descriptor_heap_index * m_descriptor_stride_dsv);
 	get_current_resource_storage().depth_stencil_descriptor_heap_index += 1;
 	D3D12_DEPTH_STENCIL_VIEW_DESC depth_stencil_view_desc = {};
-	depth_stencil_view_desc.Format = get_depth_stencil_surface_format(rsx::method_registers.surface_depth_fmt());
+	depth_stencil_view_desc.Format = get_depth_stencil_surface_format(m_ctx->register_state->surface_depth_fmt());
 	depth_stencil_view_desc.ViewDimension = rsx::d3d12_sample_count(layout.aa_mode) > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
 	m_device->CreateDepthStencilView(std::get<1>(m_rtts.m_bound_depth_stencil), &depth_stencil_view_desc, m_rtts.current_ds_handle);
 }
 
-void D3D12GSRender::restore_bound_surfaces()
+void D3D12GSRender::restore_bound_surfaces(std::span<const u64> preserved)
 {
 	for (const auto& [key, record] : m_watched_surfaces)
 	{
+		if (std::find(preserved.begin(), preserved.end(), key) != preserved.end()) continue;
 		const auto desc = record.resource->GetDesc();
 		const u32 sx = desc.SampleDesc.Count > 1 ? 2 : 1;
 		const u32 sy = desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1;
@@ -366,6 +426,66 @@ namespace
     }
 }
 
+void D3D12GSRender::dump_diagnostic_targets()
+{
+    const char* root=std::getenv("RPCS3_XBOX_TEST_ROOT");
+    if (!root || !*root) return;
+    const std::string cube_request=std::string(root)+"/dump_cubes";
+    auto& cubes=d3d12::diagnostic_cube_capture();
+    if (!fs::is_file(cube_request))
+    {
+        cubes.active=false;cubes.images.clear();
+    }
+    else if (!cubes.active) cubes.active=true;
+    else if (!cubes.images.empty())
+    {
+        const std::string cube_folder=std::string(root)+fmt::format("/cubes-%llu/",GetTickCount64());
+        fs::create_path(cube_folder);
+        fs::file metadata(cube_folder+"surfaces.csv",fs::rewrite);
+        metadata.write(std::string("id,address,depth,bound,source_format,plane_format,width,height,row_bytes,samples,file,shader,unit,face,mapping\n"));
+        u32 serial=0;
+        for (const auto& image:cubes.images)
+        {
+            const auto desc=image.resource->GetDesc();
+            for (u32 face=0;face<6;++face)
+            {
+                const auto plane=download(image.resource.Get(),m_device.Get(),m_command_queue.Get(),get_current_resource_storage(),D3D12_RESOURCE_STATE_GENERIC_READ,face*desc.MipLevels,m_active_sample_pattern);
+                const auto file=fmt::format("surface-%u.bin",serial);
+                fs::file output(cube_folder+file,fs::rewrite);output.write(plane.bytes.data(),plane.bytes.size());
+                metadata.write(fmt::format("%u,0,0,0,%u,%u,%u,%u,%llu,1,%s,%u,%u,%u,%u\n",serial++,u32(desc.Format),u32(plane.format),plane.width,plane.height,u64(plane.row_bytes),file,image.shader,image.unit,face,image.mapping));
+            }
+        }
+        fs::remove_file(cube_request);cubes.active=false;cubes.images.clear();
+        rsx_log.notice("D3D12 diagnostic cubemaps: %u faces, %s",serial,cube_folder);
+    }
+    const std::string request=std::string(root)+"/dump_targets";
+    if (!fs::is_file(request)) return;
+    fs::remove_file(request);
+    const std::string folder=std::string(root)+fmt::format("/targets-%llu/",GetTickCount64());
+    fs::create_path(folder);
+    fs::file manifest(folder+"surfaces.csv",fs::rewrite);
+    manifest.write(std::string("id,address,depth,bound,source_format,plane_format,width,height,row_bytes,samples,file\n"));
+    u32 index=0;
+    u64 bytes=0;
+    for (const auto& [key,record]:m_watched_surfaces)
+    {
+        if (index>=128 || bytes>=256ull*1024*1024) break;
+        const auto desc=record.resource->GetDesc();
+        bool bound=m_rtts.m_bound_depth_stencil.second==record.resource.Get();
+        for (const auto& target:m_rtts.m_bound_render_targets) bound|=target.second==record.resource.Get();
+        const auto state=bound?(record.is_depth?D3D12_RESOURCE_STATE_DEPTH_WRITE:D3D12_RESOURCE_STATE_RENDER_TARGET):D3D12_RESOURCE_STATE_GENERIC_READ;
+        const auto plane=download(record.resource.Get(),m_device.Get(),m_command_queue.Get(),get_current_resource_storage(),state,0,m_active_sample_pattern);
+        const std::string file=fmt::format("surface-%u.bin",index);
+        fs::file output(folder+file,fs::rewrite);
+        output.write(plane.bytes.data(),plane.bytes.size());
+        manifest.write(fmt::format("%u,%u,%u,%u,%u,%u,%u,%u,%llu,%u,%s\n",index,record.address,
+            record.is_depth,bound,u32(desc.Format),u32(plane.format),plane.width,plane.height,
+            u64(plane.row_bytes),desc.SampleDesc.Count,file));
+        bytes+=plane.bytes.size(); ++index;
+    }
+    rsx_log.notice("D3D12 diagnostic targets: %u surfaces, %llu bytes, %s",index,bytes,folder);
+}
+
 std::vector<std::byte> rsx::download_color_surface(ID3D12Resource* surface, surface_color_format format,
     ID3D12Device* device, ID3D12CommandQueue* queue, d3d12_data_heap&, resource_storage& storage, D3D12_RESOURCE_STATES state, d3d12::sample_pattern pattern)
 {
@@ -457,7 +577,7 @@ void D3D12GSRender::copy_render_target_to_dma_location()
             const UINT rows = desc.Height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
             invalidate_address(address);
             write_pitched(address, colors[i], colors[i].size() / rows,
-                rsx::method_registers.surface_pitch(::narrow<u32>(i)), rows);
+                m_ctx->register_state->surface_pitch(::narrow<u32>(i)), rows);
         }
     }
     if (g_cfg.video.write_depth_buffer && m_rtts.m_bound_depth_stencil.second)
@@ -470,22 +590,22 @@ void D3D12GSRender::copy_render_target_to_dma_location()
             for (usz i = 0; i < data[1].size(); ++i) data[0][i * 4 + 3] = data[1][i];
         invalidate_address(address);
         write_pitched(address, data[0], data[0].size() / rows,
-            rsx::method_registers.surface_z_pitch(), rows);
+            m_ctx->register_state->surface_z_pitch(), rows);
     }
 }
 
 
 std::array<std::vector<std::byte>, 4> D3D12GSRender::copy_render_targets_to_memory()
 {
-	int clip_w = rsx::method_registers.surface_clip_width();
-	int clip_h = rsx::method_registers.surface_clip_height();
-	return m_rtts.get_render_targets_data(rsx::method_registers.surface_color(), clip_w, clip_h, m_device.Get(), m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), D3D12_RESOURCE_STATE_RENDER_TARGET, m_active_sample_pattern);
+	int clip_w = m_ctx->register_state->surface_clip_width();
+	int clip_h = m_ctx->register_state->surface_clip_height();
+	return m_rtts.get_render_targets_data(m_ctx->register_state->surface_color(), clip_w, clip_h, m_device.Get(), m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), D3D12_RESOURCE_STATE_RENDER_TARGET, m_active_sample_pattern);
 }
 
 std::array<std::vector<std::byte>, 2> D3D12GSRender::copy_depth_stencil_buffer_to_memory()
 {
-	int clip_w = rsx::method_registers.surface_clip_width();
-	int clip_h = rsx::method_registers.surface_clip_height();
-	return m_rtts.get_depth_stencil_data(rsx::method_registers.surface_depth_fmt(), clip_w, clip_h, m_device.Get(), m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), D3D12_RESOURCE_STATE_DEPTH_WRITE, m_active_sample_pattern);
+	int clip_w = m_ctx->register_state->surface_clip_width();
+	int clip_h = m_ctx->register_state->surface_clip_height();
+	return m_rtts.get_depth_stencil_data(m_ctx->register_state->surface_depth_fmt(), clip_w, clip_h, m_device.Get(), m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), D3D12_RESOURCE_STATE_DEPTH_WRITE, m_active_sample_pattern);
 }
 #endif
