@@ -15,9 +15,18 @@ namespace rsx
 		{
 			if (audio_path.empty()) return;
 
-			// Embedded hosts may not provide a decoder for optional title audio.
-			m_video_source = g_emu_callbacks.make_video_source ? g_emu_callbacks.make_video_source() : nullptr;
-			if (!m_video_source) return;
+			// Frontends without a media player (headless, UWP) return nullptr: skip the music instead of failing
+			if (g_emu_callbacks.make_video_source)
+			{
+				m_video_source = g_emu_callbacks.make_video_source();
+			}
+
+			if (!m_video_source)
+			{
+				rsx_log.notice("audio_player: no media player available, not playing '%s'", audio_path);
+				return;
+			}
+
 			m_video_source->set_audio_path(audio_path, audio_in_archive);
 
 			if (audio_in_archive)
