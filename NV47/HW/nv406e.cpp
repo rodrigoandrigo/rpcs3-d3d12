@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "util/uwp_idle_wait.h"
 #include "nv406e.h"
 #include "nv47_sync.hpp"
 
@@ -6,6 +7,13 @@
 #include "Emu/system_config.h"
 
 #include "context_accessors.define.h"
+
+#ifdef RPCS3_UWP
+namespace rsx
+{
+	extern u32 g_uwp_rsx_idle_sleep_us; // RSXFIFO.cpp
+}
+#endif
 
 namespace rsx
 {
@@ -17,27 +25,33 @@ namespace rsx
 
 			// Write ref+get (get will be written again with the same value at command end)
 			auto& dma = *vm::_ptr<RsxDmaControl>(RSX(ctx)->dma_address);
-			dma.get.release(RSX(ctx)->fifo_ctrl->get_pos());
+			//dma.get.store(RSX(ctx)->fifo_ctrl->get_pos() + 4);
 			dma.ref.store(arg);
 		}
 
 		void semaphore_acquire(context* ctx, u32 /*reg*/, u32 arg)
 		{
 			RSX(ctx)->sync_point_request.release(true);
-			const u32 addr = get_address(REGS(ctx)->semaphore_offset_406e(), REGS(ctx)->semaphore_context_dma_406e());
+			const u32 addr = get_address(ctx, REGS(ctx)->semaphore_offset_406e(), REGS(ctx)->semaphore_context_dma_406e());
 
 			// Syncronization point, may be associated with memory changes without actually changing addresses
-			RSX(ctx)->m_graphics_state |= rsx::pipeline_state::fragment_program_needs_rehash;
+			ctx->graphics_state |= rsx::pipeline_state::fragment_program_needs_rehash;
+
+			// Ensure atomic seq-cst memory ordering for FIFO GET update
+			atomic_fence_seq_cst();
 
 			const auto& sema = vm::_ref<RsxSemaphore>(addr);
 			const auto& atomic_sema = vm::_ref<atomic_t<RsxSemaphore>>(addr);
 
+			RSX(ctx)->last_sema_cmd = RSX(ctx)->fifo_ctrl->get_pos() - 4;
+			RSX(ctx)->last_sema_addr = addr;
+
 			if (sema == arg)
 			{
 				// Flip semaphore doesnt need wake-up delay
-				if (addr != RSX(ctx)->label_addr + 0x10)
+				if (addr != ctx->fw.label_addr + 0x10)
 				{
-					RSX(ctx)->flush_fifo();
+					//RSX(ctx)->flush_fifo();
 					RSX(ctx)->fifo_wake_delay(2);
 				}
 
@@ -45,7 +59,16 @@ namespace rsx
 			}
 			else
 			{
-				RSX(ctx)->flush_fifo();
+				//RSX(ctx)->flush_fifo();
+			}
+
+			// vsh's own FIFO (set up right after sys_rsx_device_map) waits on a semaphore in the
+			// device area (0x60000030) that lv1 initializes on real hardware and nothing in RPCS3
+			// ever writes. It always hit the 1 s driver timeout, stalling the XMB boot; don't wait.
+			if (const u32 dev = RSX(ctx)->device_addr; dev && addr >= dev && addr < dev + 0x100000)
+			{
+				rsx_log.warning("nv406e::semaphore_acquire on device semaphore 0x%X skipped (value=0x%x, expected=0x%x)", addr, u32{sema}, arg);
+				return;
 			}
 
 			u64 start = get_system_time();
@@ -57,6 +80,12 @@ namespace rsx
 				{
 					RSX(ctx)->state += cpu_flag::again;
 					return;
+				}
+
+				if (ctx->fw.free_requested)
+				{
+					// lv2 waits for the context to be freed, which only happens once this method returns
+					break;
 				}
 
 				if (const auto tdr = static_cast<u64>(g_cfg.video.driver_recovery_timeout))
@@ -88,7 +117,20 @@ namespace rsx
 					continue;
 				}
 
-				RSX(ctx)->on_semaphore_acquire_wait();
+				RSX(ctx)->renderer()->on_semaphore_acquire_wait();
+
+#ifdef RPCS3_UWP
+				// After 1 ms, sleep between checks like the empty-FIFO wait does (RSXFIFO.cpp) instead of
+				// spinning: RSX kept a whole core busy here while the game it waits for needed it. Hitch frames
+				// spent 30%+ in this wait in GTA V (110 of 160 sampled), Wolverine (690 of 930), PS Home and
+				// Portal 2; Wolverine's menu showed RSX 98% busy while idle 91%. LocalState/rsx_idle_sleep.
+				if (g_uwp_rsx_idle_sleep_us && get_system_time() - start >= 1000)
+				{
+					if (!utils::uwp_idle_wait(g_uwp_rsx_idle_sleep_us))
+						thread_ctrl::wait_for(g_uwp_rsx_idle_sleep_us, false);
+					continue;
+				}
+#endif
 
 				// Wait until the value changes or until 100us pass.
 				utils::spin_on_cacheline_once(atomic_sema, sema, 100);
@@ -118,10 +160,10 @@ namespace rsx
 				RSX(ctx)->sync_point_request.release(true);
 			}
 
-			const u32 addr = get_address(offset, ctxt);
+			const u32 addr = get_address(ctx, offset, ctxt);
 
 			// TODO: Check if possible to write on reservations
-			if (RSX(ctx)->label_addr >> 28 != addr >> 28)
+			if (ctx->fw.label_addr >> 28 != addr >> 28)
 			{
 				rsx_log.error("NV406E semaphore unexpected address. Please report to the developers. (offset=0x%x, addr=0x%x)", offset, addr);
 				RSX(ctx)->recover_fifo();
