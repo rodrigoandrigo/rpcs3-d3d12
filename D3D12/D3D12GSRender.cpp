@@ -1,6 +1,8 @@
 #ifdef _MSC_VER
 #include "stdafx.h"
 #include "stdafx_d3d12.h"
+#include "D3D12DisplayTransfer.h"
+#include "D3D12Readback.h"
 #include "D3D12GSRender.h"
 #include "D3D12MSAA.h"
 #include "util/vm.hpp"
@@ -1319,7 +1321,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     if (postprocess.color_space != d3d12::output_color_space::srgb && postprocess.transfer == d3d12::source_transfer::linear)
     {
         auto pass = d3d12::run_hdr_pass(m_device.Get(), commands, source, D3D12_RESOURCE_STATE_GENERIC_READ,
-            width, height, postprocess, m_hdr_pipelines, ram_source ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1,2,3,0) : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+            width, height, postprocess, m_hdr_pipelines, d3d12::display_component_mapping(ram_source));
         output = pass->image;storage.temporary_passes.push_back(std::move(pass));
     }
     else
@@ -1328,7 +1330,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
         {
             auto* input = source;
             auto input_state = D3D12_RESOURCE_STATE_GENERIC_READ;
-            UINT mapping = ram_source ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1,2,3,0) : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            UINT mapping = d3d12::display_component_mapping(ram_source);
             for (;;)
             {
                 const auto desc = input->GetDesc();
@@ -1360,8 +1362,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
             srv.Format = source->GetDesc().Format;
             srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             srv.Texture2D.MipLevels = 1;
-            srv.Shader4ComponentMapping = ram_source ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 2, 3, 0)
-                : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Shader4ComponentMapping = d3d12::display_component_mapping(ram_source);
             m_device->CreateShaderResourceView(source, &srv,
                 CD3DX12_CPU_DESCRIPTOR_HANDLE(m_output_scaling_pass.texture_descriptor_heap->GetCPUDescriptorHandleForHeapStart()).Offset(m_frame_index, m_descriptor_stride_srv_cbv_uav));
             D3D12_SAMPLER_DESC sampler{};
@@ -1424,6 +1425,36 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET)));
     CHECK_HRESULT(commands->Close());
     storage.execute(m_command_queue.Get(),m_temporal_insertion?&*m_temporal_insertion:nullptr);
+    // Script-only same-frame comparison. Copy after submitting the producer so
+    // source and display output represent the identical guest frame.
+    if (const char* root=std::getenv("RPCS3_XBOX_TEST_ROOT"))
+    {
+        const std::string request=std::string(root)+"/dump_presentation";
+        if (fs::is_file(request))
+        {
+            fs::remove_file(request);
+            const std::string folder=std::string(root)+fmt::format("/presentation-%llu/",GetTickCount64());
+            fs::create_path(folder);
+            fs::file metadata(folder+"surfaces.csv",fs::rewrite);
+            metadata.write(std::string("id,address,depth,bound,source_format,plane_format,width,height,row_bytes,samples,file\n"));
+            u32 id=0;
+            for (auto* image:{source,output.Get()})
+            {
+                ComPtr<ID3D12CommandAllocator> allocator;
+                ComPtr<ID3D12GraphicsCommandList> copy;
+                CHECK_HRESULT(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&allocator)));
+                CHECK_HRESULT(m_device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,allocator.Get(),nullptr,IID_PPV_ARGS(&copy)));
+                const auto state=id==1?D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:
+                    image==original_source&&bound?D3D12_RESOURCE_STATE_RENDER_TARGET:D3D12_RESOURCE_STATE_GENERIC_READ;
+                const auto plane=d3d12::download_plane(m_device.Get(),m_command_queue.Get(),copy.Get(),image,state,0);
+                const auto file=fmt::format("surface-%u.bin",id);
+                fs::file data(folder+file,fs::rewrite);data.write(plane.bytes.data(),plane.bytes.size());
+                metadata.write(fmt::format("%u,0,0,0,%u,%u,%u,%u,%llu,1,%s\n",id++,u32(image->GetDesc().Format),u32(plane.format),plane.width,plane.height,u64(plane.row_bytes),file));
+            }
+            rsx_log.notice("D3D12 same-frame presentation comparison: %s",folder);
+        }
+    }
+
     m_temporal_insertion.reset();
     if(m_pending_jitter_patch){m_pending_jitter_patch->submitted();m_pending_jitter_patch.reset();}
     if(m_pending_taa)

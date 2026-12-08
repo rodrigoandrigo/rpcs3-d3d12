@@ -1595,3 +1595,24 @@ six distinct-mip sampler cases). Negative controls `--unpatched-packing`,
 These component passes do not establish visual parity. Ground Zeroes menu and
 mission captures still require comparison with the supplied references; do not
 classify a nonblack frame as corrected lighting or as a performance pass.
+
+## Opaque host display transfer (2026-12-08)
+
+Display RGB and guest alpha serve different purposes. Ground Zeroes' approved
+BGRA targets contain the complete scene but use low alpha as guest ROP/scratch
+data. Passing that channel to a PNG or host compositor made the scene transparent
+while preserving parts of the HUD. `display_component_mapping` now forces one
+only for the presentation copy's alpha; it does not rewrite guest resources,
+change RGB/gamma, or depend on a game ID. Both GPU publication and CPU readback
+receive that opaque snapshot. Bilinear output, staged high-quality scaling and
+HDR input mapping share the rule; internal postprocessing keeps its own alpha
+contract.
+
+Six GPU regression cases cover zero, 8/255 and full guest alpha, with canonical
+render-target RGB and guest ARGB byte layouts. `--unpatched-display` fails the
+zero-alpha case. The script-only `dump_presentation` request records source and
+output after the same producer submission, avoiding comparisons between
+animation frames. `scripts/diagnostics/compare_presentation.py` requires exact
+RGB equality and output alpha=255 for same-size SDR frames; its unit tests reject
+transparent output and a one-bit RGB difference. Menu/gameplay evidence belongs
+in the run report, not inferred from a nonblack-frame check.
