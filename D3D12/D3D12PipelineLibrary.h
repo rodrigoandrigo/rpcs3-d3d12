@@ -37,9 +37,10 @@ namespace d3d12
 	{
 		// Bind to the device and the renderer's shared root signature. The
 		// serialized root-signature bytes participate in the PSO key so changed
-		// signatures never load stale pipelines.
+		// signatures never load stale pipelines. Disabled initialization leaves the
+		// module closed, without device queries, disk cache IO or workers.
 		void init(ID3D12Device* device, ID3D12RootSignature* root_signature,
-			const void* serialized_root_signature, usz size);
+			const void* serialized_root_signature, usz size, bool enabled = true, bool single_cache = false);
 
 		// Create or load a pipeline. desc->pRootSignature must be the registered
 		// root signature; otherwise this degrades to a plain creation.

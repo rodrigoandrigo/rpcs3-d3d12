@@ -1,4 +1,5 @@
 #pragma once
+#include "D3D12ResourceStates.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -88,7 +89,7 @@ inline readback_plane download_plane(ID3D12Device* device, ID3D12CommandQueue* q
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition = {source, subresource, state, D3D12_RESOURCE_STATE_COPY_SOURCE};
-    commands->ResourceBarrier(1, &barrier);
+    d3d12::barriers::record(commands,1, &barrier);
     D3D12_TEXTURE_COPY_LOCATION destination{};
     destination.pResource = staging.Get();
     destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -99,7 +100,7 @@ inline readback_plane download_plane(ID3D12Device* device, ID3D12CommandQueue* q
     origin.SubresourceIndex = subresource;
     commands->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
     std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    commands->ResourceBarrier(1, &barrier);
+    d3d12::barriers::record(commands,1, &barrier);
     readback_check(commands->Close());
     ID3D12CommandList* list = commands;
     if(submit)submit(commands);else queue->ExecuteCommandLists(1, &list);

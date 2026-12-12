@@ -1,4 +1,5 @@
 #pragma once
+#include "D3D12ResourceStates.h"
 #include "D3D12Readback.h"
 #include "D3D12SamplePositions.h"
 #include <d3dcompiler.h>
@@ -26,13 +27,13 @@ inline Microsoft::WRL::ComPtr<ID3D12Resource> resolve_color(ID3D12Device* device
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition = {source, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
-    commands->ResourceBarrier(1, &barrier);
+    d3d12::barriers::record(commands,1, &barrier);
     commands->ResolveSubresource(output.Get(), 0, source, 0, desc.Format);
     std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    commands->ResourceBarrier(1, &barrier);
+    d3d12::barriers::record(commands,1, &barrier);
     barrier.Transition = {output.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
         D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_GENERIC_READ};
-    commands->ResourceBarrier(1, &barrier);
+    d3d12::barriers::record(commands,1, &barrier);
     return output;
 }
 // Retain every descriptor and PSO until the command-list fence completes.
@@ -183,7 +184,7 @@ inline std::shared_ptr<expanded_samples> expand_samples(ID3D12Device* device,
     barrier.Transition = {source, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
     // Depth transitions must use the pattern under which depth was written.
     set_sample_positions(device, commands, pattern);
-    commands->ResourceBarrier(1, &barrier);
+    d3d12::barriers::record(commands,1, &barrier);
     set_sample_positions(device, commands, sample_pattern::center);
     ID3D12DescriptorHeap* descriptors = result->srv.Get();
     commands->SetDescriptorHeaps(1, &descriptors);
@@ -199,10 +200,10 @@ inline std::shared_ptr<expanded_samples> expand_samples(ID3D12Device* device,
     commands->DrawInstanced(3, 1, 0, 0);
     set_sample_positions(device, commands, pattern);
     std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    commands->ResourceBarrier(1, &barrier);
+    d3d12::barriers::record(commands,1, &barrier);
     barrier.Transition = {result->image.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
         D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_GENERIC_READ};
-    commands->ResourceBarrier(1, &barrier);
+    d3d12::barriers::record(commands,1, &barrier);
     return result;
 }
 }

@@ -7,6 +7,7 @@
 #include "D3D12Formats.h"
 #include "D3D12ShaderCache.h"
 #include "D3D12MRT.h"
+#include "Emu/RSX/Overlays/overlay_compile_notification.h"
 #include "Utilities/File.h"
 #include "../rsx_methods.h"
 #include "../Utils/rsx_utils.h"
@@ -41,6 +42,8 @@ void Shader::Compile(const std::string &code, SHADER_TYPE st)
 		&loaded_from_disk, false, true);
 	if (hr == E_PENDING)
 	{
+        if (auto* owner=rsx::get_current_renderer(); owner && g_cfg.misc.show_shader_compilation_hint && owner->overlay_manager())
+            rsx::overlays::show_shader_compile_notification();
 		pending_compile = d3d12::shader_cache::compiler().submit(code, "main", profile, compile_flags, 0,
 			vertex ? "VertexProgram.hlsl" : "FragmentProgram.hlsl");
 		if (!pending_compile)
@@ -384,7 +387,10 @@ void D3D12GSRender::load_program()
 	}
 	else if (m_ctx->register_state->surface_depth_fmt() == rsx::surface_depth_format::z16)
 		prop.DepthStencil.StencilEnable = FALSE;
+    const auto previous_pipelines=d3d12::runtime::operations[1].started.load();
 	auto [pipeline, vertex_shader, fragment_shader] = m_pso_cache.get_graphics_pipeline(nullptr, m_ctx->program.vertex_program, m_ctx->program.fragment_program, prop, false, false, m_device.Get(), m_shared_root_signature.Get());
+    if (g_cfg.misc.show_shader_compilation_hint && m_ctx->rsxthr->overlay_manager() && d3d12::runtime::operations[1].started.load()!=previous_pipelines)
+        rsx::overlays::show_shader_compile_notification();
 	ensure(pipeline && vertex_shader && fragment_shader);
 	m_current_pipeline_properties = prop;
 	m_current_vertex_shader = vertex_shader;

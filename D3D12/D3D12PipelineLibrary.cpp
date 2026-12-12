@@ -3,6 +3,7 @@
 #include "stdafx_d3d12.h"
 #include "D3D12PipelineLibrary.h"
 #include "D3D12ShaderCache.h"
+#include "util/sysinfo.hpp"
 #include "Utilities/File.h"
 #include <util/logs.hpp>
 #include <windows.h>
@@ -49,6 +50,8 @@ namespace d3d12::pso
 			// The driver pipeline library (null where unavailable).
 			ComPtr<ID3D12PipelineLibrary> library;
 			bool library_open = false;
+            bool single_cache = false;
+            ID3D12RootSignature* single_root = nullptr;
 
 			// The CreatePipelineLibrary blob: the ps3recomp backend keeps it alive
 			// for the library's lifetime because the driver reads from it lazily.
@@ -597,11 +600,25 @@ namespace d3d12::pso
 	}
 
 	void init(ID3D12Device* device, ID3D12RootSignature* root_signature,
-		const void* serialized_root_signature, usz size)
+		const void* serialized_root_signature, usz size, bool enabled, bool single_cache)
 	{
 		auto& s = m();
 		if (s.device)
 			shutdown(); // re-initialization (another renderer boot in this process)
+
+        const bool xbox=utils::get_cpu_brand().find("Xbox")!=std::string::npos;
+        single_cache=runtime::allow_driver_cache(xbox,single_cache);
+        enabled=runtime::allow_driver_cache(xbox,enabled);
+        if(xbox)rsx_log.notice("D3D12 Xbox compatibility: opaque driver PSO caches disabled; shader/LLVM caches retained");
+        s.single_cache=single_cache;s.single_root=single_cache?root_signature:nullptr;
+        if(single_cache)s.root_hash=fnv64(serialized_root_signature,size);
+        // Some Xbox UWP drivers lose the device even on an empty library
+        // creation. Honor the host setting before touching the device/cache.
+        if (!enabled)
+        {
+            rsx_log.notice("D3D12 native pipeline library: disabled; using direct pipeline creation");
+            return;
+        }
 
 		// shutdown()'s teardown flags are session-scoped: undo them so the
 		// next session queues manifest records and starts a prebuild again.
@@ -710,9 +727,67 @@ namespace d3d12::pso
 			static_cast<u32>(s.lib_blob.size() >> 10), cnt, cnt - s.lib_have);
 	}
 
+    // Independent single-PSO blobs. This never creates ID3D12PipelineLibrary.
+    // Capability-gated, bounded and checksummed before opaque bytes reach the driver.
+    HRESULT create_direct(ID3D12Device* device,const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,ComPtr<ID3D12PipelineState>& out)
+    {
+        auto& s=m();
+        D3D12_FEATURE_DATA_SHADER_CACHE support{};
+        const bool eligible=s.single_cache&&desc->pRootSignature==s.single_root&&!desc->CachedPSO.CachedBlobSizeInBytes&&
+            !desc->StreamOutput.NumEntries&&SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_CACHE,&support,sizeof(support)))&&
+            (support.SupportFlags&D3D12_SHADER_CACHE_SUPPORT_SINGLE_PSO);
+        if(s.single_cache&&desc->pRootSignature==s.single_root)runtime::pso_cache_support=eligible?1:0;
+        if(!eligible)return device->CreateGraphicsPipelineState(desc,IID_PPV_ARGS(out.GetAddressOf()));
+        const auto luid=device->GetAdapterLuid();
+        const auto key=desc_key(desc);
+        const auto folder=shader_cache::cache_dir()+"single_pso/";
+        const auto path=folder+fmt::format("%08x%08x-%016llx.bin",u32(luid.HighPart),luid.LowPart,key);
+        struct header {u64 magic,size,checksum;};
+        constexpr u64 magic=0x31534f5053504352ull;
+        std::vector<u8> bytes;
+        if(fs::file f{path,fs::read};f&&f.size()>=sizeof(header)&&f.size()<=64ull*1024*1024)
+        {
+            header h{};
+            if(f.read(&h,sizeof(h))==sizeof(h)&&h.magic==magic&&h.size==f.size()-sizeof(h))
+            {
+                bytes.resize(h.size);
+                if(f.read(bytes.data(),bytes.size())!=bytes.size()||fnv64(bytes.data(),bytes.size())!=h.checksum)bytes.clear();
+            }
+        }
+        auto cached=*desc;
+        if(!bytes.empty())
+        {
+            cached.CachedPSO={bytes.data(),bytes.size()};
+            const auto hr=device->CreateGraphicsPipelineState(&cached,IID_PPV_ARGS(out.GetAddressOf()));
+            if(SUCCEEDED(hr)){++runtime::pso_hits;return hr;}
+            out.Reset();
+            const auto removed=device->GetDeviceRemovedReason();
+            if(FAILED(removed))return hr; // Never retry work on a removed device.
+            fs::remove_file(path);
+        }
+        ++runtime::pso_misses;
+        const auto hr=device->CreateGraphicsPipelineState(desc,IID_PPV_ARGS(out.GetAddressOf()));
+        if(SUCCEEDED(hr)&&out)
+        {
+            ComPtr<ID3DBlob> blob;
+            if(SUCCEEDED(out->GetCachedBlob(blob.GetAddressOf()))&&blob&&blob->GetBufferSize()&&blob->GetBufferSize()<64ull*1024*1024-sizeof(header))
+            {
+                header h{magic,blob->GetBufferSize(),fnv64(blob->GetBufferPointer(),blob->GetBufferSize())};
+                const auto temp=path+fmt::format(".%u.%u.tmp",GetCurrentProcessId(),GetCurrentThreadId());
+                if(fs::create_path(folder))
+                {
+                    if(fs::file f{temp,fs::rewrite};f&&f.write(&h,sizeof(h))==sizeof(h)&&f.write(blob->GetBufferPointer(),h.size)==h.size)
+                    {f.close();if(!fs::rename(temp,path,true))fs::remove_file(temp);}
+                }
+            }
+        }
+        return hr;
+    }
+
 	HRESULT create_cached(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
 		ComPtr<ID3D12PipelineState>& out)
 	{
+        runtime::operation compiling(runtime::stage::pipeline);
 		auto& s = m();
 		out = nullptr;
 		ensure(device && desc);
@@ -721,7 +796,7 @@ namespace d3d12::pso
 		// (the overlay pass, tests) are not library-managed: plain path.
 		if (!s.open() || !desc->pRootSignature || desc->pRootSignature != s.root_signature.Get())
 		{
-			HRESULT hr = device->CreateGraphicsPipelineState(desc, IID_PPV_ARGS(out.GetAddressOf()));
+			HRESULT hr = create_direct(device, desc, out);
 			if (SUCCEEDED(hr))
 				s.lib_compiles++;
 			return hr;
@@ -831,6 +906,7 @@ namespace d3d12::pso
 		s.library_open = false;
 		s.root_signature = nullptr;
 		s.device = nullptr;
+        s.single_cache=false;s.single_root=nullptr;
 	}
 }
 #endif

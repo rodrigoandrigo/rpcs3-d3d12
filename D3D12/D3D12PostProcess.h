@@ -1,4 +1,5 @@
 #pragma once
+#include "D3D12ResourceStates.h"
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -35,7 +36,7 @@ inline void spatial_check(HRESULT hr)
 inline void spatial_transition(ID3D12GraphicsCommandList* commands,ID3D12Resource* resource,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to)
 {
     if(from==to)return;D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition={resource,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};commands->ResourceBarrier(1,&b);
+    b.Transition={resource,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};d3d12::barriers::record(commands,1,&b);
 }
 // Standalone native pass: caller retains this owner to its producer fence and
 // restores graphics state afterward. Input state is restored before return.
