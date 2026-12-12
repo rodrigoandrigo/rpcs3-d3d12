@@ -1,9 +1,13 @@
 #ifdef _MSC_VER
 #include "stdafx.h"
+#include "D3D12ResourceStates.h"
 #include "stdafx_d3d12.h"
 #include "D3D12DisplayTransfer.h"
+#include "D3D12RuntimeStatus.h"
+extern atomic_t<bool> g_user_asked_for_screenshot;
 #include "D3D12Readback.h"
 #include "D3D12GSRender.h"
+#include "Emu/RSX/Overlays/Shaders/shader_loading_dialog_native.h"
 #include "D3D12MSAA.h"
 #include "util/vm.hpp"
 #include "Emu/Memory/vm_locking.h"
@@ -29,12 +33,14 @@
 #include "D3D12PipelineLibrary.h"
 #include "D3D12ShaderCache.h"
 #include "D3D12DRED.h"
+#include "D3D12Failure.h"
 #include "D3D12MotionShader.h"
 #include "D3D12MotionPipeline.h"
 #include "D3D12TemporalAA.h"
 #include "D3D12TemporalJitter.h"
 
 #include "../rsx_methods.h"
+#include "../Core/RSXUwpOptions.h"
 
 PFN_D3D12_CREATE_DEVICE wrapD3D12CreateDevice;
 PFN_D3D12_GET_DEBUG_INTERFACE wrapD3D12GetDebugInterface;
@@ -43,6 +49,7 @@ PFN_D3D11ON12_CREATE_DEVICE wrapD3D11On12CreateDevice;
 pD3DCompile wrapD3DCompile;
 
 ID3D12Device* g_d3d12_device = nullptr;
+
 
 #define VERTEX_BUFFERS_SLOT 0
 #define FRAGMENT_CONSTANT_BUFFERS_SLOT 1
@@ -216,8 +223,12 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 		if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(debug.GetAddressOf())))) debug->EnableDebugLayer();
 		else rsx_log.warning("D3D12 debug layer is unavailable");
 	}
+	d3d12::diagnostics::reset();
+	d3d12::diagnostics::setup(nullptr); // DRED settings must precede device creation.
 	std::tie(m_device, m_command_queue) = d3d12::create_uwp_device();
+	d3d12::diagnostics::bind_device(m_device.Get());
 	g_d3d12_device = m_device.Get();
+    d3d12::runtime::begin_session();
     ComPtr<IDXGIFactory4> profile_factory;
     ComPtr<IDXGIAdapter1> profile_adapter;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(profile_factory.GetAddressOf()))) &&
@@ -247,10 +258,10 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 
 	ComPtr<ID3DBlob> root_signature_blob = get_shared_root_signature_blob();
 
-	m_device->CreateRootSignature(0,
+	CHECK_HRESULT(m_device->CreateRootSignature(0,
 		root_signature_blob->GetBufferPointer(),
 		root_signature_blob->GetBufferSize(),
-		IID_PPV_ARGS(m_shared_root_signature.GetAddressOf()));
+		IID_PPV_ARGS(m_shared_root_signature.GetAddressOf())));
 
 	// Transplanted ps3recomp subsystems, bound right after the root signature
 	// they all key against (rsx_d3d12_backend's pso_lib_init takes the same
@@ -259,10 +270,15 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 	//  - background read-ahead of the FXC disk cache written by compile_cached,
 	//  - DRED auto-breadcrumb/page-fault diagnostics (gated by debug output).
 	d3d12::pso::init(m_device.Get(), m_shared_root_signature.Get(),
-		root_signature_blob->GetBufferPointer(), root_signature_blob->GetBufferSize());
+		root_signature_blob->GetBufferPointer(), root_signature_blob->GetBufferSize(),
+#ifdef RPCS3_UWP
+        g_uwp_pso_library, g_uwp_single_pso_cache
+#else
+        true, false
+#endif
+    );
 	d3d12::shader_cache::warm_readahead();
-	d3d12::diagnostics::reset();
-	d3d12::diagnostics::setup(m_device.Get());
+
 
 	m_per_frame_storage[0].init(m_device.Get());
     m_per_frame_storage[0].submission_epoch=&m_submission_epoch;
@@ -306,6 +322,7 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 
 D3D12GSRender::~D3D12GSRender()
 {
+    d3d12::diagnostics::unbind_device(m_device.Get());
     try {d3d12::finish_uwp_frames(m_device.Get(), m_command_queue.Get());} catch (...) {}
 	if (!m_device)
 	{
@@ -337,6 +354,38 @@ D3D12GSRender::~D3D12GSRender()
 
 void D3D12GSRender::on_init()
 {
+    if (m_ctx->rsxthr->overlay_manager())
+    {
+        auto [total,done]=d3d12::shader_cache::warm_progress();
+        if (total)
+        {
+            rsx::shader_loading_dialog_native dialog(m_ctx->rsxthr);
+            dialog.create(rsx::shader_loading_message,rsx::shader_loading_title);
+            dialog.set_limit(0,total);dialog.set_limit(1,total);
+            do
+            {
+                dialog.update_msg(0,rsx::shader_loading_progress(0,done,total));
+                dialog.set_value(0,done);
+                dialog.update_msg(1,rsx::shader_loading_progress(1,0,total));
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                std::tie(total,done)=d3d12::shader_cache::warm_progress();
+            } while (done<total && !Emu.IsStopped());
+            dialog.close();
+        }
+    }
+    if (const char* test_root=std::getenv("RPCS3_XBOX_TEST_ROOT"); test_root && m_ctx->rsxthr->overlay_manager() && fs::is_file(std::string(test_root)+"/native-overlays"))
+    {
+        rsx::shader_loading_dialog_native dialog(m_ctx->rsxthr);
+        dialog.create(rsx::shader_loading_message,rsx::shader_loading_title);
+        dialog.set_limit(0,100);dialog.set_limit(1,100);
+        for (u32 n : {0u,50u,100u})
+        {
+            dialog.update_msg(0,rsx::shader_loading_progress(0,100,100));dialog.set_value(0,100);
+            dialog.update_msg(1,rsx::shader_loading_progress(1,n,100));dialog.set_value(1,n);
+            d3d12::ui::checkpoint(*m_native_ui,*m_ctx->rsxthr,std::string(test_root)+fmt::format("/overlay-loading-%u.png",n));
+        }
+        dialog.close();
+    }
     const bool qos = m_performance_policy.enable();
     rsx_log.notice("D3D12 process performance policy: high_qos=%u honor_timer_resolution=%u", qos, m_performance_policy.honors_timer_resolution());
     const char* capture = std::getenv("RPCS3_D3D12_SCENE_CAPTURE");
@@ -368,10 +417,10 @@ bool D3D12GSRender::release_GCM_label(u32, u32, u32)
 	// Complete GPU work before the common processor writes the guest label.
 	copy_render_target_to_dma_location();
 	auto& storage = get_current_resource_storage();
-	CHECK_HRESULT(storage.command_list->Close());
+	storage.close("guest_label");
 	storage.execute(m_command_queue.Get());
 	wait_for_command_queue(m_device.Get(), m_command_queue.Get());
-	storage.set_new_command_list();
+	storage.set_new_command_list(true);
 	return false;
 }
 
@@ -387,7 +436,7 @@ void D3D12GSRender::on_semaphore_acquire_wait()
         if (++empty_waits % 4096 == 1) rsx_log.notice("D3D12 avoided empty semaphore submissions: %llu", empty_waits);
         return;
     }
-	CHECK_HRESULT(storage.command_list->Close());
+	storage.close("semaphore_wait");
 	storage.execute(m_command_queue.Get());
 	storage.set_new_command_list();
 }
@@ -442,10 +491,11 @@ void D3D12GSRender::reclaim_batch_capacity()
 	if (m_buffer_data.batch_bytes() < 64ull * 1024 * 1024 &&
 		storage.retired_descriptor_heaps.size() < 4 &&
 		storage.recorded_objects.bytes() < 512ull * 1024 * 1024 &&
+        storage.retired_command_lists.size() < 64 &&
 		storage.render_targets_descriptors_heap_index + 8 <= 10000 &&
 		storage.depth_stencil_descriptor_heap_index + 2 <= 10000)
 		return;
-	CHECK_HRESULT(storage.command_list->Close());
+	storage.close("capacity_reclaim");
 	storage.execute(m_command_queue.Get());
 	wait_for_command_queue(m_device.Get(), m_command_queue.Get());
 	storage.reset();
@@ -462,6 +512,9 @@ void D3D12GSRender::reclaim_batch_capacity()
 
 void D3D12GSRender::emit_draw()
 {
+    d3d12::runtime::operation drawing(d3d12::runtime::stage::draw);
+    CHECK_HRESULT(m_device->GetDeviceRemovedReason());
+    d3d12::runtime::last_operation="prepare_render_targets";
 	// Recorded objects own pending GPU uses independently of cache membership.
 	m_texture_cache.trim_to_budget();
 	reclaim_batch_capacity();
@@ -470,6 +523,7 @@ void D3D12GSRender::emit_draw()
 	prepare_render_targets(get_current_resource_storage().command_list.Get());
 	if (!m_ctx->graphics_state.test(rsx::pipeline_state::rtt_config_valid)) return;
 
+    d3d12::runtime::last_operation="load_program";
 	std::chrono::time_point<steady_clock> program_load_start = steady_clock::now();
 	load_program();
 	std::chrono::time_point<steady_clock> program_load_end = steady_clock::now();
@@ -523,6 +577,20 @@ void D3D12GSRender::emit_draw()
 	const auto vertex_upload_end = steady_clock::now();
 	m_timers.vertex_upload_duration += std::chrono::duration_cast<std::chrono::microseconds>(vertex_upload_end - vertex_upload_start).count();
 	if (!vertex_count) return;
+    // Script-only reproduction of a synchronous surface readback between the
+    // early index upload and the draw. The final binding must survive this reset.
+    static const std::string probe_path=[] {const char* root=std::getenv("RPCS3_XBOX_TEST_ROOT");return root?std::string(root)+"/recording-reset-probe":std::string();}();
+    static bool reset_probe=!probe_path.empty()&&fs::is_file(probe_path);
+    if(indexed_draw&&reset_probe)
+    {
+        reset_probe=false;fs::remove_file(probe_path);
+        auto& recording=get_current_resource_storage();recording.close("scripted_upload_flush");
+        recording.execute(m_command_queue.Get());wait_for_command_queue(m_device.Get(),m_command_queue.Get());
+        recording.set_new_command_list(true);
+        d3d12::set_sample_positions(m_device.Get(),recording.command_list.Get(),m_active_sample_pattern);
+        rsx_log.success("RECORDING_UPLOAD_RESET_PROBE: list reset after index upload; final draw must restore bindings");
+    }
+
 
 	UINT vertex_buffer_count = static_cast<UINT>(vertex_buffer_views.size());
 	if (m_scene_capture.active() && m_scene_start_time == 0)
@@ -533,9 +601,8 @@ void D3D12GSRender::emit_draw()
 	m_scene_capture.begin_draw();
 	m_pending_motion_constants.reset();
     m_pending_jitter_bank={};
-	if (texture_count) upload_textures(get_current_resource_storage().command_list.Get(), texture_count);
-	if (m_ctx->program.vp_metadata.referenced_textures_mask)
-		upload_vertex_textures(get_current_resource_storage().command_list.Get());
+	upload_textures(get_current_resource_storage().command_list.Get(), 16);
+	upload_vertex_textures(get_current_resource_storage().command_list.Get());
 	m_timers.texture_upload_duration += std::chrono::duration_cast<std::chrono::microseconds>(steady_clock::now() - vertex_upload_end).count();
 
     capture_temporal_boundary(indexed_draw);
@@ -544,12 +611,18 @@ void D3D12GSRender::emit_draw()
 	m_timers.vertex_index_duration += std::chrono::duration_cast<std::chrono::microseconds>(vertex_index_duration_end - vertex_index_duration_start).count();
 
 
+    const auto fragment_constant_view=upload_fragment_shader_constants();
+    upload_and_bind_scale_offset_matrix(currentDescriptorIndex+vertex_buffer_views.size());
+    upload_and_bind_vertex_shader_constants(currentDescriptorIndex+1+vertex_buffer_views.size());
 	// Switching descriptor heaps invalidates root tables. Switch before binding
 	// any tables, and never overwrite descriptors still referenced by the GPU.
 	auto& storage = get_current_resource_storage();
 	ID3D12DescriptorHeap* draw_heaps[] = {storage.descriptors_heap.Get(),
 		storage.sampler_descriptor_heap[storage.sampler_descriptors_heap_index].Get()};
 	storage.command_list->SetDescriptorHeaps(2, draw_heaps);
+    auto bind_table=[&](u32 slot,D3D12_GPU_DESCRIPTOR_HANDLE handle)
+    {storage.trace.root(slot,handle.ptr);storage.command_list->SetGraphicsRootDescriptorTable(slot,handle);};
+    storage.trace.root_signature();
 	get_current_resource_storage().command_list->SetGraphicsRootSignature(m_shared_root_signature.Get());
 	get_current_resource_storage().command_list->OMSetStencilRef(m_ctx->register_state->stencil_func_ref());
 
@@ -563,17 +636,18 @@ void D3D12GSRender::emit_draw()
 				.Offset((INT)currentDescriptorIndex + offset++, m_descriptor_stride_srv_cbv_uav));
 	}
 	// Bind vertex buffer
-	get_current_resource_storage().command_list->SetGraphicsRootDescriptorTable(VERTEX_BUFFERS_SLOT,
+	bind_table(VERTEX_BUFFERS_SLOT,
 		CD3DX12_GPU_DESCRIPTOR_HANDLE(get_current_resource_storage().descriptors_heap->GetGPUDescriptorHandleForHeapStart())
 		.Offset((INT)currentDescriptorIndex, m_descriptor_stride_srv_cbv_uav)
 		);
 
 	// Constants
-	const D3D12_CONSTANT_BUFFER_VIEW_DESC &fragment_constant_view = upload_fragment_shader_constants();
+
+	storage.trace.root(FRAGMENT_CONSTANT_BUFFERS_SLOT,fragment_constant_view.BufferLocation);
 	get_current_resource_storage().command_list->SetGraphicsRootConstantBufferView(FRAGMENT_CONSTANT_BUFFERS_SLOT, fragment_constant_view.BufferLocation);
 
-	upload_and_bind_scale_offset_matrix(currentDescriptorIndex + vertex_buffer_count);
-	get_current_resource_storage().command_list->SetGraphicsRootDescriptorTable(SCALE_OFFSET_SLOT,
+
+	bind_table(SCALE_OFFSET_SLOT,
 		CD3DX12_GPU_DESCRIPTOR_HANDLE(get_current_resource_storage().descriptors_heap->GetGPUDescriptorHandleForHeapStart())
 		.Offset((INT)currentDescriptorIndex + vertex_buffer_count, m_descriptor_stride_srv_cbv_uav)
 		);
@@ -582,8 +656,8 @@ void D3D12GSRender::emit_draw()
 	// descriptor alone does not restore D3D12 root bindings.
 	{
 		m_current_transform_constants_buffer_descriptor_id = (u32)currentDescriptorIndex + 1 + vertex_buffer_count;
-		upload_and_bind_vertex_shader_constants(currentDescriptorIndex + 1 + vertex_buffer_count);
-		get_current_resource_storage().command_list->SetGraphicsRootDescriptorTable(VERTEX_CONSTANT_BUFFERS_SLOT,
+
+		bind_table(VERTEX_CONSTANT_BUFFERS_SLOT,
 			CD3DX12_GPU_DESCRIPTOR_HANDLE(get_current_resource_storage().descriptors_heap->GetGPUDescriptorHandleForHeapStart())
 			.Offset(m_current_transform_constants_buffer_descriptor_id, m_descriptor_stride_srv_cbv_uav)
 			);
@@ -609,28 +683,27 @@ void D3D12GSRender::emit_draw()
 	std::chrono::time_point<steady_clock> texture_duration_start = steady_clock::now();
 
 	get_current_resource_storage().descriptors_heap_index += 2 + vertex_buffer_count;
-	if (texture_count > 0)
-	{
+	{ // All 16 entries declared by the shared root signature are initialized.
 
-		m_device->CopyDescriptorsSimple(static_cast<UINT>(texture_count),
+		m_device->CopyDescriptorsSimple(16,
 			CD3DX12_CPU_DESCRIPTOR_HANDLE(get_current_resource_storage().descriptors_heap->GetCPUDescriptorHandleForHeapStart())
 				.Offset((UINT)get_current_resource_storage().descriptors_heap_index, m_descriptor_stride_srv_cbv_uav),
 			CD3DX12_CPU_DESCRIPTOR_HANDLE(m_current_texture_descriptors->GetCPUDescriptorHandleForHeapStart()),
 			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
 			);
 
-		m_device->CopyDescriptorsSimple(static_cast<UINT>(texture_count),
+		m_device->CopyDescriptorsSimple(16,
 			CD3DX12_CPU_DESCRIPTOR_HANDLE(get_current_resource_storage().sampler_descriptor_heap[get_current_resource_storage().sampler_descriptors_heap_index]->GetCPUDescriptorHandleForHeapStart())
 				.Offset((UINT)get_current_resource_storage().current_sampler_index, m_descriptor_stride_samplers),
 			CD3DX12_CPU_DESCRIPTOR_HANDLE(m_current_sampler_descriptors->GetCPUDescriptorHandleForHeapStart()),
 			D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
 			);
 
-		get_current_resource_storage().command_list->SetGraphicsRootDescriptorTable(TEXTURES_SLOT,
+		bind_table(TEXTURES_SLOT,
 			CD3DX12_GPU_DESCRIPTOR_HANDLE(get_current_resource_storage().descriptors_heap->GetGPUDescriptorHandleForHeapStart())
 			.Offset((INT)get_current_resource_storage().descriptors_heap_index, m_descriptor_stride_srv_cbv_uav)
 			);
-		get_current_resource_storage().command_list->SetGraphicsRootDescriptorTable(SAMPLERS_SLOT,
+		bind_table(SAMPLERS_SLOT,
 			CD3DX12_GPU_DESCRIPTOR_HANDLE(get_current_resource_storage().sampler_descriptor_heap[get_current_resource_storage().sampler_descriptors_heap_index]->GetGPUDescriptorHandleForHeapStart())
 			.Offset((INT)get_current_resource_storage().current_sampler_index, m_descriptor_stride_samplers)
 			);
@@ -639,8 +712,7 @@ void D3D12GSRender::emit_draw()
 		get_current_resource_storage().descriptors_heap_index += 16;
 	}
 
-	if (m_ctx->program.vp_metadata.referenced_textures_mask)
-	{
+	{ // Bind all four vertex slots, including legal null descriptors.
 		auto& storage = get_current_resource_storage();
 		m_device->CopyDescriptorsSimple(4,
 			CD3DX12_CPU_DESCRIPTOR_HANDLE(storage.descriptors_heap->GetCPUDescriptorHandleForHeapStart(),
@@ -650,10 +722,10 @@ void D3D12GSRender::emit_draw()
 			CD3DX12_CPU_DESCRIPTOR_HANDLE(storage.sampler_descriptor_heap[storage.sampler_descriptors_heap_index]->GetCPUDescriptorHandleForHeapStart(),
 				static_cast<INT>(storage.current_sampler_index), m_descriptor_stride_samplers),
 			m_current_vertex_sampler_descriptors->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-		storage.command_list->SetGraphicsRootDescriptorTable(VERTEX_TEXTURES_SLOT,
+		bind_table(VERTEX_TEXTURES_SLOT,
 			CD3DX12_GPU_DESCRIPTOR_HANDLE(storage.descriptors_heap->GetGPUDescriptorHandleForHeapStart(),
 				static_cast<INT>(storage.descriptors_heap_index), m_descriptor_stride_srv_cbv_uav));
-		storage.command_list->SetGraphicsRootDescriptorTable(VERTEX_SAMPLERS_SLOT,
+		bind_table(VERTEX_SAMPLERS_SLOT,
 			CD3DX12_GPU_DESCRIPTOR_HANDLE(storage.sampler_descriptor_heap[storage.sampler_descriptors_heap_index]->GetGPUDescriptorHandleForHeapStart(),
 				static_cast<INT>(storage.current_sampler_index), m_descriptor_stride_samplers));
 		storage.descriptors_heap_index += 4;
@@ -662,6 +734,11 @@ void D3D12GSRender::emit_draw()
 
 	std::chrono::time_point<steady_clock> texture_duration_end = steady_clock::now();
 	m_timers.texture_duration += std::chrono::duration_cast<std::chrono::microseconds>(texture_duration_end - texture_duration_start).count();
+    for(unsigned slot=0;slot<4;++slot)if(auto* target=m_rtts.m_bound_render_targets[slot].second)
+    {const auto desc=target->GetDesc();storage.trace.note("RenderTarget",slot,static_cast<unsigned>(desc.Format),desc.Width,desc.Height);}
+    if(auto* depth=m_rtts.m_bound_depth_stencil.second)
+    {const auto desc=depth->GetDesc();storage.trace.note("DepthTarget",static_cast<unsigned>(desc.Format),desc.Width,desc.Height,desc.SampleDesc.Count);}
+    storage.trace.note("OMSetRenderTargets",m_rtts.m_bound_render_targets_config.second,m_rtts.current_rtts_handle.ptr,m_rtts.m_bound_depth_stencil.second?m_rtts.current_ds_handle.ptr:0);
 	set_rtt_and_ds(get_current_resource_storage().command_list.Get());
 
 	int clip_w = m_ctx->register_state->surface_clip_width();
@@ -680,6 +757,7 @@ void D3D12GSRender::emit_draw()
 
 	const auto& clip = m_ctx->draw_state.scissor;
 	const D3D12_RECT scissor{clip.x1, clip.y1, clip.x2, clip.y2};
+    storage.trace.note("RSSetScissorRects",scissor.left,scissor.top,scissor.right,scissor.bottom);
 	get_current_resource_storage().command_list->RSSetScissorRects(1, &scissor);
 	if (g_cfg.video.debug_output)
 	{
@@ -690,6 +768,12 @@ void D3D12GSRender::emit_draw()
 	}
 
 	get_current_resource_storage().command_list->IASetPrimitiveTopology(m_draw_topology);
+    if(indexed_draw)
+    {
+        storage.trace.index(m_current_index_view.BufferLocation,m_current_index_view.SizeInBytes);
+        storage.command_list->IASetIndexBuffer(&m_current_index_view);
+    }
+
 
     if (m_scene_capture.active())
     {
@@ -754,6 +838,8 @@ void D3D12GSRender::emit_draw()
         }
     }
 
+    storage.trace.note("DrawPipeline",m_current_vertex_shader->id,m_current_fragment_shader->id,static_cast<unsigned>(m_draw_topology),vertex_count);
+    storage.trace.draw(indexed_draw,static_cast<unsigned>(vertex_count),static_cast<unsigned>(storage.descriptors_heap_index),static_cast<unsigned>(storage.current_sampler_index));
 	get_current_resource_storage().pending_gpu_work = true;
 	if (indexed_draw)
 	{
@@ -774,7 +860,7 @@ void D3D12GSRender::emit_draw()
 
 	if (g_cfg.video.debug_output)
 	{
-		CHECK_HRESULT(get_current_resource_storage().command_list->Close());
+		get_current_resource_storage().close("debug_draw");
 		get_current_resource_storage().execute(m_command_queue.Get());
 		get_current_resource_storage().set_new_command_list();
 	}
@@ -1233,6 +1319,22 @@ void D3D12GSRender::finish_scene_capture(ID3D12Resource* display, u32 width, u32
 
 bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
 {
+    // The UWP host redraws its own menu over the last delivered frame. Native
+    // overlay refreshes may interrupt guest command recording, including inside
+    // a render pass. They must never close/submit or rotate guest command storage.
+    if (!info.emu_flip)
+    {
+        ++d3d12::runtime::native_ui_refreshes;
+        if (m_frame) d3d12::ui::refresh(*m_native_ui, *m_ctx->rsxthr, *m_frame);
+        return false;
+    }
+
+    if (Emu.IsPaused())
+    {
+        ++d3d12::runtime::paused_present_skips;
+        if (m_frame) d3d12::ui::refresh(*m_native_ui, *m_ctx->rsxthr, *m_frame);
+        return false; // Retain guest commands until resume; host keeps the completed image.
+    }
     if (info.skip_frame)
     {
         if(m_scene_start_time>0||get_current_resource_storage().segments.pending())m_temporal_prefix_tainted=true;
@@ -1297,7 +1399,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
         const D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{offset, {DXGI_FORMAT_R8G8B8A8_UNORM, display.width, display.height, 1, ::narrow<UINT>(pitch)}};
         commands->CopyTextureRegion(d3d12::address_of(CD3DX12_TEXTURE_COPY_LOCATION(storage.ram_framebuffer.Get(), 0)),
             0, 0, 0, d3d12::address_of(CD3DX12_TEXTURE_COPY_LOCATION(m_buffer_data.get_heap(), footprint)), nullptr);
-        commands->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(storage.ram_framebuffer.Get(),
+        d3d12::barriers::record(commands,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(storage.ram_framebuffer.Get(),
             D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)));
         source = storage.ram_framebuffer.Get();
         ram_source = true;
@@ -1305,7 +1407,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     if (!source) { return false; }
     auto* original_source = source;
     if (bound)
-        commands->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(source,
+        d3d12::barriers::record(commands,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(source,
             D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_GENERIC_READ)));
     ComPtr<ID3D12Resource> output;
     if (source->GetDesc().SampleDesc.Count > 1)
@@ -1315,8 +1417,8 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
         storage.dirty_textures.push_back(std::move(resolved));
     }
     const auto postprocess = d3d12::presentation().postprocess();
-    const UINT width = postprocess.width ? postprocess.width : static_cast<UINT>(display.width);
-    const UINT height = postprocess.height ? postprocess.height : static_cast<UINT>(display.height);
+    const UINT width = d3d12::display_extent(postprocess.width, m_frame ? static_cast<UINT>(std::max(0,m_frame->client_width())) : 0, static_cast<UINT>(display.width));
+    const UINT height = d3d12::display_extent(postprocess.height, m_frame ? static_cast<UINT>(std::max(0,m_frame->client_height())) : 0, static_cast<UINT>(display.height));
     ensure(width && height);
     if (postprocess.color_space != d3d12::output_color_space::srgb && postprocess.transfer == d3d12::source_transfer::linear)
     {
@@ -1389,7 +1491,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
             commands->IASetVertexBuffers(0, 1, &vertices);
             commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             commands->DrawInstanced(4, 1, 0, 0);
-            commands->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(output.Get(),
+            d3d12::barriers::record(commands,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(output.Get(),
                 D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)));
         }
         if (postprocess.fxaa)
@@ -1421,10 +1523,15 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
         }
     }
     if (bound)
-        commands->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(original_source,
+        d3d12::barriers::record(commands,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(original_source,
             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET)));
-    CHECK_HRESULT(commands->Close());
-    storage.execute(m_command_queue.Get(),m_temporal_insertion?&*m_temporal_insertion:nullptr);
+    d3d12::runtime::command_frame=m_frame_index;
+    d3d12::runtime::command_descriptors=storage.descriptors_heap_index;
+    d3d12::runtime::command_samplers=storage.current_sampler_index;
+    d3d12::runtime::command_segments=static_cast<unsigned>(storage.segments.pending());
+    d3d12::runtime::attempted_width=width;d3d12::runtime::attempted_height=height;
+    storage.close("guest_present");
+    {d3d12::runtime::operation submitting(d3d12::runtime::stage::submit);storage.execute(m_command_queue.Get(),m_temporal_insertion?&*m_temporal_insertion:nullptr);}
     // Script-only same-frame comparison. Copy after submitting the producer so
     // source and display output represent the identical guest frame.
     if (const char* root=std::getenv("RPCS3_XBOX_TEST_ROOT"))
@@ -1474,6 +1581,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     m_temporal_prefix_tainted=false;
     storage.dirty_textures.push_back(output); // retain through producer GPU completion
     d3d12::presentation().publish(output.Get(), postprocess.color_space, postprocess.white_nits);
+    d3d12::runtime::published(display.width,display.height,width,height);
     CHECK_HRESULT(m_command_queue->Signal(storage.frame_finished_fence.Get(), storage.fence_value));
     CHECK_HRESULT(storage.frame_finished_fence->SetEventOnCompletion(storage.fence_value++, storage.frame_finished_handle));
     storage.in_use = true;
@@ -1502,9 +1610,14 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     const auto profile_readback_start = steady_clock::now();
     if (m_frame && m_frame->can_consume_frame())
     {
-        d3d12::enqueue_uwp_frame(m_device.Get(), m_command_queue.Get(), output.Get(), [host=m_frame](d3d12::cpu_frame&& frame)
+        d3d12::enqueue_uwp_frame(m_device.Get(), m_command_queue.Get(), output.Get(), [host=m_frame, ui=m_native_ui, snapshot=d3d12::ui::capture(*m_native_ui, *m_ctx->rsxthr, output->GetDesc().Width, output->GetDesc().Height)](d3d12::cpu_frame&& frame)
         {
-            if (host->can_consume_frame()) host->present_frame(std::move(frame.pixels), frame.width*4, frame.width, frame.height, true);
+            if (host->can_consume_frame())
+            {
+                if (g_user_asked_for_screenshot.exchange(false))
+                    host->take_screenshot(std::vector<u8>(frame.pixels),frame.width,frame.height,true);
+                d3d12::ui::deliver(*ui, snapshot, std::move(frame), *host);
+            }
         });
     }
     if (profile_frames % 120 == 0) rsx_log.notice("D3D12 readback CPU us: %lld", std::chrono::duration_cast<std::chrono::microseconds>(steady_clock::now()-profile_readback_start).count());

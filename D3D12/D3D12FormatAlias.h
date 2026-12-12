@@ -1,4 +1,5 @@
 #pragma once
+#include "D3D12ResourceStates.h"
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -37,7 +38,7 @@ inline void alias_transition(ID3D12GraphicsCommandList* commands, ID3D12Resource
     if (before == after) return;
     D3D12_RESOURCE_BARRIER barrier{};barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition = {image, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
-    commands->ResourceBarrier(1, &barrier);
+    d3d12::barriers::record(commands,1, &barrier);
 }
 // Converts texels before sampling: filtering the packed bytes first is wrong.
 // D24 uses raw depth+stencil plane copies, without float depth requantization.

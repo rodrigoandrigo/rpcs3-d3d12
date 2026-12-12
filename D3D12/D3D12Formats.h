@@ -119,3 +119,6 @@ DXGI_FORMAT get_vertex_attribute_format(rsx::vertex_base_type type, u8 size);
  * Convert scissor register value to D3D12_RECT
  */
 D3D12_RECT get_scissor(u16 clip_origin_x, u16 clip_origin_y, u16 clip_w, u16 clip_h);
+
+// Base RGBA interpretation of the shared CPU uploader output.
+UINT get_portable_texture_mapping(u8 format);

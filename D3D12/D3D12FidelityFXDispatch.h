@@ -1,6 +1,7 @@
 // Dispatch parameters/resource contract adapted from ps3recomp rsxc_ffx.inc (MIT).
 // Copyright (c) 2026 Ned Heller / sp00nznet. See ps3recomp-LICENSE.txt.
 #pragma once
+#include "D3D12ResourceStates.h"
 #include "D3D12FidelityFX.h"
 #include "D3D12FidelityFXInputs.h"
 #include "D3D12FidelityFXPadding.h"
@@ -97,10 +98,10 @@ inline ffxReturnCode_t record_fidelityfx_dispatch(ID3D12GraphicsCommandList* com
     dd.frameTimeDelta=std::min(100.f,std::max(1.f,frame.settings.elapsed_ms));dd.preExposure=1;
     dd.reset=input.reset;dd.cameraNear=frame.camera.znear;dd.cameraFar=frame.camera.zfar>0?frame.camera.zfar:1e9f;
     dd.cameraFovAngleVertical=2*std::atan(float(sdk.height)/(frame.camera.fy*float(size.height)));dd.viewSpaceToMetersFactor=frame.settings.meters_per_unit;
-    frame.attempted=true;const auto result=frame.context->dispatch(dd);
+    frame.attempted=true;d3d12::barriers::forget(commands);const auto result=frame.context->dispatch(dd);d3d12::barriers::forget(commands);
     if(result==FFX_API_RETURN_OK)
     {
-        D3D12_RESOURCE_BARRIER barrier{};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;barrier.UAV.pResource=frame.output.Get();commands->ResourceBarrier(1,&barrier);frame.recorded=true;
+        D3D12_RESOURCE_BARRIER barrier{};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;barrier.UAV.pResource=frame.output.Get();d3d12::barriers::record(commands,1,&barrier);frame.recorded=true;
     }
     return result;
 }

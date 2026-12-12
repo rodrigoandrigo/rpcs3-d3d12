@@ -1,5 +1,6 @@
 #ifdef _MSC_VER
 #include "stdafx.h"
+#include "D3D12ResourceStates.h"
 #include "stdafx_d3d12.h"
 #include "D3D12MemoryHelpers.h"
 #include "util/vm.hpp"
@@ -160,6 +161,8 @@ void resource_storage::reserve_draw_descriptors(size_t resources, size_t sampler
 void resource_storage::reset()
 {
     segments.clear_completed();
+    retired_command_lists.clear();
+    submitted_command_list = false;
 	descriptors_heap_index = 0;
 	current_sampler_index = 0;
 	sampler_descriptors_heap_index = 0;
@@ -170,10 +173,39 @@ void resource_storage::reset()
 	set_new_command_list();
 }
 
-void resource_storage::set_new_command_list()
+void resource_storage::close(const char* context)
 {
-	CHECK_HRESULT(command_list->Reset(command_allocator.Get(), nullptr));
+    trace.note("Close",submissions,descriptors_heap_index,current_sampler_index,retired_command_lists.size());
+    d3d12::runtime::publish_command_trace(trace.json());
+    d3d12::runtime::publish_resource_trace(d3d12::barriers::json(command_list.Get()));
+    d3d12::runtime::close_context=context;
+    d3d12::runtime::command_descriptors=static_cast<unsigned>(descriptors_heap_index);
+    d3d12::runtime::command_samplers=static_cast<unsigned>(current_sampler_index);
+    d3d12::runtime::command_segments=static_cast<unsigned>(segments.pending());
+    d3d12::runtime::command_list_generation=submissions;
+    d3d12::runtime::command_retired_lists=static_cast<unsigned>(retired_command_lists.size());
+    d3d12::runtime::last_operation="command_list.Close";
+    const HRESULT result=command_list->Close();
+    if(FAILED(result))rsx_log.error("D3D12 Close failed: context=%s submissions=%llu resources=%llu samplers=%llu retired_lists=%llu pending=%u",context,submissions,descriptors_heap_index,current_sampler_index,retired_command_lists.size(),pending_gpu_work);
+    check_hresult(result,"command_list.Close");
+}
+
+void resource_storage::set_new_command_list(bool completed)
+{
+    if (completed) submitted_command_list=false;
+    if (submitted_command_list)
+    {
+        // A queued list must retain its identity until GPU completion. Some
+        // console drivers reject resetting/resubmitting the same live object.
+        ComPtr<ID3D12GraphicsCommandList> next;
+        CHECK_HRESULT(m_device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,command_allocator.Get(),nullptr,IID_PPV_ARGS(&next)));
+        retired_command_lists.push_back(std::move(command_list));
+        command_list=std::move(next);submitted_command_list=false;
+    }
+    else CHECK_HRESULT(command_list->Reset(command_allocator.Get(), nullptr));
 	pending_gpu_work = false;
+    d3d12::barriers::reset(command_list.Get());
+    trace.reset();
 
 	ID3D12DescriptorHeap *descriptors[] =
 	{
@@ -188,6 +220,7 @@ HRESULT resource_storage::split_command_list(std::uint64_t boundary)
     const auto hr=segments.split(m_device,command_allocator,command_list,boundary);
     if(hr==S_OK)
     {
+        trace.reset();
         ID3D12DescriptorHeap* heaps[]{descriptors_heap.Get(),sampler_descriptor_heap[sampler_descriptors_heap_index].Get()};
         command_list->SetDescriptorHeaps(2,heaps);
     }
@@ -199,7 +232,7 @@ void resource_storage::note_submission()
 }
 void resource_storage::execute(ID3D12CommandQueue* queue,const d3d12::command_segment* insertion,const d3d12::command_replacement* replacement)
 {
-    if(segments.submit(queue,command_list.Get(),insertion,replacement))note_submission();
+    if(segments.submit(queue,command_list.Get(),insertion,replacement)){note_submission();submitted_command_list=true;}
     pending_gpu_work = false;
 }
 void resource_storage::execute_pending(ID3D12CommandQueue* queue)

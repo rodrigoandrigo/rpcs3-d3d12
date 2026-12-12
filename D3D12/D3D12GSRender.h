@@ -1,6 +1,7 @@
 #pragma once
 
 #include "D3D12Utils.h"
+#include "D3D12NativeUI.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/System.h"
 #include "Emu/RSX/Core/RSXRenderBackend.h"
@@ -53,6 +54,7 @@ struct D3D12DLLManagement
 namespace d3d12 {struct masked_clear_cache;}
 class D3D12GSRender : public rsx::render_backend
 {
+    std::shared_ptr<d3d12::ui::session> m_native_ui = d3d12::ui::create();
 private:
 	/** D3D12 structures.
 	 * Note: they should be declared in reverse order of destruction

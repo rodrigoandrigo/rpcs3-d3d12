@@ -1,5 +1,6 @@
 #pragma once
 #include "D3D12CommandSegments.h"
+#include "D3D12CommandTrace.h"
 #include "D3D12Utils.h"
 #include "d3dx12.h"
 #include "D3D12GuestPages.h"
@@ -100,6 +101,10 @@ struct resource_storage
 	resource_storage(const resource_storage&) = delete;
 	resource_storage(resource_storage&&) = delete;
 
+	d3d12::command_trace trace;
+	bool submitted_command_list = false;
+    std::vector<ComPtr<ID3D12GraphicsCommandList>> retired_command_lists;
+    void close(const char* context);
 	bool pending_gpu_work = false; // Work since the last queue submission/reset.
 	bool in_use; // False until command list has been populated at least once
 	ComPtr<ID3D12Fence> frame_finished_fence;
@@ -152,7 +157,7 @@ struct resource_storage
 	void reserve_draw_descriptors(size_t resources, size_t samplers);
 	void reset();
 	void init(ID3D12Device *device);
-	void set_new_command_list();
+	void set_new_command_list(bool completed=false);
 	void wait_and_clean();
 	void release();
 };
