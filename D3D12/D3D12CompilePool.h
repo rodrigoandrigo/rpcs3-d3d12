@@ -1,5 +1,6 @@
 #pragma once
 #include <d3dcompiler.h>
+#include "D3D12RuntimeStatus.h"
 #include <wrl/client.h>
 #include <algorithm>
 #include <condition_variable>
@@ -95,6 +96,7 @@ private:
             auto value = current->completion;
             try
             {
+                runtime::operation compiling(runtime::stage::fxc);
                 value->hr = compile(current->source.data(), current->source.size(), current->name.empty() ? nullptr : current->name.c_str(),
                     nullptr, nullptr, current->entry.c_str(), current->profile.c_str(),
                     current->flags1, current->flags2, value->code.GetAddressOf(), value->errors.GetAddressOf());

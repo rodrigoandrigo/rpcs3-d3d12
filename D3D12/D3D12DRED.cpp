@@ -2,11 +2,14 @@
 #include "stdafx.h"
 #include "stdafx_d3d12.h"
 #include "D3D12DRED.h"
+#include "D3D12Failure.h"
 #include "Emu/system_config.h"
 #include <util/logs.hpp>
 #include <windows.h>
 #include <atomic>
 #include <cstring>
+#include <mutex>
+#include <d3d12sdklayers.h>
 
 extern PFN_D3D12_GET_DEBUG_INTERFACE wrapD3D12GetDebugInterface;
 
@@ -18,6 +21,8 @@ namespace d3d12
 		{
 			// One device removal is reported once; reset() clears it.
 			std::atomic<bool> s_reported{false};
+            std::mutex s_device_mutex;
+            Microsoft::WRL::ComPtr<ID3D12Device> s_device;
 
 			const char* removed_reason_text(HRESULT rr)
 			{
@@ -197,7 +202,9 @@ namespace d3d12
 			const HRESULT rr = device->GetDeviceRemovedReason();
 			if (rr == S_OK)
 				return;
-			s_reported = true;
+            if(s_reported.exchange(true))return;
+            runtime::native_removed_reason=static_cast<unsigned>(rr);
+            runtime::last_error=static_cast<unsigned>(rr);
 			rsx_log.always()("the D3D12 graphics device was lost (seen at %s): %s, 0x%08x. Nothing more can be drawn;"
 				" the game needs a restart.", where, removed_reason_text(rr), static_cast<u32>(rr));
 			report(device);
@@ -207,7 +214,7 @@ namespace d3d12
 		{
 			// The backend's knob was D3D12_DRED=1; here the same switch is
 			// g_cfg.video.debug_output.
-			return g_cfg.video.debug_output.get();
+            return true; // Breadcrumbs are useful even without the debug layer.
 		}
 
 		void mark(ID3D12GraphicsCommandList* command_list, const char* text)
@@ -239,7 +246,7 @@ namespace d3d12
 			// DRED enablement goes through the debug interface, as the backend does
 			// through its settings node; auto breadcrumbs + page fault.
 			ID3D12DeviceRemovedExtendedDataSettings* settings = nullptr;
-			if (FAILED(wrapD3D12GetDebugInterface(__uuidof(ID3D12DeviceRemovedExtendedDataSettings), reinterpret_cast<void**>(&settings))) || !settings)
+            if (FAILED(D3D12GetDebugInterface(__uuidof(ID3D12DeviceRemovedExtendedDataSettings), reinterpret_cast<void**>(&settings))) || !settings)
 				return;
 			settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
 			settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
@@ -250,6 +257,32 @@ namespace d3d12
 		{
 			s_reported = false;
 		}
+        void bind_device(ID3D12Device* device){std::lock_guard lock(s_device_mutex);s_device=device;runtime::native_probe=+[](const char* where){return static_cast<unsigned>(check_bound_device(where));};}
+        void unbind_device(ID3D12Device* device){std::lock_guard lock(s_device_mutex);if(s_device.Get()==device)s_device.Reset();}
+        HRESULT check_bound_device(const char* where)
+        {
+            Microsoft::WRL::ComPtr<ID3D12Device> device;
+            {std::lock_guard lock(s_device_mutex);device=s_device;}
+            if(!device)return S_OK;
+            const auto hr=device->GetDeviceRemovedReason();
+            if(FAILED(hr))check_device(device.Get(),where);
+            Microsoft::WRL::ComPtr<ID3D12InfoQueue> messages;
+            if(SUCCEEDED(device.As(&messages)))
+            {
+                const auto count=messages->GetNumStoredMessages();
+                for(UINT64 i=count>64?count-64:0;i<count;++i)
+                {
+                    SIZE_T size=0;messages->GetMessage(i,nullptr,&size);
+                    std::vector<std::byte> bytes(size);
+                    auto* message=reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+                    if(size&&SUCCEEDED(messages->GetMessage(i,message,&size)))
+                        rsx_log.error("D3D12 validation at %s [%u, severity %u]: %s",where,u32(message->ID),u32(message->Severity),message->pDescription);
+                }
+                if(!count)rsx_log.notice("D3D12 validation at %s: driver returned no validation messages",where);
+            }
+            else rsx_log.notice("D3D12 validation at %s: ID3D12InfoQueue unavailable",where);
+            return hr;
+        }
 	}
 }
 #endif

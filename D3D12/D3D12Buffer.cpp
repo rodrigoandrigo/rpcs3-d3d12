@@ -1,5 +1,6 @@
 #ifdef _MSC_VER
 #include "stdafx.h"
+#include "D3D12ResourceStates.h"
 #include "stdafx_d3d12.h"
 
 #include <variant>
@@ -241,7 +242,7 @@ D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* comma
     if (!count) return {indexed, 0, {}};
     const auto [persistent_bytes, volatile_bytes] = m_ctx->draw_processor.calculate_memory_requirements(layout, 0, vertex_count);
     const usz volatile_base = utils::align(persistent_bytes, 4u);
-    const usz total = utils::align(volatile_base + volatile_bytes, 4u);
+    const usz total = std::max<usz>(4,utils::align(volatile_base + volatile_bytes, 4u));
 	m_timers.buffer_upload_size += total;
     d3d12::reserve_buffer(m_device.Get(), m_vertex_buffer_data, total,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, [this](ComPtr<ID3D12Resource> old) {
@@ -267,11 +268,12 @@ D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* comma
     m_buffer_data.unmap(CD3DX12_RANGE(offset, offset + total));
     const auto before = CD3DX12_RESOURCE_BARRIER::Transition(m_vertex_buffer_data.Get(),
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    command_list->ResourceBarrier(1, &before);
+    d3d12::barriers::record(command_list,1, &before);
+    get_current_resource_storage().trace.note("CopyBufferRegion.vertex",total,offset,m_vertex_buffer_data->GetDesc().Width,m_buffer_data.get_heap()->GetDesc().Width);
     command_list->CopyBufferRegion(m_vertex_buffer_data.Get(), 0, m_buffer_data.get_heap(), offset, total);
     const auto after = CD3DX12_RESOURCE_BARRIER::Transition(m_vertex_buffer_data.Get(),
         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    command_list->ResourceBarrier(1, &after);
+    d3d12::barriers::record(command_list,1, &after);
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     view.Format = DXGI_FORMAT_R32_TYPELESS;
     view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
