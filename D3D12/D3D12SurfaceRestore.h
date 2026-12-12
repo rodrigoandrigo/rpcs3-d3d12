@@ -1,4 +1,5 @@
 #pragma once
+#include "D3D12ResourceStates.h"
 #include "D3D12MSAA.h"
 #include <array>
 #include <span>
@@ -84,7 +85,7 @@ inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
         D3D12_RESOURCE_BARRIER barrier{}; barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition = {image, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
-        commands->ResourceBarrier(1, &barrier);
+        d3d12::barriers::record(commands,1, &barrier);
     }
     D3D12_DESCRIPTOR_HEAP_DESC dh{};
     dh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; dh.NumDescriptors = 2;

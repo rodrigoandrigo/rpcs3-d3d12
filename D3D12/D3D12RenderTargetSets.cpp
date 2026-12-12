@@ -267,6 +267,7 @@ void D3D12GSRender::prepare_render_targets(ID3D12GraphicsCommandList *copycmdlis
 		if (conflict || (trim && !reused)) retire.push_back(record.address);
 	}
 	for (u32 address : retire) synchronize_surface_memory(address, 1, true);
+    copycmdlist=get_current_resource_storage().command_list.Get();
 	std::vector<u64> preserved;
 	for (const auto& [key, record] : m_watched_surfaces) preserved.push_back(key);
 	m_targets_dirty = false;
@@ -402,11 +403,11 @@ namespace
             const bool depth = (surface->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
             auto samples = d3d12::expand_samples(device, storage.command_list.Get(), surface, state, depth, plane, nullptr, pattern);
             auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), samples->image.Get(), D3D12_RESOURCE_STATE_GENERIC_READ, 0,[&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);});
-            storage.set_new_command_list();
+            storage.set_new_command_list(true);
             return result;
         }
         auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), surface, state, plane,[&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);});
-        storage.set_new_command_list();
+        storage.set_new_command_list(true);
         return result;
     }
     void reverse_components(std::vector<std::byte>& bytes, usz size)

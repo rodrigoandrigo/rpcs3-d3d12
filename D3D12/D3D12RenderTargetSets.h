@@ -1,4 +1,5 @@
 ﻿#pragma once
+#include "D3D12ResourceStates.h"
 
 #define INCOMPLETE_SURFACE_CACHE_IMPL
 
@@ -332,7 +333,7 @@ struct render_target_traits
 		ID3D12Resource* rtt)
 	{
 		const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(rtt, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET);
-		command_list->ResourceBarrier(1, &barrier);
+		d3d12::barriers::record(command_list,1, &barrier);
 	}
 
 	static
@@ -341,7 +342,7 @@ struct render_target_traits
 		ID3D12Resource* rtt)
 	{
 		const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(rtt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_GENERIC_READ);
-		command_list->ResourceBarrier(1, &barrier);
+		d3d12::barriers::record(command_list,1, &barrier);
 	}
 
 	static
@@ -386,7 +387,7 @@ struct render_target_traits
 	{
 		// set the resource as depth write
 		const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(ds, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-		command_list->ResourceBarrier(1, &barrier);
+		d3d12::barriers::record(command_list,1, &barrier);
 	}
 
 	static
@@ -395,7 +396,7 @@ struct render_target_traits
 		ID3D12Resource* ds)
 	{
 		const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(ds, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_GENERIC_READ);
-		command_list->ResourceBarrier(1, &barrier);
+		d3d12::barriers::record(command_list,1, &barrier);
 	}
 
 	static

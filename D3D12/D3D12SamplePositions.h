@@ -24,13 +24,19 @@ inline std::array<D3D12_SAMPLE_POSITION, 4> sample_positions(sample_pattern patt
 inline void set_sample_positions(ID3D12Device* device, ID3D12GraphicsCommandList* commands, sample_pattern pattern)
 {
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList1> extended;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS2 support{};
+    const auto hr=device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &support, sizeof(support));
+    if(FAILED(hr)||support.ProgrammableSamplePositionsTier==D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED)
+    {
+        if(pattern==sample_pattern::center)return; // No optional API needed for default rasterization.
+        throw std::runtime_error("The D3D12 device cannot program the requested RSX sample positions");
+    }
     if (pattern == sample_pattern::center)
     {
         if (SUCCEEDED(commands->QueryInterface(IID_PPV_ARGS(extended.GetAddressOf())))) extended->SetSamplePositions(0, 0, nullptr);
         return;
     }
-    D3D12_FEATURE_DATA_D3D12_OPTIONS2 support{};
-    readback_check(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &support, sizeof(support)));
+
     if (support.ProgrammableSamplePositionsTier == D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED)
         throw std::runtime_error("The D3D12 device cannot program the requested RSX sample positions");
     readback_check(commands->QueryInterface(IID_PPV_ARGS(extended.GetAddressOf())));

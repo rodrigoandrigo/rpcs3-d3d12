@@ -42,6 +42,7 @@ namespace d3d12
 				std::vector<std::thread> threads;
 				std::vector<std::string> names;
 				std::atomic<u64> next;
+                std::atomic<u32> completed{0};
 				std::atomic<bool> stopping;
 				bool started = false;
 			};
@@ -113,11 +114,11 @@ namespace d3d12
 					if (static_cast<usz>(i) >= warm_state().names.size())
 						return;
 					fs::file f{directory + "fxc/" + warm_state().names[static_cast<usz>(i)], fs::read};
-					if (!f)
-						continue;
+					if (!f) { ++warm_state().completed; continue; }
 					u8 buf[64 * 1024]; // the programs are a few KB each
 					while (f.read(buf, sizeof(buf)) == sizeof(buf))
 						;
+                    ++warm_state().completed;
 				}
 			}
 		}
@@ -179,6 +180,7 @@ namespace d3d12
 								{
 									*out = blob.Detach();
 									if (loaded_from_disk) *loaded_from_disk = true;
+                                    ++runtime::shader_hits;
 									return S_OK;
 								}
 							}
@@ -189,10 +191,10 @@ namespace d3d12
 			} // Close cached file before replacing it (Windows file sharing).
 
 			// Owner-side cache probing/finalization keeps filesystem work out of workers.
-			if (defer_on_miss && !supplied_bytecode) return E_PENDING;
+			if (defer_on_miss && !supplied_bytecode) {++runtime::shader_misses;return E_PENDING;}
 			HRESULT hr = S_OK;
 			if (supplied_bytecode) { supplied_bytecode->AddRef(); *out = supplied_bytecode; }
-			else hr = wrapD3DCompile(src, src_size, source_name, defines, include, entry, profile, flags1, flags2, out, errors);
+			else {runtime::operation compiling(runtime::stage::fxc);hr = wrapD3DCompile(src, src_size, source_name, defines, include, entry, profile, flags1, flags2, out, errors);}
 			if (SUCCEEDED(hr) && !*out) hr = E_FAIL;
 			if (SUCCEEDED(hr) && *out)
 			{
@@ -275,11 +277,15 @@ namespace d3d12
 				return;
 
 			w.next = 0;
+            w.completed = 0;
 			// The backend's PS3_SHADER_CACHE_WARM default: 4 background readers.
 			for (int i = 0; i < 4; i++)
 				w.threads.emplace_back([&dir] { warm_files_loop(dir); });
 			rsx_log.notice("D3D12 shader cache read-ahead: %llu files on 4 threads", static_cast<u64>(w.names.size()));
 		}
+
+        std::pair<u32,u32> warm_progress()
+        { auto& w=warm_state();return {static_cast<u32>(w.names.size()),w.completed.load()}; }
 
 		void shutdown() noexcept
 		{

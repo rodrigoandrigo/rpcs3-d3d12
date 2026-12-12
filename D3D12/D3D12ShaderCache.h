@@ -50,6 +50,7 @@ namespace d3d12
 		// Background read-ahead of fxc/*.dxbc (below-normal priority). Meant for
 		// early renderer init; cheap when there is nothing to read.
 		void warm_readahead();
+        std::pair<u32,u32> warm_progress();
 		compile_pool& compiler();
 		void shutdown_compiler() noexcept;
 
