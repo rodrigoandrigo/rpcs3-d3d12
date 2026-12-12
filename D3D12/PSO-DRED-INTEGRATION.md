@@ -212,3 +212,22 @@ harness compiles the full production namespace body with a Win32 filesystem
 adapter, tests four-record persistence/reload and a rejected blob, and joins
 idle writer, prebuild and save workers across shutdown/reinitialization. This
 is component evidence, not a complete emulator teardown or guest test.
+
+## UWP pipeline-library opt-out (2026-12-09)
+
+The host option is shared by native D3D12 and Vulkan/Dozen through
+`Core/RSXUwpOptions.h`, independent of whether Vulkan is compiled. It defaults
+to false. `LocalState/pso_library` opts in, while `no_pso_library` overrides it.
+The native renderer passes that setting to `pso::init`. Disabled startup returns
+before binding/querying the device, reading library/manifest files, calling
+`CreatePipelineLibrary`, or starting prebuild/save workers. Existing session
+state is shut down first when reinitializing. Direct `CreateGraphicsPipelineState`
+continues to work through `create_cached` when the module is closed.
+
+The standalone diagnostic marker `pso_library_check` exercises disabled init
+with null device/root pointers and two real direct-creation sessions, including
+maintenance and teardown. `scripts/diagnostics/native_pso_library.py` runs it
+on private desktops with isolated local storage for default-off and explicit
+no_pso_library precedence, checks clean process exit, and rejects generated
+pipeline-library artifacts. This verifies the Windows component and host
+option plumbing, not Xbox driver behavior or packaged UWP activation.

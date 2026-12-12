@@ -1,4 +1,6 @@
+#include "D3D12ResourceStates.h"
 #include "D3D12UwpPresentation.h"
+#include "D3D12RuntimeStatus.h"
 #include "d3dx12.h"
 #include <winrt/base.h>
 #include <stdexcept>
@@ -66,6 +68,7 @@ struct readback_context
         }
         winrt::check_hresult(allocator->Reset());
         winrt::check_hresult(commands->Reset(allocator.Get(), nullptr));
+        d3d12::barriers::reset(commands.Get());
     }
 };
 }
@@ -87,11 +90,11 @@ void submit_readback(readback_context& context, ID3D12Device* device, ID3D12Comm
     context.source = image; // The queued copy owns its source until completion.
     auto* commands = context.commands.Get();
     auto transition = CD3DX12_RESOURCE_BARRIER::Transition(image, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    commands->ResourceBarrier(1, &transition);
+    d3d12::barriers::record(commands,1, &transition);
     const CD3DX12_TEXTURE_COPY_LOCATION source(image, 0), destination(context.staging.Get(), footprint);
     commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
     transition = CD3DX12_RESOURCE_BARRIER::Transition(image, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    commands->ResourceBarrier(1, &transition);
+    d3d12::barriers::record(commands,1, &transition);
     winrt::check_hresult(commands->Close());
     ID3D12CommandList* lists[]{commands}; queue->ExecuteCommandLists(1, lists);
     winrt::check_hresult(queue->Signal(context.fence.Get(), ++context.serial));
@@ -111,6 +114,7 @@ void wait_readback(readback_context& context)
 
 cpu_frame collect_readback(readback_context& context, std::vector<std::uint8_t> pixels = {})
 {
+    runtime::operation reading(runtime::stage::readback);
     wait_readback(context);
     void* mapped = nullptr;
     const CD3DX12_RANGE read_range(0, context.total_bytes);
@@ -179,14 +183,13 @@ namespace
 {
 class frame_worker
 {
-    struct slot { readback_context copy; bool free = true; };
+    struct slot { readback_context copy; bool free = true; std::function<void(cpu_frame&&)> consume; };
     std::array<slot, 3> slots;
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<unsigned> pending;
     bool closing = false;
     std::exception_ptr failure;
-    std::function<void(cpu_frame&&)> consume;
     std::thread worker;
     void run() noexcept
     {
@@ -203,6 +206,7 @@ class frame_worker
                     index = pending.front(); pending.pop_front();
                 }
                 auto frame = collect_readback(slots[index].copy, std::move(recycled));
+                auto consume=std::move(slots[index].consume);
                 consume(std::move(frame));
                 recycled = std::move(frame.pixels);
                 {
@@ -220,10 +224,10 @@ class frame_worker
 public:
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
-    explicit frame_worker(ID3D12Device* d, ID3D12CommandQueue* q, std::function<void(cpu_frame&&)> callback)
-        : consume(std::move(callback)), device(d), queue(q) {worker=std::thread([this]{run();});}
+    explicit frame_worker(ID3D12Device* d, ID3D12CommandQueue* q)
+        : device(d), queue(q) {worker=std::thread([this]{run();});}
     ~frame_worker() {try {finish();} catch (...) {}}
-    void enqueue(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* image)
+    void enqueue(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* image, std::function<void(cpu_frame&&)> consume)
     {
         unsigned index = 0;
         {
@@ -237,6 +241,7 @@ public:
             if (failure) std::rethrow_exception(failure);
             if (closing) throw std::runtime_error("Readback worker is closed");
             slots[index].free = false;
+            slots[index].consume = std::move(consume);
         }
         // Producer-only recording preserves ordering with guest rendering.
         try {submit_readback(slots[index].copy, device, queue, image);}
@@ -295,12 +300,12 @@ void enqueue_uwp_frame(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Re
     {lease.reset(); retire(worker); worker.reset();}
     if (!worker)
     {
-        worker=std::make_shared<frame_worker>(device,queue,std::move(consume));
+        worker=std::make_shared<frame_worker>(device,queue);
         auto& all=registry();
         {std::lock_guard lock(all.mutex); all.workers.push_back(worker);}
         lease=worker;
     }
-    worker->enqueue(device,queue,image);
+    worker->enqueue(device,queue,image,std::move(consume));
 }
 
 void finish_uwp_frames()

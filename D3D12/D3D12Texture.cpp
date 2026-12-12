@@ -1,5 +1,8 @@
 #ifdef _MSC_VER
 #include "stdafx.h"
+#include "D3D12TextureUpload.h"
+#include "D3D12TextureConversion.h"
+#include "D3D12ResourceStates.h"
 #include "stdafx_d3d12.h"
 #include "D3D12GSRender.h"
 #include "D3D12TextureRemap.h"
@@ -122,50 +125,34 @@ size_t update_existing_texture(const rsx::context* ctx,
 		d3d12_data_heap &texture_buffer_heap,
 		ID3D12Resource *existing_texture)
 	{
-		size_t w = texture.width(), h = texture.height();
-
 		const u8 format = texture.format() & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN);
-		DXGI_FORMAT dxgi_format = get_texture_format(format);
-
-		size_t buffer_size = get_placed_texture_storage_size(texture, 256);
-		size_t heap_offset = texture_buffer_heap.alloc<D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT>(buffer_size);
-		size_t mip_level = 0;
-
-		void *mapped_buffer_ptr = texture_buffer_heap.map<void>(CD3DX12_RANGE(heap_offset, heap_offset + buffer_size));
-		std::span<std::byte> mapped_buffer{ (std::byte*)mapped_buffer_ptr, buffer_size };
-		const auto input_layouts = rsx::get_subresources_layout(ctx, texture);
-		u8 block_size_in_bytes = rsx::get_format_block_size_in_bytes(format);
-		u8 block_size_in_texel = rsx::get_format_block_size_in_texel(format);
-		rsx::texture_uploader_capabilities capabilities{};
-		capabilities.supports_dxt = true;
-		capabilities.alignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-		bool is_swizzled = !(texture.format() & CELL_GCM_TEXTURE_LN);
-		size_t offset_in_buffer = 0;
-		for (const rsx::subresource_layout &layout : input_layouts)
-		{
-			rsx::io_buffer destination(mapped_buffer.subspan(offset_in_buffer));
-			const auto upload = rsx::upload_texture_subresource(destination, layout, format, is_swizzled, capabilities);
-			ensure(!upload.require_upload && !upload.require_swap && !upload.require_deswizzle, "D3D12 CPU texture uploader left unfinished GPU conversion work");
-			UINT row_pitch = utils::align(static_cast<u32>(layout.width_in_block) * block_size_in_bytes, 256u);
-			command_list->CopyTextureRegion(d3d12::address_of(CD3DX12_TEXTURE_COPY_LOCATION(existing_texture, (UINT)mip_level)), 0, 0, 0,
-				d3d12::address_of(CD3DX12_TEXTURE_COPY_LOCATION(texture_buffer_heap.get_heap(),
-				{ heap_offset + offset_in_buffer,
-				{
-					dxgi_format,
-					(UINT)layout.width_in_block * block_size_in_texel,
-					(UINT)layout.height_in_block * block_size_in_texel,
-					(UINT)layout.depth,
-					row_pitch
-				}
-				})), nullptr);
-
-			offset_in_buffer += row_pitch * layout.height_in_block * layout.depth;
-			offset_in_buffer = utils::align(offset_in_buffer, 512);
-			mip_level++;
-		}
+        const auto input_layouts=rsx::get_subresources_layout(ctx,texture);
+        const auto desc=existing_texture->GetDesc();
+        ComPtr<ID3D12Device> device;CHECK_HRESULT(existing_texture->GetDevice(IID_PPV_ARGS(&device)));
+        const auto plan=d3d12::plan_texture_upload(device.Get(),desc,static_cast<UINT>(input_layouts.size()));
+        const auto& footprints=plan.footprints;const auto& rows=plan.rows;
+        const size_t buffer_size=plan.bytes;
+        const size_t heap_offset=texture_buffer_heap.alloc<D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT>(buffer_size);
+        auto* mapped=texture_buffer_heap.map<std::byte>(CD3DX12_RANGE(heap_offset,heap_offset+buffer_size));
+        std::memset(mapped,0,buffer_size);
+        rsx::texture_uploader_capabilities capabilities{};capabilities.supports_dxt=true;
+        capabilities.alignment=D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+        const bool is_swizzled=!(texture.format()&CELL_GCM_TEXTURE_LN);
+        for(size_t level=0;level<input_layouts.size();++level)
+        {
+            auto placed=footprints[level];
+            const size_t span_size=static_cast<size_t>(placed.Footprint.RowPitch)*rows[level]*placed.Footprint.Depth;
+            // CPU conversion writes complete aligned rows, including final padding.
+            ensure(placed.Offset+span_size<=buffer_size,"Texture CPU upload exceeds allocated footprint");
+            const auto upload=d3d12::upload_texture(std::span<std::byte>(mapped+placed.Offset,span_size),input_layouts[level],format,is_swizzled,capabilities);
+            ensure(!upload.require_upload&&!upload.require_swap&&!upload.require_deswizzle,"Incomplete CPU texture conversion");
+            placed.Offset+=heap_offset;
+            command_list->CopyTextureRegion(d3d12::address_of(CD3DX12_TEXTURE_COPY_LOCATION(existing_texture,static_cast<UINT>(level))),0,0,0,
+                d3d12::address_of(CD3DX12_TEXTURE_COPY_LOCATION(texture_buffer_heap.get_heap(),placed)),nullptr);
+        }
 		texture_buffer_heap.unmap(CD3DX12_RANGE(heap_offset, heap_offset + buffer_size));
 
-		command_list->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(existing_texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)));
+		d3d12::barriers::record(command_list,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(existing_texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)));
 		return buffer_size;
 	}
 }
@@ -180,11 +167,19 @@ ComPtr<ID3D12Resource> create_texture(
 	const Texture &texture,
 	ID3D12Device *device)
 {
+    const auto description=get_texture_description(texture);
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{description.Format};
+    const UINT dimension=description.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D?D3D12_FORMAT_SUPPORT1_TEXTURE1D:
+        description.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D?D3D12_FORMAT_SUPPORT1_TEXTURE3D:D3D12_FORMAT_SUPPORT1_TEXTURE2D;
+    const UINT required=dimension|D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    if(FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,&support,sizeof(support)))||(support.Support1&required)!=required)
+        fmt::throw_exception("D3D12 unsupported sampled texture: guest=0x%x host=%u dimension=%u support1=0x%x required=0x%x",
+            u32(texture.format()&~(CELL_GCM_TEXTURE_LN|CELL_GCM_TEXTURE_UN)),u32(description.Format),u32(description.Dimension),u32(support.Support1),required);
 	ComPtr<ID3D12Resource> result;
 	CHECK_HRESULT(device->CreateCommittedResource(
 		d3d12::address_of(CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT)),
 		D3D12_HEAP_FLAG_NONE,
-		d3d12::address_of(get_texture_description(texture)),
+		&description,
 		D3D12_RESOURCE_STATE_COPY_DEST,
 		nullptr,
 		IID_PPV_ARGS(result.GetAddressOf())
@@ -225,6 +220,7 @@ void D3D12GSRender::write_texture_binding(u32 slot, ID3D12Resource* resource,
 	const D3D12_SHADER_RESOURCE_VIEW_DESC& view, const D3D12_SAMPLER_DESC& sampler,
 	D3D12_CPU_DESCRIPTOR_HANDLE view_handle, D3D12_CPU_DESCRIPTOR_HANDLE sampler_handle)
 {
+	get_current_resource_storage().trace.note("TextureDescriptor",slot,static_cast<unsigned>(view.ViewDimension),static_cast<unsigned>(view.Format),resource?resource->GetDesc().Width:0);
 	auto& cached=m_cpu_texture_bindings[slot];
 	if (!cached.view_valid || cached.resource.Get()!=resource || cached.view_handle.ptr!=view_handle.ptr ||
 		std::memcmp(&cached.view,&view,sizeof(view)))
@@ -308,6 +304,7 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			continue;
 		}
 		size_t w = textures[i].width(), h = textures[i].height();
+
 		
 		if (!w || !h)
 		{
@@ -317,6 +314,7 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 		const u32 texaddr = rsx::get_address(m_ctx, textures[i].offset(), textures[i].location());
 
 		const u8 format = textures[i].format() & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN);
+        get_current_resource_storage().trace.note("GuestTexture",slot,format,w,h);
 		bool is_swizzled = !(textures[i].format() & CELL_GCM_TEXTURE_LN);
 		const u64 texture_layout = (u64(textures[i].pitch()) << 32) |
 			(u64(static_cast<u8>(textures[i].get_extended_texture_dimension())) << 1) | !is_swizzled;
@@ -341,7 +339,7 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 		{
 			if (cached_texture->first.m_is_dirty)
 			{
-				command_list->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(cached_texture->second.Get(), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_DEST)));
+				d3d12::barriers::record(command_list,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(cached_texture->second.Get(), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_DEST)));
 				m_texture_cache.protect_data(texaddr, texaddr, get_texture_size(textures[i]));
 				m_timers.texture_upload_bytes += update_existing_texture(m_ctx, textures[i], command_list, m_buffer_data, cached_texture->second.Get());
 			}
@@ -403,10 +401,11 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 					d3d12::address_of(CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT)), D3D12_HEAP_FLAG_NONE,
 					&desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(snapshot.GetAddressOf())));
 				const auto write_state = is_depth_stencil_texture ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
-				command_list->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(vram_texture, write_state, D3D12_RESOURCE_STATE_COPY_SOURCE)));
+				d3d12::barriers::record(command_list,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(vram_texture, write_state, D3D12_RESOURCE_STATE_COPY_SOURCE)));
+				get_current_resource_storage().trace.note("CopyResource.feedback",reinterpret_cast<std::uintptr_t>(vram_texture),reinterpret_cast<std::uintptr_t>(snapshot.Get()),static_cast<unsigned>(write_state),static_cast<unsigned>(desc.Format));
 				command_list->CopyResource(snapshot.Get(), vram_texture);
-				command_list->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(vram_texture, D3D12_RESOURCE_STATE_COPY_SOURCE, write_state)));
-				command_list->ResourceBarrier(1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(snapshot.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)));
+				d3d12::barriers::record(command_list,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(vram_texture, D3D12_RESOURCE_STATE_COPY_SOURCE, write_state)));
+				d3d12::barriers::record(command_list,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(snapshot.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)));
 				vram_texture = snapshot.Get();
 				get_current_resource_storage().dirty_textures.push_back(std::move(snapshot));
 			}
@@ -432,7 +431,6 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			rsx_log.error("Unimplemented mapping for texture format: 0x%x", format);
 			break;
 		
-		case CELL_GCM_TEXTURE_COMPRESSED_HILO8:
 		case CELL_GCM_TEXTURE_COMPRESSED_DXT1:
 		case CELL_GCM_TEXTURE_COMPRESSED_DXT23:
 		case CELL_GCM_TEXTURE_COMPRESSED_DXT45:
@@ -450,12 +448,15 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 		case CELL_GCM_TEXTURE_W16_Z16_Y16_X16_FLOAT:
 		case CELL_GCM_TEXTURE_W32_Z32_Y32_X32_FLOAT:
 		case CELL_GCM_TEXTURE_R5G5B5A1:
-		case CELL_GCM_TEXTURE_D1R5G5B5:
 		case CELL_GCM_TEXTURE_A1R5G5B5:
 		case CELL_GCM_TEXTURE_A4R4G4B4:
 		case CELL_GCM_TEXTURE_R5G6B5:
 			shared_resource_view_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 			break;
+
+		case CELL_GCM_TEXTURE_D1R5G5B5:
+            shared_resource_view_desc.Shader4ComponentMapping=get_portable_texture_mapping(format);
+            break;
 
 		case CELL_GCM_TEXTURE_B8:
 			shared_resource_view_desc.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
@@ -465,8 +466,13 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 				D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
 			break;
 
-		case CELL_GCM_TEXTURE_G8B8:
-		{
+        case CELL_GCM_TEXTURE_G8B8:
+        {
+            if(!is_render_target||vram_texture->GetDesc().Format==DXGI_FORMAT_R8G8_UNORM)
+            {
+                shared_resource_view_desc.Shader4ComponentMapping=get_portable_texture_mapping(format);
+                break;
+            }
 			u8 remap_a = textures[i].remap() & 0x3;
 			u8 remap_r = (textures[i].remap() >> 2) & 0x3;
 			u8 remap_g = (textures[i].remap() >> 4) & 0x3;
@@ -522,14 +528,11 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0);
 			break;
 
-		case CELL_GCM_TEXTURE_Y16_X16:
-		case CELL_GCM_TEXTURE_COMPRESSED_HILO_S8:
-			shared_resource_view_desc.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
-				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
-				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
-				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
-				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0);
-			break;
+        case CELL_GCM_TEXTURE_Y16_X16:
+        case CELL_GCM_TEXTURE_COMPRESSED_HILO8:
+        case CELL_GCM_TEXTURE_COMPRESSED_HILO_S8:
+            shared_resource_view_desc.Shader4ComponentMapping=get_portable_texture_mapping(format);
+            break;
 
 		case CELL_GCM_TEXTURE_Y16_X16_FLOAT:
 			shared_resource_view_desc.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
@@ -539,15 +542,12 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1);
 			break;
 
-		case CELL_GCM_TEXTURE_COMPRESSED_B8R8_G8R8:
-		case CELL_GCM_TEXTURE_COMPRESSED_R8B8_R8G8:
-			shared_resource_view_desc.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
-				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
-				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2,
-				D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
-				D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0);
-			break;
-				
+        case CELL_GCM_TEXTURE_COMPRESSED_B8R8_G8R8:
+        case CELL_GCM_TEXTURE_COMPRESSED_R8B8_R8G8:
+            // Common uploader already produces canonical BGRA8, including alpha.
+            shared_resource_view_desc.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            break;
+
 		case CELL_GCM_TEXTURE_D8R8G8B8:	
 			shared_resource_view_desc.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
 				is_render_target ? 0 : 2,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d12.h>
+#include "D3D12RuntimeStatus.h"
 #include <cassert>
 #include <wrl/client.h>
 #include "Emu/Memory/vm.h"
@@ -31,9 +32,10 @@ inline std::string get_hresult_message(HRESULT hr)
 	return winrt::to_string(winrt::hresult_error(winrt::hresult{static_cast<int32_t>(hr)}).message());
 }
 
-inline void check_hresult(HRESULT result)
+inline void check_hresult(HRESULT result,const char* operation="d3d12_api")
 {
+    if (FAILED(result)) d3d12::runtime::failure(static_cast<unsigned>(result),(d3d12::runtime::native_probe.load()?d3d12::runtime::native_probe.load()(operation):(g_d3d12_device?static_cast<unsigned>(g_d3d12_device->GetDeviceRemovedReason()):0)),0,operation);
     if (FAILED(result)) fmt::throw_exception("HRESULT 0x%08X: %s", static_cast<u32>(result), get_hresult_message(result));
 }
-#define CHECK_HRESULT(expr) check_hresult((expr))
+#define CHECK_HRESULT(expr) (d3d12::runtime::last_operation.store(#expr), check_hresult((expr), #expr))
 
