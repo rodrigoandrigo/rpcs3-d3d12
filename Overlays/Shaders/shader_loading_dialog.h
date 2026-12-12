@@ -4,6 +4,10 @@ class MsgDialogBase;
 
 namespace rsx
 {
+    inline constexpr const char* shader_loading_message = "Preloading cached shaders from disk.\nPlease wait...";
+    inline constexpr const char* shader_loading_title = "Shader Compilation";
+    inline std::string shader_loading_progress(u32 index,u32 processed,u32 total)
+    { return fmt::format("%s pipeline object %u of %u",index==0?"Loading":"Compiling",processed,total); }
 	struct shader_loading_dialog
 	{
 		std::shared_ptr<MsgDialogBase> dlg{};

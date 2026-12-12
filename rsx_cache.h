@@ -76,7 +76,7 @@ namespace rsx
 
 		static std::string get_message(u32 index, u32 processed, u32 entry_count)
 		{
-			return fmt::format("%s pipeline object %u of %u", index == 0 ? "Loading" : "Compiling", processed, entry_count);
+			return shader_loading_progress(index, processed, entry_count);
 		}
 
 		void load_shaders(uint nb_workers, unpacked_type& unpacked, std::string& directory_path, std::vector<fs::dir_entry>& entries, u32 entry_count,
@@ -281,7 +281,7 @@ namespace rsx
 				dlg = fallback_dlg.get();
 			}
 
-			dlg->create("Preloading cached shaders from disk.\nPlease wait...", "Shader Compilation");
+			dlg->create(shader_loading_message, shader_loading_title);
 			dlg->set_limit(0, entry_count);
 			dlg->set_limit(1, entry_count);
 			dlg->update_msg(0, get_message(0, 0, entry_count));
