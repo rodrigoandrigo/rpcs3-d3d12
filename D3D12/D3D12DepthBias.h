@@ -7,7 +7,7 @@
 namespace d3d12
 {
 // ps3recomp's integer D3D12 conversion, retaining raw guest floats in the
-// renderer pipeline key. See ps3recomp-LICENSE.txt (MIT).
+// diagnostics (the PSO key uses effective raster state). See ps3recomp-LICENSE.txt (MIT).
 // Copyright (c) 2026 Ned Heller / sp00nznet.
 inline uint64_t polygon_offset(D3D12_RASTERIZER_DESC& raster,bool enabled,float factor,float units)
 {

@@ -149,6 +149,7 @@ private:
 	shader m_output_scaling_pass;
 
 	std::uint64_t m_submission_epoch = 0;
+    std::uint64_t m_label_completed_epoch = 0;
 	resource_storage m_per_frame_storage[2];
 	resource_storage &get_current_resource_storage();
 	resource_storage &get_non_current_resource_storage();
@@ -158,6 +159,8 @@ private:
 	d3d12_data_heap m_readback_resources;
 	ComPtr<ID3D12Resource> m_vertex_buffer_data;
     bool m_direct_vertex_upload=false;
+    bool m_alpha_blend_factor_supported=false;
+    bool m_mixed_blend_warning_reported=false;
     d3d12::feedback_cache m_feedback_snapshots;
     d3d12::feedback_cache m_volume_aliases{32ull*1024*1024};
     ID3D12Resource* volume_alias_source(u32 address,u32 width,u32 height,u32 depth,u32 pitch);

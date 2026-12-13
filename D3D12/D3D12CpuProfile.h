@@ -7,8 +7,8 @@
 #include <string>
 namespace d3d12::profile
 {
-enum stage {draw,texture_bank,texture_lookup,texture_alias,texture_view,texture_sampler,texture_binding,texture_upload,vertex_upload,coherence,queue_wait,frame_wait,close,feedback_color,feedback_depth,format_conversion,msaa_expand,stage_count};
-inline constexpr const char* names[]{"draw","texture_bank","texture_lookup","texture_alias","texture_view","texture_sampler","texture_binding","texture_upload","vertex_upload","coherence","queue_wait","frame_wait","close","feedback_color","feedback_depth","format_conversion","msaa_expand"};
+enum stage {draw,texture_bank,texture_lookup,texture_alias,texture_view,texture_sampler,texture_binding,texture_upload,vertex_upload,coherence,queue_wait,frame_wait,close,feedback_color,feedback_depth,format_conversion,msaa_expand,surface_download,depth_pack,stage_count};
+inline constexpr const char* names[]{"draw","texture_bank","texture_lookup","texture_alias","texture_view","texture_sampler","texture_binding","texture_upload","vertex_upload","coherence","queue_wait","frame_wait","close","feedback_color","feedback_depth","format_conversion","msaa_expand","surface_download","depth_pack"};
 inline bool enabled(){static const bool yes=[] {const char* root=std::getenv("RPCS3_XBOX_TEST_ROOT");return root&&std::ifstream(std::string(root)+"/profile-renderer").good();}();return yes;}
 struct counter{unsigned long long ns=0,calls=0;};
 inline thread_local std::array<counter,stage_count> counters{};

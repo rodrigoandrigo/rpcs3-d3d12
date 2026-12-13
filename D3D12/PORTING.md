@@ -1659,3 +1659,42 @@ started, 7,477 presented frames, no renderer errors). Menu and moving gameplay
 were visually inspected in reuse-gameplay/20261212-182809-f1680b87. It reused a
 warm profile/cache and was not an A/B performance comparison. Consolidated
 scope and evidence: build-native-d3d12/reuse-review.json. No package was installed.
+
+
+2026-12-13 performance work (God of War Ascension demo reference):
+
+* Host GPU label handling follows the existing Allow Host GPU Labels setting.
+  The explicit enabled path retains its conservative fence-before-label write.
+* Expanded D24 UNORM readback packing uses baseline SSE2 on x64. Double
+  arithmetic preserves the scalar 24-bit rounding result; tails remain scalar.
+* Guest CPU writes invalidate converted contents while retaining the bounded
+  feedback/depth/half conversion allocations for reuse on the same GPU queue.
+* Pipeline equality and hashing use actual state fields, excluding SDK padding.
+  Guest polygon-offset inputs remain available for diagnostics; the key uses
+  the effective rasterizer bias. Inputs quantizing to the same bias share a PSO.
+  Persistent PSO hashing canonicalizes blend/stencil descriptor padding too.
+* Optional renderer timing separates surface downloads from depth packing.
+  sample_thread_cpu.py reads host CPU times only in the specified isolated
+  process; it does not suspend threads or read guest memory.
+
+The depth-packing reference test checks 1,048,579 samples, unaligned buffers,
+small sizes and tails. Pipeline-key tests poison descriptor padding and check
+10,000 distinct states, quantized-bias equivalence and effective-bias changes.
+GPU alias tests cover stale-content invalidation with allocation reuse and
+changed output pixels. These tests do not establish 30 FPS gameplay or Xbox
+hardware performance. The MLAA patch in scripts/diagnostics/patches remains a
+separate title compatibility workaround, not a generic renderer optimization.
+
+Surface downloads also reuse the existing READBACK heap when the synchronous
+download fits; larger images retain the allocation fallback. Conversion caches
+are invalidated only for surfaces overlapping a CPU write. Surface restoration
+shares the existing MSAA pipeline cache and restores dense stencil images with
+one depth pass plus at most eight masked bit passes. Sparse images retain the
+smaller per-value path. GPU tests compare all 256 stencil values and changed
+per-sample depth after PSO reuse, with D24S8/D32S8 and 1x/2x/4x sampling.
+Optional renderer-restores.csv records the actual restore draw counts.
+Native D24 and D32F readbacks now pack their guest Z24 bitfields with SSE2
+integer operations too. Four-byte stencil words are compacted sixteen samples
+at a time; one-byte stencils copy directly and other native layouts keep the
+scalar extraction. Randomized bitwise reference tests cover all three stencil
+strides, unaligned buffers and tails without changing guest encoding.
