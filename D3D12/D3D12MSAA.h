@@ -52,8 +52,10 @@ struct sample_pipeline_cache
     {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+        std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, 8> stencil_planes{};
     };
     std::unordered_map<std::uint64_t, shaders> entries;
+    std::unordered_map<std::uint64_t, shaders> restore_entries;
 };
 
 inline DXGI_FORMAT depth_sample_format(DXGI_FORMAT format, UINT plane)

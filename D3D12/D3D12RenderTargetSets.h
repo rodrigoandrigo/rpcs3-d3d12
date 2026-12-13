@@ -13,6 +13,8 @@
 #include "D3D12SurfaceRanges.h"
 #include "D3D12SamplePositions.h"
 
+namespace d3d12 { struct sample_pipeline_cache; }
+
 namespace rsx
 {
 inline UINT d3d12_sample_count(surface_antialiasing mode)
@@ -28,10 +30,10 @@ inline UINT d3d12_sample_count(surface_antialiasing mode)
 }
 std::vector<std::byte> download_color_surface(ID3D12Resource*, surface_color_format,
     ID3D12Device*, ID3D12CommandQueue*, d3d12_data_heap&, resource_storage&, D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RENDER_TARGET,
-    d3d12::sample_pattern = d3d12::sample_pattern::center);
+    d3d12::sample_pattern = d3d12::sample_pattern::center, d3d12::sample_pipeline_cache* = nullptr);
 std::array<std::vector<std::byte>, 2> download_depth_surface(ID3D12Resource*, surface_depth_format2,
     ID3D12Device*, ID3D12CommandQueue*, d3d12_data_heap&, resource_storage&, D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_DEPTH_WRITE,
-    d3d12::sample_pattern = d3d12::sample_pattern::center);
+    d3d12::sample_pattern = d3d12::sample_pattern::center, d3d12::sample_pipeline_cache* = nullptr);
 namespace utility
 {
 	std::vector<u8> get_d3d12_rtt_indexes(surface_target color_target);

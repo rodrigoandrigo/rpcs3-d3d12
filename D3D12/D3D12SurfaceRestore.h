@@ -13,6 +13,8 @@ struct restored_surface
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srv, target;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+    std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, 8> stencil_planes{};
+    UINT draw_count = 0;
 };
 
 // Inverse of expand_samples: import the guest's expanded 2x1/2x2 grid,
@@ -21,7 +23,7 @@ struct restored_surface
 inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
     ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
     DXGI_FORMAT typed_format, std::span<const std::byte> pixels,
-    std::span<const std::byte> stencil = {})
+    std::span<const std::byte> stencil = {}, sample_pipeline_cache* cache = nullptr)
 {
     using Microsoft::WRL::ComPtr;
     auto result = std::make_shared<restored_surface>();
@@ -116,6 +118,29 @@ inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
             : D3D12_CLEAR_FLAG_DEPTH, 0.f, 0, 0, nullptr);
     }
     else device->CreateRenderTargetView(destination, nullptr, target_handle);
+    std::array<bool,256> values{};
+    UINT unique_values = 0, stencil_bits = 0;
+    for (auto byte : stencil)
+    {
+        const UINT value = std::to_integer<UINT>(byte);
+        if (!values[value]) { values[value] = true; ++unique_values; }
+        stencil_bits |= value;
+    }
+    if (!has_stencil) values[0] = true;
+    // Dense stencil images need at most one depth pass and eight masked
+    // stencil passes, rather than a full-screen pass for each of 256 values.
+    const bool bitwise = has_stencil && unique_values > 9;
+    const std::uint64_t key = std::uint64_t(typed_format) | (std::uint64_t(count) << 16) |
+        (std::uint64_t(desc.SampleDesc.Quality) << 24) | (std::uint64_t(depth) << 56) | (std::uint64_t(has_stencil) << 57) | (std::uint64_t(bitwise) << 58);
+    if (cache)
+    {
+        if (cache->device && cache->device != device) throw std::runtime_error("Surface restore cache belongs to another device");
+        cache->device = device;
+        if (const auto found = cache->restore_entries.find(key); found != cache->restore_entries.end())
+        { result->root = found->second.root; result->pipeline = found->second.pipeline; result->stencil_planes = found->second.stencil_planes; }
+    }
+    if (!result->pipeline)
+    {
     D3D12_DESCRIPTOR_RANGE range{}; range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; range.NumDescriptors = 2;
     D3D12_ROOT_PARAMETER parameters[2]{};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -129,7 +154,7 @@ inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
     const std::string vertex = "float4 main(uint id:SV_VertexID):SV_POSITION {float2 p=float2((id<<1)&2,id&2);return float4(p*float2(2,-2)+float2(-1,1),0,1);}";
     const std::string grid = "uint2 p=uint2(pos.xy)*uint2(" + std::to_string(sx) + "," + std::to_string(sy) + ")+uint2(s%" + std::to_string(sx) + ",s/" + std::to_string(sx) + ");";
     const std::string fragment = depth
-        ? "Texture2D<float> image:register(t0);Texture2D<uint> stencil:register(t1);cbuffer ref:register(b0){uint value;}float main(float4 pos:SV_POSITION,uint s:SV_SampleIndex):SV_DEPTH{" + grid + (has_stencil ? "if(stencil.Load(int3(p,0))!=value)discard;" : "") + "return image.Load(int3(p,0));}"
+        ? "Texture2D<float> image:register(t0);Texture2D<uint> stencil:register(t1);cbuffer ref:register(b0){uint value;}float main(float4 pos:SV_POSITION,uint s:SV_SampleIndex):SV_DEPTH{" + grid + (has_stencil && !bitwise ? "if(stencil.Load(int3(p,0))!=value)discard;" : "") + "return image.Load(int3(p,0));}"
         : "Texture2D<float4> image:register(t0);float4 main(float4 pos:SV_POSITION,uint s:SV_SampleIndex):SV_TARGET{" + grid + "return image.Load(int3(p,0));}";
     readback_check(D3DCompile(vertex.data(), vertex.size(), "surface-restore-vs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs, &errors));
     readback_check(D3DCompile(fragment.data(), fragment.size(), "surface-restore-ps", nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps, errors.ReleaseAndGetAddressOf()));
@@ -142,13 +167,34 @@ inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
     blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD; blend.LogicOp = D3D12_LOGIC_OP_NOOP;
     pso.DepthStencilState.DepthEnable = depth; pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
     pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-    pso.DepthStencilState.StencilEnable = has_stencil; pso.DepthStencilState.StencilReadMask = pso.DepthStencilState.StencilWriteMask = 255;
+    pso.DepthStencilState.StencilEnable = has_stencil && !bitwise; pso.DepthStencilState.StencilReadMask = pso.DepthStencilState.StencilWriteMask = 255;
     pso.DepthStencilState.FrontFace = pso.DepthStencilState.BackFace =
         {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_ALWAYS};
     pso.SampleMask = UINT_MAX; pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pso.SampleDesc = desc.SampleDesc;
     if (depth) pso.DSVFormat = typed_format; else {pso.NumRenderTargets = 1; pso.RTVFormats[0] = typed_format;}
     readback_check(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(result->pipeline.GetAddressOf())));
+    if (bitwise)
+    {
+        const std::string bits = "Texture2D<uint> stencil:register(t1);cbuffer ref:register(b0){uint value;}void main(float4 pos:SV_POSITION,uint s:SV_SampleIndex){" + grid + "if((stencil.Load(int3(p,0))&value)==0)discard;}";
+        readback_check(D3DCompile(bits.data(), bits.size(), "surface-restore-stencil", nullptr, nullptr, "main", "ps_5_0", 0, 0, ps.ReleaseAndGetAddressOf(), errors.ReleaseAndGetAddressOf()));
+        pso.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+        pso.DepthStencilState.DepthEnable = FALSE;
+        pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        pso.DepthStencilState.StencilEnable = TRUE;
+        for (UINT bit = 0; bit < 8; ++bit)
+        {
+            pso.DepthStencilState.StencilWriteMask = UINT8(1u << bit);
+            readback_check(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(result->stencil_planes[bit].GetAddressOf())));
+        }
+    }
+    if (cache)
+    {
+        // Submitted passes retain references even when a bounded cache evicts.
+        if (cache->restore_entries.size() >= 64) cache->restore_entries.clear();
+        cache->restore_entries.emplace(key, sample_pipeline_cache::shaders{result->root,result->pipeline,result->stencil_planes});
+    }
+    }
     ID3D12DescriptorHeap* descriptors = result->srv.Get(); commands->SetDescriptorHeaps(1, &descriptors);
     commands->SetGraphicsRootSignature(result->root.Get()); commands->SetPipelineState(result->pipeline.Get());
     commands->SetGraphicsRootDescriptorTable(0, result->srv->GetGPUDescriptorHandleForHeapStart());
@@ -157,13 +203,23 @@ inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
     commands->RSSetViewports(1,&viewport); commands->RSSetScissorRects(1,&scissor);
     commands->OMSetRenderTargets(depth ? 0 : 1, depth ? nullptr : &target_handle, TRUE, depth ? &target_handle : nullptr);
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    std::array<bool,256> values{};
-    for (auto value : stencil) values[std::to_integer<unsigned>(value)] = true;
-    if (!has_stencil) values[0] = true;
+    if (bitwise)
+    {
+        commands->SetGraphicsRoot32BitConstant(1,0,0);
+        commands->DrawInstanced(3,1,0,0); ++result->draw_count;
+        commands->OMSetStencilRef(255);
+        for (UINT bit = 0; bit < 8; ++bit) if (stencil_bits & (1u << bit))
+        {
+            commands->SetPipelineState(result->stencil_planes[bit].Get());
+            commands->SetGraphicsRoot32BitConstant(1,1u << bit,0);
+            commands->DrawInstanced(3,1,0,0); ++result->draw_count;
+        }
+        return result;
+    }
     for (UINT value = 0; value < values.size(); ++value) if (values[value])
     {
         commands->OMSetStencilRef(value); commands->SetGraphicsRoot32BitConstant(1,value,0);
-        commands->DrawInstanced(3,1,0,0);
+        commands->DrawInstanced(3,1,0,0); ++result->draw_count;
     }
     return result;
 }

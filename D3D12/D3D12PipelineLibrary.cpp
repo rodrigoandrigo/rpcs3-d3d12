@@ -2,6 +2,7 @@
 #include "stdafx.h"
 #include "stdafx_d3d12.h"
 #include "D3D12PipelineLibrary.h"
+#include "D3D12PipelineProperties.h"
 #include "D3D12ShaderCache.h"
 #include "util/sysinfo.hpp"
 #include "Utilities/File.h"
@@ -158,15 +159,16 @@ namespace d3d12::pso
 			return data;
 		}
 
-		// Root-signature hash + description + shader bytes + input layout. The
-		// desc must come zero-initialized: "callers zero the whole description
-		// first, so padding hashes the same every run" (ps3recomp note).
+		// Root-signature hash + description + shader bytes + input layout.
+		// Assigned blend/stencil substructures can reintroduce padding even when
+		// the outer description was zero-initialized.
 		u64 desc_key(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd)
 		{
 			auto& s = m();
 			u64 h = fnv64(&s.root_hash, sizeof(s.root_hash));
 			D3D12_GRAPHICS_PIPELINE_STATE_DESC c;
 			std::memcpy(&c, pd, sizeof c);
+			d3d12::canonicalize_pipeline_state_padding(c);
 			c.pRootSignature = nullptr;
 			c.VS.pShaderBytecode = nullptr;
 			c.PS.pShaderBytecode = nullptr;

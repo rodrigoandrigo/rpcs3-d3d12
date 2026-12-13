@@ -5,6 +5,7 @@
 // Fragment literal uploads follow the current decompiler's offset table.
 #include "D3D12GSRender.h"
 #include "D3D12Formats.h"
+#include "D3D12BlendConstants.h"
 #include "D3D12ShaderCache.h"
 #include "D3D12MRT.h"
 #include "Emu/RSX/Overlays/overlay_compile_notification.h"
@@ -195,54 +196,46 @@ void D3D12GSRender::load_program()
 		D3D12_BLEND d3d_sfactor_alpha = get_blend_factor_alpha(sfactor_a);
 		D3D12_BLEND d3d_dfactor_alpha = get_blend_factor_alpha(dfactor_a);
 		
-		auto BlendColor = m_ctx->draw_state.blend.constant_color;
-		bool color_blend_possible = true;
-
-		if (sfactor_rgb == rsx::blend_factor::constant_alpha ||
-			dfactor_rgb == rsx::blend_factor::constant_alpha)
-		{
-			if (sfactor_rgb == rsx::blend_factor::constant_color ||
-				dfactor_rgb == rsx::blend_factor::constant_color)
-			{
-				//Color information will be destroyed
-				color_blend_possible = false;
-			}
-			else
-			{
-				//All components are alpha.
-				//If an alpha factor refers to constant_color, it only refers to the alpha component, so no need to replace it
-				BlendColor[0] = BlendColor[1] = BlendColor[2] = BlendColor[3];
-			}
-		}
-
-		if (!color_blend_possible)
-		{
-			rsx_log.error("The constant_color blend factor combination defined is not supported");
-			
-			auto flatten_d3d12_factor = [](D3D12_BLEND in) -> D3D12_BLEND
-			{
-				switch (in)
-				{
-				case D3D12_BLEND_BLEND_FACTOR:
-					return D3D12_BLEND_ONE;
-				case D3D12_BLEND_INV_BLEND_FACTOR:
-					return D3D12_BLEND_ZERO;
-				}
-
-				rsx_log.error("No suitable conversion defined for blend factor 0x%X", (u32)in);
-				return in;
-			};
-
-			d3d_sfactor_rgb = flatten_d3d12_factor(d3d_sfactor_rgb);
-			d3d_dfactor_rgb = flatten_d3d12_factor(d3d_dfactor_rgb);;
-			d3d_sfactor_alpha = flatten_d3d12_factor(d3d_sfactor_alpha);
-			d3d_dfactor_alpha = flatten_d3d12_factor(d3d_dfactor_alpha);
-		}
-		else
-		{
-			m_current_blend_factor=BlendColor;
-            get_current_resource_storage().command_list->OMSetBlendFactor(BlendColor.data());
-		}
+        const auto kind=[](rsx::blend_factor factor)
+        {
+            using K=d3d12::blend_constant;
+            switch(factor)
+            {
+            case rsx::blend_factor::constant_color:return K::color;
+            case rsx::blend_factor::one_minus_constant_color:return K::inverse_color;
+            case rsx::blend_factor::constant_alpha:return K::alpha;
+            case rsx::blend_factor::one_minus_constant_alpha:return K::inverse_alpha;
+            default:return K::none;
+            }
+        };
+        const auto blend=d3d12::plan_blend_constants(d3d_sfactor_rgb,d3d_dfactor_rgb,
+            kind(sfactor_rgb),kind(dfactor_rgb),m_ctx->draw_state.blend.constant_color,m_alpha_blend_factor_supported);
+        d3d_sfactor_rgb=blend.source;
+        d3d_dfactor_rgb=blend.destination;
+        if(!blend.exact)
+        {
+            // Older devices cannot represent two different nontrivial RGB and
+            // alpha constants at once. Keep the legacy approximation explicit;
+            // never emit optional ALPHA_FACTOR enums without feature support.
+            if(!m_mixed_blend_warning_reported)
+            {
+                rsx_log.error("D3D12: device lacks constant-alpha blend support; mixed constants require an approximation (color=%f,%f,%f alpha=%f)",
+                    blend.value[0],blend.value[1],blend.value[2],blend.value[3]);
+                m_mixed_blend_warning_reported=true;
+            }
+            const auto approximate=[](D3D12_BLEND factor)
+            {
+                if(factor==D3D12_BLEND_BLEND_FACTOR)return D3D12_BLEND_ONE;
+                if(factor==D3D12_BLEND_INV_BLEND_FACTOR)return D3D12_BLEND_ZERO;
+                return factor;
+            };
+            d3d_sfactor_rgb=approximate(d3d_sfactor_rgb);
+            d3d_dfactor_rgb=approximate(d3d_dfactor_rgb);
+            d3d_sfactor_alpha=approximate(d3d_sfactor_alpha);
+            d3d_dfactor_alpha=approximate(d3d_dfactor_alpha);
+        }
+        m_current_blend_factor=blend.value;
+        get_current_resource_storage().command_list->OMSetBlendFactor(blend.value.data());
 
 		for (auto& target : prop.Blend.RenderTarget)
 		{

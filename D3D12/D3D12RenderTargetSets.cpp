@@ -9,6 +9,8 @@
 
 #include <D3D12.h>
 #include "D3D12GSRender.h"
+#include "D3D12DepthPacking.h"
+#include "D3D12CpuProfile.h"
 #include "D3D12Formats.h"
 #include "D3D12MaskedClear.h"
 #include "D3D12Readback.h"
@@ -381,7 +383,17 @@ void D3D12GSRender::restore_bound_surfaces(std::span<const u64> preserved)
 			}
 		}
 		auto restored = d3d12::restore_surface(m_device.Get(), get_current_resource_storage().command_list.Get(),
-			record.resource.Get(), record.is_depth ? get_depth_stencil_surface_format(record.depth) : get_color_surface_format(record.color), pixels, stencil);
+			record.resource.Get(), record.is_depth ? get_depth_stencil_surface_format(record.depth) : get_color_surface_format(record.color), pixels, stencil, &m_sample_pipeline_cache);
+		if (d3d12::profile::enabled())
+		{
+			static thread_local std::ofstream stats = [] {
+				std::ofstream out(std::string(std::getenv("RPCS3_XBOX_TEST_ROOT")) + "/renderer-restores.csv");
+				out << "tick_ms,depth,draws,width,height,samples\n";
+				return out;
+			}();
+			const auto desc = record.resource->GetDesc();
+			stats << GetTickCount64() << ',' << record.is_depth << ',' << restored->draw_count << ',' << desc.Width << ',' << desc.Height << ',' << desc.SampleDesc.Count << '\n';
+		}
 		get_current_resource_storage().temporary_passes.push_back(std::move(restored));
 	}
 }
@@ -402,17 +414,18 @@ void rsx::render_targets::init(ID3D12Device *device)
 namespace
 {
     d3d12::readback_plane download(ID3D12Resource* surface, ID3D12Device* device,
-        ID3D12CommandQueue* queue, resource_storage& storage, D3D12_RESOURCE_STATES state, UINT plane, d3d12::sample_pattern pattern)
+        ID3D12CommandQueue* queue, resource_storage& storage, D3D12_RESOURCE_STATES state, UINT plane, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache = nullptr, ID3D12Resource* staging = nullptr)
     {
+        d3d12::profile::scope download_profiling(d3d12::profile::surface_download);
         if (surface->GetDesc().SampleDesc.Count > 1)
         {
             const bool depth = (surface->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
-            auto samples = d3d12::expand_samples(device, storage.command_list.Get(), surface, state, depth, plane, nullptr, pattern);
-            auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), samples->image.Get(), D3D12_RESOURCE_STATE_GENERIC_READ, 0,[&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);});
+            auto samples = d3d12::expand_samples(device, storage.command_list.Get(), surface, state, depth, plane, cache, pattern);
+            auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), samples->image.Get(), D3D12_RESOURCE_STATE_GENERIC_READ, 0,[&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);},staging);
             storage.set_new_command_list(true);
             return result;
         }
-        auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), surface, state, plane,[&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);});
+        auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), surface, state, plane,[&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);},staging);
         storage.set_new_command_list(true);
         return result;
     }
@@ -492,9 +505,9 @@ void D3D12GSRender::dump_diagnostic_targets()
 }
 
 std::vector<std::byte> rsx::download_color_surface(ID3D12Resource* surface, surface_color_format format,
-    ID3D12Device* device, ID3D12CommandQueue* queue, d3d12_data_heap&, resource_storage& storage, D3D12_RESOURCE_STATES state, d3d12::sample_pattern pattern)
+    ID3D12Device* device, ID3D12CommandQueue* queue, d3d12_data_heap& readback, resource_storage& storage, D3D12_RESOURCE_STATES state, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache)
 {
-    auto result = download(surface, device, queue, storage, state, 0, pattern);
+    auto result = download(surface, device, queue, storage, state, 0, pattern, cache, readback.get_heap());
     const auto pixel_size = rsx::get_format_block_size_in_bytes(format);
     const usz component_size = format == surface_color_format::w16z16y16x16 ? 2
         : format == surface_color_format::w32z32y32x32 ? 4 : pixel_size;
@@ -503,9 +516,9 @@ std::vector<std::byte> rsx::download_color_surface(ID3D12Resource* surface, surf
 }
 
 std::array<std::vector<std::byte>, 2> rsx::download_depth_surface(ID3D12Resource* surface, surface_depth_format2 format,
-    ID3D12Device* device, ID3D12CommandQueue* queue, d3d12_data_heap&, resource_storage& storage, D3D12_RESOURCE_STATES state, d3d12::sample_pattern pattern)
+    ID3D12Device* device, ID3D12CommandQueue* queue, d3d12_data_heap& readback, resource_storage& storage, D3D12_RESOURCE_STATES state, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache)
 {
-    auto depth = download(surface, device, queue, storage, state, 0, pattern);
+    auto depth = download(surface, device, queue, storage, state, 0, pattern, cache, readback.get_heap());
     std::array<std::vector<std::byte>, 2> result;
     if (format == surface_depth_format2::z16_float)
     {
@@ -540,32 +553,21 @@ std::array<std::vector<std::byte>, 2> rsx::download_depth_surface(ID3D12Resource
         reverse_components(result[0], 2);
         return result;
     }
-    auto stencil = download(surface, device, queue, storage, state, 1, pattern);
+    auto stencil = download(surface, device, queue, storage, state, 1, pattern, cache, readback.get_heap());
     const usz pixels = static_cast<usz>(depth.width) * depth.height;
     ensure(depth.bytes.size() == pixels * sizeof(u32));
     ensure(pixels && stencil.bytes.size() % pixels == 0);
     const usz stride = stencil.bytes.size() / pixels;
+    ensure(stride == 1 || stride == 4 || stride == 8);
+    d3d12::profile::scope packing_profiling(d3d12::profile::depth_pack);
     result[0].resize(pixels * 4);
     result[1].resize(pixels);
-    for (usz i = 0; i < pixels; ++i)
-    {
-        u32 bits;
-        std::memcpy(&bits, depth.bytes.data() + i * 4, 4);
-        u32 z = format == surface_depth_format2::z24s8_float ? (bits >> 7) : (bits & 0x00ffffff);
-        if (format == surface_depth_format2::z24s8_uint && surface->GetDesc().SampleDesc.Count > 1)
-        {
-            float sample;
-            std::memcpy(&sample, &bits, 4);
-            z = static_cast<u32>(std::llround(std::clamp(double(sample), 0., 1.) * 16777215.));
-        }
-        result[0][i * 4] = std::byte((z >> 16) & 255);
-        result[0][i * 4 + 1] = std::byte((z >> 8) & 255);
-        result[0][i * 4 + 2] = std::byte(z & 255);
-        result[0][i * 4 + 3] = std::byte{0};
-        const usz component = stride == 1 ? 0 : stride == 4 ? 3 : 4;
-        ensure(component < stride);
-        result[1][i] = stencil.bytes[i * stride + component];
-    }
+    const bool expanded_unorm = format == surface_depth_format2::z24s8_uint && surface->GetDesc().SampleDesc.Count > 1;
+    if (expanded_unorm)
+        d3d12::pack_unorm24_samples(depth.bytes.data(), result[0].data(), pixels);
+    else
+        d3d12::pack_raw24_samples(depth.bytes.data(), result[0].data(), pixels, format == surface_depth_format2::z24s8_float);
+    d3d12::unpack_stencil_samples(stencil.bytes.data(), result[1].data(), pixels, stride);
     return result;
 }
 
@@ -604,13 +606,13 @@ std::array<std::vector<std::byte>, 4> D3D12GSRender::copy_render_targets_to_memo
 {
 	int clip_w = m_ctx->register_state->surface_clip_width();
 	int clip_h = m_ctx->register_state->surface_clip_height();
-	return m_rtts.get_render_targets_data(m_ctx->register_state->surface_color(), clip_w, clip_h, m_device.Get(), m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), D3D12_RESOURCE_STATE_RENDER_TARGET, m_active_sample_pattern);
+	return m_rtts.get_render_targets_data(m_ctx->register_state->surface_color(), clip_w, clip_h, m_device.Get(), m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), D3D12_RESOURCE_STATE_RENDER_TARGET, m_active_sample_pattern, &m_sample_pipeline_cache);
 }
 
 std::array<std::vector<std::byte>, 2> D3D12GSRender::copy_depth_stencil_buffer_to_memory()
 {
 	int clip_w = m_ctx->register_state->surface_clip_width();
 	int clip_h = m_ctx->register_state->surface_clip_height();
-	return m_rtts.get_depth_stencil_data(m_ctx->register_state->surface_depth_fmt(), clip_w, clip_h, m_device.Get(), m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), D3D12_RESOURCE_STATE_DEPTH_WRITE, m_active_sample_pattern);
+	return m_rtts.get_depth_stencil_data(m_ctx->register_state->surface_depth_fmt(), clip_w, clip_h, m_device.Get(), m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), D3D12_RESOURCE_STATE_DEPTH_WRITE, m_active_sample_pattern, &m_sample_pipeline_cache);
 }
 #endif

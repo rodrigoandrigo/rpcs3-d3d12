@@ -54,7 +54,8 @@ inline void readback_check(HRESULT result)
 inline readback_plane download_plane(ID3D12Device* device, ID3D12CommandQueue* queue,
     ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
     D3D12_RESOURCE_STATES state, UINT subresource,
-    const std::function<void(ID3D12GraphicsCommandList*)>& submit={})
+    const std::function<void(ID3D12GraphicsCommandList*)>& submit={},
+    ID3D12Resource* reusable_staging=nullptr)
 {
     using Microsoft::WRL::ComPtr;
     const auto desc = source->GetDesc();
@@ -74,8 +75,31 @@ inline readback_plane download_plane(ID3D12Device* device, ID3D12CommandQueue* q
     buffer.SampleDesc.Count = 1;
     buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ComPtr<ID3D12Resource> staging;
-    readback_check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
-        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(staging.GetAddressOf())));
+    if (reusable_staging)
+    {
+        D3D12_HEAP_PROPERTIES properties{};
+        readback_check(reusable_staging->GetHeapProperties(&properties,nullptr));
+        const auto reusable = reusable_staging->GetDesc();
+        if (properties.Type != D3D12_HEAP_TYPE_READBACK || reusable.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+            throw std::invalid_argument("Reusable readback staging must be a READBACK buffer");
+        ComPtr<ID3D12Device> owner;
+        readback_check(reusable_staging->GetDevice(IID_PPV_ARGS(owner.GetAddressOf())));
+        if (owner.Get() != device)
+        {
+            ComPtr<IUnknown> owner_identity, device_identity;
+            readback_check(owner.As(&owner_identity));
+            readback_check(device->QueryInterface(IID_PPV_ARGS(device_identity.GetAddressOf())));
+            if (owner_identity != device_identity)
+                throw std::invalid_argument("Reusable readback staging belongs to another device");
+        }
+        if (reusable.Width >= size) staging = reusable_staging;
+    }
+    // Completion is fenced and all CPU bytes are copied before return. A
+    // caller may borrow an idle readback heap at offset 0 on successive calls.
+    // Planes larger than that heap retain the standalone allocation fallback.
+    if (!staging)
+        readback_check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(staging.GetAddressOf())));
     ComPtr<ID3D12Fence> fence;
     readback_check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())));
     struct event_owner

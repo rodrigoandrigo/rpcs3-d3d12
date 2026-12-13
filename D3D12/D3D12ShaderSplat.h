@@ -5,7 +5,16 @@
 namespace d3d12
 {
 // D3D12 uploads the current draw's constants directly into vc (no indirection).
-inline constexpr std::string_view vertex_constant_fetch = "#define _fetch_constant(x) vc[x]\n";
+inline constexpr std::string_view vertex_constant_fetch = R"(
+#define _fetch_constant(x) vc[x]
+// The shared vertex decompiler applies the RSX 512-entry address wrap before
+// calling this helper. Match the GLSL prologue's zero for entries 468..511;
+// never expose transform_branch_bits or constant-buffer padding as a float4.
+float4 _fetch_indexed_constant(int index)
+{
+    return index >= 0 && index < 468 ? _fetch_constant(index) : float4(0.,0.,0.,0.);
+}
+)";
 // Shader Model 5 fma is double-only; RSX operands are single precision.
 inline constexpr std::string_view float_multiply_add = "#define fma mad\n";
 // Match the shared RSX helper's clamp expression for scalar/vector operands.

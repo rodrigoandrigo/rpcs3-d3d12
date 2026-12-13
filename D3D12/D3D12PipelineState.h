@@ -13,62 +13,7 @@
 #include "Emu/system_config.h"
 
 
-struct D3D12PipelineProperties
-{
-	D3D12_PRIMITIVE_TOPOLOGY_TYPE Topology;
-	DXGI_FORMAT DepthStencilFormat;
-	DXGI_FORMAT RenderTargetsFormat;
-	D3D12_BLEND_DESC Blend;
-	unsigned numMRT : 3;
-	D3D12_DEPTH_STENCIL_DESC DepthStencil;
-	D3D12_RASTERIZER_DESC Rasterization;
-	D3D12_INDEX_BUFFER_STRIP_CUT_VALUE CutValue;
-	UINT SampleCount = 1;
-	UINT SampleMask = UINT_MAX;
-	u64 PolygonOffset = 0;
-
-	bool operator==(const D3D12PipelineProperties &in) const
-	{
-		if (memcmp(&DepthStencil, &in.DepthStencil, sizeof(D3D12_DEPTH_STENCIL_DESC)))
-			return false;
-		if (memcmp(&Blend, &in.Blend, sizeof(D3D12_BLEND_DESC)))
-			return false;
-		if (memcmp(&Rasterization, &in.Rasterization, sizeof(D3D12_RASTERIZER_DESC)))
-			return false;
-		return Topology == in.Topology && DepthStencilFormat == in.DepthStencilFormat && numMRT == in.numMRT && RenderTargetsFormat == in.RenderTargetsFormat && CutValue == in.CutValue && SampleCount == in.SampleCount && SampleMask == in.SampleMask && PolygonOffset == in.PolygonOffset;
-	}
-};
-
-template<typename T>
-size_t hashStructContent(const T& structure)
-{
-	char *data = (char*)(&structure);
-	size_t result = 0;
-	for (unsigned i = 0; i < sizeof(T); i++)
-		result ^= std::hash<char>()(data[i]);
-	return result;
-}
-
-namespace std
-{
-	template <>
-	struct hash<D3D12PipelineProperties> {
-		size_t operator()(const D3D12PipelineProperties &pipelineProperties) const {
-			size_t seed = hash<unsigned>()(pipelineProperties.DepthStencilFormat) ^
-				(hash<unsigned>()(pipelineProperties.RenderTargetsFormat) << 2) ^
-				(hash<unsigned>()(pipelineProperties.Topology) << 2) ^
-				(hash<unsigned>()(pipelineProperties.numMRT) << 4) ^
-				(hash<unsigned>()(pipelineProperties.CutValue) << 6);
-			seed ^= hashStructContent(pipelineProperties.Blend);
-			seed ^= hashStructContent(pipelineProperties.DepthStencil);
-			seed ^= hashStructContent(pipelineProperties.Rasterization);
-			seed ^= hash<unsigned>()(pipelineProperties.SampleCount) << 8;
-			seed ^= hash<unsigned>()(pipelineProperties.SampleMask) << 10;
-			seed ^= hash<u64>()(pipelineProperties.PolygonOffset);
-			return hash<size_t>()(seed);
-		}
-	};
-}
+#include "D3D12PipelineProperties.h"
 
 /** Storage for a shader
 *   Embeds the D3DBlob
