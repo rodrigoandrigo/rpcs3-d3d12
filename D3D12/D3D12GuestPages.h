@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <algorithm>
+#include <array>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
@@ -20,20 +22,41 @@ class guest_pages
     std::function<void(std::uint32_t, std::uint64_t, guest_protection)> apply;
     void refresh(std::uint64_t begin, std::uint64_t end)
     {
+        // Sweep watch boundaries instead of testing every page against every
+        // watch. All boundaries are page aligned; the strongest overlapping
+        // protection remains authoritative, including writable gaps.
+        struct event { std::uint64_t position; unsigned mode; int delta; };
+        std::vector<event> events;
+        events.reserve(watches.size() * 2 + 1);
+        for (const auto& [key, entry] : watches)
+        {
+            const auto first = (std::max)(begin, entry.begin);
+            const auto last = (std::min)(end, entry.end);
+            if (first < last && entry.protection != guest_protection::writable)
+            {
+                events.push_back({first, unsigned(entry.protection), 1});
+                events.push_back({last, unsigned(entry.protection), -1});
+            }
+        }
+        events.push_back({end, 0, 0});
+        std::sort(events.begin(), events.end(), [](const auto& a, const auto& b) { return a.position < b.position; });
+        std::array<int, 3> active{};
         auto run_begin = begin;
         auto run_protection = guest_protection::writable;
-        for (auto page = begin; page < end; page += 4096)
+        for (std::size_t i = 0; i < events.size();)
         {
-            auto protection = guest_protection::writable;
-            for (const auto& [key, entry] : watches)
-                if (entry.begin < page + 4096 && entry.end > page &&
-                    unsigned(entry.protection) > unsigned(protection)) protection = entry.protection;
-            if (page != begin && protection != run_protection)
+            const auto position = events[i].position;
+            do { active[events[i].mode] += events[i].delta; ++i; }
+            while (i < events.size() && events[i].position == position);
+            if (position == end) break;
+            const auto protection = active[2] ? guest_protection::inaccessible
+                : active[1] ? guest_protection::readonly : guest_protection::writable;
+            if (protection != run_protection)
             {
-                apply(static_cast<std::uint32_t>(run_begin), page - run_begin, run_protection);
-                run_begin = page;
+                if (position > run_begin) apply(static_cast<std::uint32_t>(run_begin), position - run_begin, run_protection);
+                run_begin = position;
+                run_protection = protection;
             }
-            run_protection = protection;
         }
         if (end > run_begin) apply(static_cast<std::uint32_t>(run_begin), end - run_begin, run_protection);
     }

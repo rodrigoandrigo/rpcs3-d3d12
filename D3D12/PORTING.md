@@ -1616,3 +1616,46 @@ animation frames. `scripts/diagnostics/compare_presentation.py` requires exact
 RGB equality and output alpha=255 for same-size SDR frames; its unit tests reject
 transparent output and a one-bit RGB difference. Menu/gameplay evidence belongs
 in the run report, not inferred from a nonblack-frame check.
+
+## Selective reuse from rpcs3_uwp_complete (2026-12-12)
+
+Integrated in the requested order without importing the donor's renderer,
+allocator wrapper, scheduler, compiler or frontend:
+
+1. Fragment anisotropy now selects an anisotropic D3D12 filter for linear
+   min/mag lookups, clamps the requested level to 16 and preserves comparison
+   reduction. Point-filtered guest data remains point-filtered; vertex behavior
+   and the existing LOD policy remain intact.
+2. The CPU descriptor cache in D3D12SamplerBank.h extends the existing binding
+   cache with 64 reusable views and samplers in spare slots of the same CPU
+   heaps. Views key on resource identity and the complete SRV description,
+   including remapping/mips/layers. View ownership is capped conservatively at
+   64 MiB through the existing cache_budget policy. Evicting a CPU source never
+   overwrites a GPU-visible bank; recorded_objects retains in-flight resources.
+3. Large uploads (256 KiB through 64 MiB) can use the shared uploader's
+   supports_byteswap/require_swap contract and a compute byte-swap pass. Guest
+   pitch, border, swizzle and format decoding remain in the common uploader.
+   Depth expansion and small uploads preserve the CPU path. The pass lives in
+   the existing alias pipeline cache, uses the existing upload ring and grows
+   a per-frame scratch buffer with reserve_buffer and fenced recorded ownership.
+   No second texture allocator, D3D12MA integration or queue scheduler was added.
+4. Ten arithmetic shader operations now have one canonical expression table in
+   Program/ShaderFunctionExpressions.h, consumed by both GLSLCommon and the
+   native HLSL emitter. FUNCTION moved unchanged to a lightweight shared header.
+   HLSL keeps its binding/sampling/coordinate adapters and existing DXBC/PSO
+   caches. This is arithmetic translation sharing, not a new GLSL/SPIR-V/HLSL
+   compiler route; the donor's incomplete interpreter was not imported.
+
+Verification: reuse-final-gpu.log under build-native-d3d12 reports debug=1,
+1,232 packing/half cases, 2,482 texel/remap/filter/display cases, 80 shared-math
+cases and two compute readback/growth cases. Descriptor scenarios reused 818
+views and 2,470 samplers while retaining the expected pixels. Full app,
+import-check and gameplay targets build; native_pso_library.py passed both
+isolated integration modes. These checks do not establish Xbox hardware support,
+installed UWP activation, a lighting fix or a measured frame-rate improvement.
+
+The isolated Limbo smoke run completed normally (130 seconds after emulation
+started, 7,477 presented frames, no renderer errors). Menu and moving gameplay
+were visually inspected in reuse-gameplay/20261212-182809-f1680b87. It reused a
+warm profile/cache and was not an A/B performance comparison. Consolidated
+scope and evidence: build-native-d3d12/reuse-review.json. No package was installed.

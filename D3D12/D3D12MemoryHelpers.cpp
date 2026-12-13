@@ -1,5 +1,7 @@
 #ifdef _MSC_VER
 #include "stdafx.h"
+#include "D3D12CpuProfile.h"
+#include "D3D12SamplerBank.h"
 #include "D3D12ResourceStates.h"
 #include "stdafx_d3d12.h"
 #include "D3D12MemoryHelpers.h"
@@ -11,11 +13,10 @@ void data_cache::store_and_protect_data(u64 key, u32 start, size_t size, u8 form
 {
 	ComPtr<ID3D12Device> owner;
 	CHECK_HRESULT(data->GetDevice(IID_PPV_ARGS(owner.GetAddressOf())));
-	const auto desc = data->GetDesc();
-	const auto allocation = owner->GetResourceAllocationInfo(0, 1, &desc);
-	ensure(allocation.SizeInBytes != UINT64_MAX);
+	const auto allocation_bytes = d3d12::resource_allocation_bytes(owner.Get(),data.Get());
+	ensure(allocation_bytes != UINT64_MAX);
 	std::lock_guard lock(m_mut);
-	m_usage.record(key, allocation.SizeInBytes);
+	m_usage.record(key, allocation_bytes);
 	m_address_to_data[key] = std::make_pair(texture_entry(format, w, h, d, m, layout), data);
 	protect_data_locked(key, start, size);
 }
@@ -160,6 +161,7 @@ void resource_storage::reserve_draw_descriptors(size_t resources, size_t sampler
 
 void resource_storage::reset()
 {
+    for(auto& heap:sampler_descriptor_heap)d3d12::reset_sampler_bank(heap.Get());
     segments.clear_completed();
     retired_command_lists.clear();
     submitted_command_list = false;
@@ -175,9 +177,8 @@ void resource_storage::reset()
 
 void resource_storage::close(const char* context)
 {
+    d3d12::profile::scope profiling(d3d12::profile::close);
     trace.note("Close",submissions,descriptors_heap_index,current_sampler_index,retired_command_lists.size());
-    d3d12::runtime::publish_command_trace(trace.json());
-    d3d12::runtime::publish_resource_trace(d3d12::barriers::json(command_list.Get()));
     d3d12::runtime::close_context=context;
     d3d12::runtime::command_descriptors=static_cast<unsigned>(descriptors_heap_index);
     d3d12::runtime::command_samplers=static_cast<unsigned>(current_sampler_index);
@@ -186,6 +187,23 @@ void resource_storage::close(const char* context)
     d3d12::runtime::command_retired_lists=static_cast<unsigned>(retired_command_lists.size());
     d3d12::runtime::last_operation="command_list.Close";
     const HRESULT result=command_list->Close();
+    // Semaphore-heavy workloads can close hundreds of lists per frame. Keep
+    // validation/history collection hot, but format JSON only at presentation,
+    // periodically, or on every failure. A rejected Close always gets its exact list.
+    static thread_local u64 next_snapshot_ms=0,close_count=0,snapshot_count=0,snapshot_us=0;
+    ++close_count;const auto snapshot_ms=d3d12::runtime::now_ms();
+    if(FAILED(result)||snapshot_ms>=next_snapshot_ms||std::strcmp(context,"guest_present")==0)
+    {
+        const auto start=steady_clock::now();
+        auto commands=trace.json();commands.pop_back();
+        commands+=fmt::format(",\"capture_context\":\"%s\",\"capture_generation\":%llu,\"capture_ms\":%llu,\"close_count\":%llu,\"snapshot_count\":%llu,\"snapshot_us\":%llu}",
+            context,submissions,snapshot_ms,close_count,++snapshot_count,snapshot_us);
+        d3d12::runtime::publish_command_trace(std::move(commands));
+        d3d12::runtime::publish_resource_trace(d3d12::barriers::json(command_list.Get()));
+        snapshot_us+=std::chrono::duration_cast<std::chrono::microseconds>(steady_clock::now()-start).count();
+        next_snapshot_ms=snapshot_ms+500;
+    }
+
     if(FAILED(result))rsx_log.error("D3D12 Close failed: context=%s submissions=%llu resources=%llu samplers=%llu retired_lists=%llu pending=%u",context,submissions,descriptors_heap_index,current_sampler_index,retired_command_lists.size(),pending_gpu_work);
     check_hresult(result,"command_list.Close");
 }
@@ -272,6 +290,7 @@ void resource_storage::init(ID3D12Device *device)
 
 void resource_storage::wait_and_clean()
 {
+    d3d12::profile::scope profiling(d3d12::profile::frame_wait);
 	if (in_use)
 	{
 		while (frame_finished_fence->GetCompletedValue() < fence_value - 1)

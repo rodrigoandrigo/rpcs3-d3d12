@@ -1,6 +1,8 @@
+#include "D3D12FeedbackCache.h"
 #pragma once
 
 #include "D3D12Utils.h"
+#include "D3D12SamplerBank.h"
 #include "D3D12NativeUI.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/System.h"
@@ -90,7 +92,7 @@ private:
 	};
 	std::unordered_map<u64, watched_surface> m_watched_surfaces;
 	d3d12::cpu_access_queue m_cpu_access_queue;
-	void watch_bound_surfaces(bool dirty = true);
+	void watch_bound_surfaces(bool dirty = true, bool force_dirty = false);
 	void restore_bound_surfaces(std::span<const u64> preserved);
 	void process_surface_requests();
 	void synchronize_surface_memory(u32 address, u32 length, bool write);
@@ -103,6 +105,7 @@ private:
 	const Shader* m_current_fragment_shader = nullptr;
 	std::array<s32, 32> m_vertex_layout_state{};
 	u32 m_vertex_index_offset = 0;
+    u32 m_vertex_range_base = 0;
 	D3D12_INDEX_BUFFER_VIEW m_current_index_view{};
 	std::array<float,4> m_current_blend_factor{1,1,1,1};
 	D3D12_PRIMITIVE_TOPOLOGY m_draw_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -154,6 +157,11 @@ private:
 	d3d12_data_heap m_buffer_data;
 	d3d12_data_heap m_readback_resources;
 	ComPtr<ID3D12Resource> m_vertex_buffer_data;
+    bool m_direct_vertex_upload=false;
+    d3d12::feedback_cache m_feedback_snapshots;
+    d3d12::feedback_cache m_volume_aliases{32ull*1024*1024};
+    ID3D12Resource* volume_alias_source(u32 address,u32 width,u32 height,u32 depth,u32 pitch);
+    d3d12::format_alias_cache m_depth_aliases{32ull*1024*1024}, m_half_aliases{32ull*1024*1024};
 	d3d12::alias_pipelines m_alias_pipelines;
 	d3d12::spatial_pipelines m_spatial_pipelines;
 	d3d12::smaa_pipelines m_smaa_pipelines;
@@ -248,6 +256,7 @@ private:
 		bool view_valid=false, sampler_valid=false;
 	};
 	std::array<cpu_texture_binding,20> m_cpu_texture_bindings{};
+    d3d12::cpu_descriptor_cache m_cpu_descriptor_cache;
 	void write_texture_binding(u32, ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC&,
 		const D3D12_SAMPLER_DESC&, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE);
 

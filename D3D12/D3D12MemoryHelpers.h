@@ -138,6 +138,7 @@ struct resource_storage
 	ComPtr<ID3D12DescriptorHeap> depth_stencil_descriptor_heap;
 
 	ComPtr<ID3D12Resource> ram_framebuffer;
+    ComPtr<ID3D12Resource> texture_conversion_scratch;
 
 	/// Texture that were invalidated
 	std::list<ComPtr<ID3D12Resource> > dirty_textures;
