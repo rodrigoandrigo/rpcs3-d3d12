@@ -5,6 +5,7 @@
 #include "D3D12Packing.h"
 #include "stdafx_d3d12.h"
 #include "D3D12CommonDecompiler.h"
+#include "../Program/ShaderFunctionExpressions.h"
 
 std::string getFloatTypeNameImp(size_t elementCount)
 {
@@ -25,31 +26,13 @@ std::string getFloatTypeNameImp(size_t elementCount)
 
 std::string getFunctionImp(FUNCTION f)
 {
+    if(auto expression=rsx::common_math_expression(f,true))return d3d12::cast_single_argument_vectors(*expression);
 	switch (f)
 	{
 	default:
 		rsx_log.error("Unsupported D3D12 program function %u", static_cast<u32>(f));
 		logs::listener::sync_all();
 		fmt::throw_exception("Unsupported program function %d", (u32)f);
-	case FUNCTION::DP2:
-		return "dot($0.xy, $1.xy).xxxx";
-	case FUNCTION::DP2A:
-		return "(dot($0.xy, $1.xy) + $2.x).xxxx";
-	case FUNCTION::DP3:
-	case FUNCTION::DP3_PRECISE:
-		return "dot($0.xyz, $1.xyz).xxxx";
-	case FUNCTION::DP4:
-		return "dot($0, $1).xxxx";
-	case FUNCTION::DPH:
-		return "dot(float4($0.xyz, 1.0), $1).xxxx";
-	case FUNCTION::SFL:
-		return "float4(0., 0., 0., 0.)";
-	case FUNCTION::STR:
-		return "float4(1., 1., 1., 1.)";
-	case FUNCTION::FRACT:
-		return "frac($0)";
-	case FUNCTION::REFL:
-		return "($0 - 2.0 * (dot($0, $1)) * $1)";
 	case FUNCTION::TEXTURE_SAMPLE1D:
 		return "$t.Sample($tsampler, $0.x)";
 	case FUNCTION::TEXTURE_SAMPLE1D_PROJ:

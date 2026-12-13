@@ -1,5 +1,7 @@
 #ifdef _MSC_VER
 #include "stdafx.h"
+#include "D3D12CpuProfile.h"
+#include "D3D12VertexRange.h"
 #include "D3D12ResourceStates.h"
 #include "stdafx_d3d12.h"
 
@@ -60,6 +62,7 @@ void D3D12GSRender::upload_and_bind_scale_offset_matrix(size_t descriptorIndex)
 	std::memcpy(constants.textures, &m_ctx->program.fragment_program.texture_params, sizeof(constants.textures));
 	std::memcpy(constants.input_attributes, m_vertex_layout_state.data(), sizeof(constants.input_attributes));
 	constants.vertex_index_offset = m_vertex_index_offset;
+    constants.vertex_base_index = m_vertex_range_base;
 	for (u32 unit = 0; unit < 4; ++unit)
 	{
 		const auto& texture = m_ctx->register_state->vertex_textures[unit];
@@ -173,6 +176,7 @@ D3D12_CONSTANT_BUFFER_VIEW_DESC D3D12GSRender::upload_fragment_shader_constants(
 std::tuple<bool, size_t, std::vector<D3D12_SHADER_RESOURCE_VIEW_DESC>>
 D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* command_list)
 {
+    d3d12::profile::scope profiling(d3d12::profile::vertex_upload);
     auto& clause = m_ctx->register_state->current_draw_clause;
     rsx::vertex_input_layout layout;
     layout.set_context(m_ctx);
@@ -180,6 +184,8 @@ D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* comma
     u32 count = clause.command == rsx::draw_command::inlined_array
         ? 0 : clause.get_elements_count();
     u32 vertex_count = count;
+    u32 minimum_vertex = 0;
+    m_vertex_range_base = 0;
     bool indexed = clause.command == rsx::draw_command::indexed;
     m_vertex_index_offset = indexed || clause.command == rsx::draw_command::inlined_array
         ? 0 : clause.min_index();
@@ -212,6 +218,7 @@ D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* comma
             {
                 ensure(assembled.maximum != UINT32_MAX, "RSX index cannot address a 2^32 vertex stream");
                 vertex_count = assembled.maximum + 1;
+                minimum_vertex = assembled.minimum;
             }
         }
         else
@@ -240,18 +247,53 @@ D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* comma
         vertex_count += m_vertex_index_offset;
     }
     if (!count) return {indexed, 0, {}};
-    const auto [persistent_bytes, volatile_bytes] = m_ctx->draw_processor.calculate_memory_requirements(layout, 0, vertex_count);
+    if(!indexed)minimum_vertex=m_vertex_index_offset;
+    // Emulated array primitives become indexed above, but retain the original
+    // array origin in vertex_index_offset rather than in their generated indices.
+    if(clause.command==rsx::draw_command::array)minimum_vertex=m_vertex_index_offset;
+    static const bool full_window=[] {const char* root=std::getenv("RPCS3_XBOX_TEST_ROOT");return root&&std::ifstream(std::string(root)+"/vertex-window-off").good();}();
+    bool compact=minimum_vertex && !full_window && !clause.is_immediate_draw &&
+        clause.command!=rsx::draw_command::inlined_array && !m_ctx->register_state->vertex_data_base_index();
+    // Keep division/modulo and immediate streams on their existing path. This
+    // first optimization only rebases unit-frequency persistent array fetches.
+    for(u32 i=0;compact&&i<16;++i)
+        if((m_ctx->program.vp_metadata.referenced_inputs_mask&(1u<<i)) &&
+            layout.attribute_placement[i]==rsx::attribute_buffer_placement::persistent)
+        {
+            const auto& attribute=m_ctx->register_state->vertex_arrays_info[i];
+            if(attribute.stride() && attribute.frequency()>1)compact=false;
+        }
+    const u32 full_vertex_count=vertex_count;
+    const auto window=d3d12::plan_vertex_window(minimum_vertex,vertex_count,compact);
+    m_vertex_range_base=window.first;vertex_count=window.count;
+    const auto [persistent_bytes, volatile_bytes] = m_ctx->draw_processor.calculate_memory_requirements(layout, window.first, vertex_count);
     const usz volatile_base = utils::align(persistent_bytes, 4u);
     const usz total = std::max<usz>(4,utils::align(volatile_base + volatile_bytes, 4u));
 	m_timers.buffer_upload_size += total;
-    d3d12::reserve_buffer(m_device.Get(), m_vertex_buffer_data, total,
+    if(d3d12::profile::enabled())
+    {
+        uint64_t avoided=0;
+        if(window.first)
+        {
+            const auto full=m_ctx->draw_processor.calculate_memory_requirements(layout,0,full_vertex_count);
+            const usz full_bytes=std::max<usz>(4,utils::align(utils::align(full.first,4u)+full.second,4u));
+            ensure(full_bytes>=total);avoided=full_bytes-total;
+        }
+        d3d12::profile::vertex_upload_stats(total,avoided,window.first!=0);
+    }
+
+    // Dynamic vertex streams are already written into the fenced upload arena.
+    // Reading them there avoids a whole-buffer COPY_DEST/read transition pair
+    // between every draw. The diagnostic marker keeps an A/B reference path.
+    const bool copy_vertices=!m_direct_vertex_upload;
+    if(copy_vertices)d3d12::reserve_buffer(m_device.Get(), m_vertex_buffer_data, total,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, [this](ComPtr<ID3D12Resource> old) {
             get_current_resource_storage().dirty_textures.push_back(std::move(old));
         });
     const auto offset = m_buffer_data.alloc<256>(total);
     auto* data = m_buffer_data.map<std::byte>(offset);
     std::memset(data, 0, total);
-    m_ctx->draw_processor.write_vertex_data_to_memory(layout, 0, vertex_count,
+    m_ctx->draw_processor.write_vertex_data_to_memory(layout, window.first, vertex_count,
         persistent_bytes ? data : nullptr, volatile_bytes ? data + volatile_base : nullptr);
 	if (g_cfg.video.debug_output && total >= 32)
 	{
@@ -263,9 +305,11 @@ D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* comma
 		}
 	}
     m_vertex_layout_state.fill(0);
-    m_ctx->draw_processor.fill_vertex_layout_state(layout, m_ctx->program.vp_metadata, 0, vertex_count,
+    m_ctx->draw_processor.fill_vertex_layout_state(layout, m_ctx->program.vp_metadata, window.first, vertex_count,
         m_vertex_layout_state.data(), 0, ::narrow<u32>(volatile_base));
     m_buffer_data.unmap(CD3DX12_RANGE(offset, offset + total));
+    if(copy_vertices)
+    {
     const auto before = CD3DX12_RESOURCE_BARRIER::Transition(m_vertex_buffer_data.Get(),
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     d3d12::barriers::record(command_list,1, &before);
@@ -274,10 +318,17 @@ D3D12GSRender::upload_and_set_vertex_index_data(ID3D12GraphicsCommandList* comma
     const auto after = CD3DX12_RESOURCE_BARRIER::Transition(m_vertex_buffer_data.Get(),
         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     d3d12::barriers::record(command_list,1, &after);
+    }
+    else
+    {
+        m_vertex_buffer_data=m_buffer_data.get_heap();
+        get_current_resource_storage().trace.note("VertexUploadDirect",total,offset,m_vertex_buffer_data->GetDesc().Width,m_buffer_data.get_heap()->GetDesc().Width);
+    }
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     view.Format = DXGI_FORMAT_R32_TYPELESS;
     view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    view.Buffer.FirstElement=copy_vertices?0:offset/4;
     view.Buffer.NumElements = ::narrow<UINT>(total / 4);
     view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
     return {indexed, count, {view}};
