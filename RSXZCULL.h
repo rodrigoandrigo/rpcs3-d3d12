@@ -107,7 +107,10 @@ namespace rsx
 			virtual void begin_occlusion_query(occlusion_query_info* /*query*/) {}
 			virtual void end_occlusion_query(occlusion_query_info* /*query*/) {}
 			virtual bool check_occlusion_query_status(occlusion_query_info* /*query*/) { return true; }
-			virtual void get_occlusion_query_result(occlusion_query_info* query) { query->result = -1; }
+            // The fallback promises visibility, not a measured sample count.
+            // UINT32_MAX is also commonly used by guests as an unfinished-report
+            // marker and survives accurate ZPASS conversion at native scale.
+            virtual void get_occlusion_query_result(occlusion_query_info* query) { query->result = 1; }
 			virtual void discard_occlusion_query(occlusion_query_info* /*query*/) {}
 		};
 
@@ -186,6 +189,9 @@ namespace rsx
 
 			ZCULL_control(const ZCULL_control&) = delete;
 			ZCULL_control& operator=(const ZCULL_control&) = delete;
+
+            // Caller holds the RSX engine lock. Read-only diagnostic snapshot.
+            void dump_state(std::string& text);
 
 			// Attach the host query provider. nullptr attaches the null provider.
 			// Safe at any time, with queries in flight: the queries the old provider was running complete as "always visible".

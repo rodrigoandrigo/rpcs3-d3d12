@@ -650,6 +650,18 @@ namespace rsx
 				return;
 			}
 
+#ifdef RPCS3_UWP
+            // Bounded tracing for isolated diagnostic runs only. Report values
+            // and timestamps must be correlated with the guest's waiting queue.
+            if (std::getenv("RPCS3_XBOX_TEST_ROOT"))
+            {
+                static u64 report_number = 0;
+                const u64 number = ++report_number;
+                if (number <= 256 || (number % 4096) == 0)
+                    rsx_log.notice("Diagnostic RSX report: n=%llu type=%u sink=0x%x", number, type, vm::cast(address_ptr));
+            }
+#endif
+
 			switch (type)
 			{
 			case CELL_GCM_ZPASS_PIXEL_CNT:

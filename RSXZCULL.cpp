@@ -10,6 +10,15 @@ namespace rsx
 	{
 		static occlusion_query_provider s_null_provider;
 
+        struct diagnostic_report_write
+        {
+            u64 timestamp;
+            u32 type;
+            u32 value;
+        };
+        // Accessed only by the RSX engine, including dump_state's locked caller.
+        static std::unordered_map<u32,diagnostic_report_write> s_diagnostic_report_writes;
+
 		ZCULL_control::ZCULL_control()
 			: m_provider(&s_null_provider)
 		{
@@ -24,6 +33,29 @@ namespace rsx
 				stat.flags = stat.result = 0;
 			}
 		}
+
+        void ZCULL_control::dump_state(std::string& text)
+        {
+            std::scoped_lock lock(m_pages_mutex);
+            fmt::append(text,"ZCULL pending=%u critical=%d main_accessed=%d local_accessed=%d active=%d stats=%d zpass=%d\n",
+                m_pending_writes.size(),+m_critical_reports_in_flight,+m_pages_accessed[1],+m_pages_accessed[0],host_queries_active,stats_enabled,zpass_count_enabled);
+            for(usz i=0;i<m_pending_writes.size();++i)
+            {
+                if(i>=16 && i+16<m_pending_writes.size())continue;
+                const auto& writer=m_pending_writes[i];
+                const auto* query=writer.query;
+                fmt::append(text,"ZCULL writer[%u] sink=0x%x type=%u counter=%u forwarded=%d query=%d draws=%u orphaned=%d pending=%d sync=%llu\n",
+                    i,static_cast<u32>(writer.sink),writer.type,writer.counter_tag,writer.forwarder!=nullptr,query!=nullptr,
+                    query?query->num_draws:0,query?query->orphaned:false,query?query->pending:false,writer.sync_tag);
+            }
+            for(const auto& [address,record]:s_diagnostic_report_writes)
+            {
+                if(!vm::check_addr(address,vm::page_readable,sizeof(CellGcmReportData)))continue;
+                const auto current=vm::get_super_ptr<atomic_t<CellGcmReportData>>(address)->load();
+                fmt::append(text,"ZCULL completed sink=0x%x type=%u written_value=0x%x written_time=%llu current_value=0x%x current_time=%llu\n",
+                    address,record.type,record.value,record.timestamp,static_cast<u32>(current.value),static_cast<u64>(current.timer));
+            }
+        }
 
 		void ZCULL_control::set_provider(occlusion_query_provider* provider)
 		{
@@ -82,7 +114,7 @@ namespace rsx
 			if (query->orphaned)
 			{
 				// Same result as the null provider
-				query->result = umax;
+				query->result = 1;
 				return;
 			}
 
@@ -457,6 +489,11 @@ namespace rsx
 			rsx::reservation_lock<true> lock(sink, 16);
 			auto report = vm::get_super_ptr<atomic_t<CellGcmReportData>>(sink);
 			report->store({timestamp, value, 0});
+            if(std::getenv("RPCS3_XBOX_TEST_ROOT"))
+            {
+                if(s_diagnostic_report_writes.size()<4096 || s_diagnostic_report_writes.contains(static_cast<u32>(sink)))
+                    s_diagnostic_report_writes[static_cast<u32>(sink)]={timestamp,type,value};
+            }
 		}
 
 		void ZCULL_control::write(queued_report_write* writer, u64 timestamp, u32 value)
