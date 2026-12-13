@@ -10,6 +10,17 @@
 
 namespace d3d12
 {
+// Allocation geometry is immutable for an existing resource. Store the driver's
+// result on that COM identity rather than querying layout again every frame.
+inline constexpr GUID allocation_size_tag{0xcdb004bc,0xc978,0x45b6,{0x82,0x96,0x51,0x19,0xb5,0x8e,0x03,0x43}};
+inline uint64_t resource_allocation_bytes(ID3D12Device* device,ID3D12Resource* resource)
+{
+    uint64_t bytes=0;UINT size=sizeof(bytes);
+    if(SUCCEEDED(resource->GetPrivateData(allocation_size_tag,&size,&bytes))&&size==sizeof(bytes)&&bytes)return bytes;
+    const auto desc=resource->GetDesc();bytes=device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+    if(!bytes||bytes==UINT64_MAX)throw std::runtime_error("Invalid GPU allocation footprint");
+    resource->SetPrivateData(allocation_size_tag,sizeof(bytes),&bytes);return bytes;
+}
 // Adapted retirement/budget policy from ps3recomp: caches may forget an object,
 // but recording/executing commands retain it to a verified completion boundary.
 class gpu_references
@@ -29,10 +40,7 @@ public:
     void hold(ID3D12Device* device, ID3D12Resource* object)
     {
         if (!object || objects.find(object) != objects.end()) return;
-        auto desc = object->GetDesc();
-        const auto info = device->GetResourceAllocationInfo(0, 1, &desc);
-        if (info.SizeInBytes == UINT64_MAX) throw std::runtime_error("Invalid GPU allocation footprint");
-        hold(object, info.SizeInBytes);
+        hold(object, resource_allocation_bytes(device,object));
     }
     uint64_t bytes() const { return total; }
     size_t size() const { return objects.size(); }

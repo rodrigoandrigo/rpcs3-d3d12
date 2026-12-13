@@ -17,6 +17,7 @@ struct assembled_indices
     std::vector<uint32_t> values;
     D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     uint32_t maximum = 0;
+    uint32_t minimum = UINT32_MAX;
 };
 inline uint64_t assembly_capacity(primitive mode,uint32_t count)
 {
@@ -39,7 +40,7 @@ template<class Read> assembled_indices assemble_indices(primitive mode,uint32_t 
     out.values.reserve(size_t(capacity));
     out.topology=mode==primitive::points ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST :
         (mode==primitive::lines||mode==primitive::line_loop||mode==primitive::line_strip) ? D3D_PRIMITIVE_TOPOLOGY_LINELIST : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-    auto emit=[&](uint32_t index){out.values.push_back(index);out.maximum=(std::max)(out.maximum,index);};
+    auto emit=[&](uint32_t index){out.values.push_back(index);out.maximum=(std::max)(out.maximum,index);out.minimum=(std::min)(out.minimum,index);};
     uint32_t first=0,previous=0,held=0,odd=0,pending[4]{};
     auto close_loop=[&]{if(mode==primitive::line_loop&&held>=2){emit(previous);emit(first);}};
     for(uint32_t i=0;i<count;++i)

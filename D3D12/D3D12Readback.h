@@ -63,7 +63,7 @@ inline readback_plane download_plane(ID3D12Device* device, ID3D12CommandQueue* q
     UINT rows = 0;
     UINT64 row_bytes = 0, size = 0;
     device->GetCopyableFootprints(&desc, subresource, 1, 0, &footprint, &rows, &row_bytes, &size);
-    if (!size || size == UINT64_MAX || size > SIZE_MAX || row_bytes > SIZE_MAX / (std::max)(1u, rows))
+    if (!size || size == UINT64_MAX || size > SIZE_MAX || row_bytes > SIZE_MAX / ((std::max)(UINT64(1), UINT64(rows)*footprint.Footprint.Depth)))
         throw std::runtime_error("Invalid D3D12 readback footprint");
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_READBACK;
@@ -121,12 +121,13 @@ inline readback_plane download_plane(ID3D12Device* device, ID3D12CommandQueue* q
     // Compressed formats have four pixel rows per storage row.
     result.height = footprint.Footprint.Height;
     result.row_bytes = static_cast<std::size_t>(row_bytes);
-    result.bytes.resize(result.row_bytes * rows);
+    const UINT64 total_rows = UINT64(rows) * footprint.Footprint.Depth;
+    result.bytes.resize(result.row_bytes * static_cast<std::size_t>(total_rows));
     const D3D12_RANGE range{0, static_cast<SIZE_T>(size)};
     void* mapped = nullptr;
     readback_check(staging->Map(0, &range, &mapped));
-    for (UINT row = 0; row < rows; ++row)
-        std::memcpy(result.bytes.data() + row * result.row_bytes,
+    for (UINT64 row = 0; row < total_rows; ++row)
+        std::memcpy(result.bytes.data() + static_cast<std::size_t>(row) * result.row_bytes,
             static_cast<const std::byte*>(mapped) + footprint.Offset + row * footprint.Footprint.RowPitch,
             result.row_bytes);
     const D3D12_RANGE no_writes{0, 0};

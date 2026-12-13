@@ -12,6 +12,7 @@
 #include "D3D12Formats.h"
 #include "D3D12MaskedClear.h"
 #include "D3D12Readback.h"
+#include "D3D12ByteOrder.h"
 #include "D3D12MSAA.h"
 #include "D3D12SamplePositions.h"
 #include "D3D12SurfaceRestore.h"
@@ -120,6 +121,7 @@ void D3D12GSRender::clear_surface(u32 arg)
 	const auto& clear = m_ctx->draw_state.clear;
 	arg = (clear.mask & 3u) | clear.color_mask;
 	if ((arg & 0xf3) == 0) return;
+    m_feedback_snapshots.invalidate_all(); m_depth_aliases.invalidate_all(); m_half_aliases.invalidate_all(); m_volume_aliases.invalidate_all();
 	const auto& clip = m_ctx->draw_state.scissor;
 	const D3D12_RECT scissor{clip.x1, clip.y1, clip.x2, clip.y2};
 	reclaim_batch_capacity();
@@ -135,7 +137,7 @@ void D3D12GSRender::clear_surface(u32 arg)
         for (const auto& target : m_rtts.m_bound_render_targets)
             if (target.second && m_frame_motion_targets.contains(target.second))
                 m_incomplete_motion_targets.insert(target.second);
-	watch_bound_surfaces();
+	watch_bound_surfaces(true,true);
 
 	std::chrono::time_point<steady_clock> rtt_duration_end = steady_clock::now();
 	m_timers.prepare_rtt_duration += std::chrono::duration_cast<std::chrono::microseconds>(rtt_duration_end - rtt_duration_start).count();
@@ -331,6 +333,10 @@ void D3D12GSRender::restore_bound_surfaces(std::span<const u64> preserved)
 	for (const auto& [key, record] : m_watched_surfaces)
 	{
 		if (std::find(preserved.begin(), preserved.end(), key) != preserved.end()) continue;
+        // Binding changes alone do not alter texels. Restoring a newly
+        // allocated attachment does, so invalidate only that resource.
+        m_feedback_snapshots.invalidate(record.resource.Get()); m_depth_aliases.invalidate(record.resource.Get());
+        m_half_aliases.invalidate(record.resource.Get()); m_volume_aliases.invalidate(record.resource.Get());
 		const auto desc = record.resource->GetDesc();
 		const u32 sx = desc.SampleDesc.Count > 1 ? 2 : 1;
 		const u32 sy = desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1;
@@ -412,9 +418,7 @@ namespace
     }
     void reverse_components(std::vector<std::byte>& bytes, usz size)
     {
-        ensure(size && bytes.size() % size == 0);
-        for (usz offset = 0; offset < bytes.size(); offset += size)
-            std::reverse(bytes.begin() + offset, bytes.begin() + offset + size);
+        d3d12::reverse_components(bytes.data(), bytes.size(), size);
     }
     void write_pitched(u32 address, const std::vector<std::byte>& bytes, usz row_bytes, usz pitch, usz rows)
     {
