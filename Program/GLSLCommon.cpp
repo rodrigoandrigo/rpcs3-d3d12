@@ -1,6 +1,7 @@
 #include "stdafx.h"
 
 #include "GLSLCommon.h"
+#include "ShaderFunctionExpressions.h"
 #include "RSXFragmentProgram.h"
 
 #include "Emu/RSX/Utils/color_utils.hpp"
@@ -549,28 +550,9 @@ namespace glsl
 
 	std::string getFunctionImpl(FUNCTION f)
 	{
+        if(auto expression=rsx::common_math_expression(f))return *expression;
 		switch (f)
 		{
-		case FUNCTION::DP2:
-			return "$Ty(dot($0.xy, $1.xy))";
-		case FUNCTION::DP2A:
-			return "$Ty(dot($0.xy, $1.xy) + $2.x)";
-		case FUNCTION::DP3:
-			return "$Ty(dot($0.xyz, $1.xyz))";
-		case FUNCTION::DP3_PRECISE:
-			return "$Ty(fma($0.x, $1.x, fma($0.y, $1.y, $0.z * $1.z)))";
-		case FUNCTION::DP4:
-			return "$Ty(dot($0, $1))";
-		case FUNCTION::DPH:
-			return "$Ty(dot(vec4($0.xyz, 1.0), $1))";
-		case FUNCTION::SFL:
-			return "$Ty(0.)";
-		case FUNCTION::STR:
-			return "$Ty(1.)";
-		case FUNCTION::FRACT:
-			return "fract($0)";
-		case FUNCTION::REFL:
-			return "reflect($0, $1)";
 		case FUNCTION::TEXTURE_SAMPLE1D:
 			return "TEX1D($_i, $0.x)";
 		case FUNCTION::TEXTURE_SAMPLE1D_BIAS:
