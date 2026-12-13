@@ -1,6 +1,7 @@
 #ifdef _MSC_VER
 #include "stdafx.h"
 #include "D3D12CpuProfile.h"
+#include "Utilities/RuntimeMenuProbe.h"
 #include "D3D12VolumeAlias.h"
 #include "D3D12SamplerBank.h"
 #include "D3D12TextureUpload.h"
@@ -250,6 +251,10 @@ void D3D12GSRender::write_texture_binding(u32 slot, ID3D12Resource* resource,
         ++d3d12::sampler_epoch();
 		cached.sampler=sampler; cached.sampler_handle=sampler_handle; cached.sampler_valid=true;
 	}
+    cached.anisotropy_override=g_cfg.video.anisotropic_level_override.get();
+    cached.lod_bias_override=g_cfg.video.texture_lod_bias.get();
+    cached.strict_rendering=!!g_cfg.video.strict_rendering_mode;
+    if(menu_probe::enabled())menu_probe::emit("gpu_sampler",fmt::format("{\"filter\":%u,\"anisotropy\":%u,\"bias\":%f,\"min_lod\":%f,\"max_lod\":%f}",u32(sampler.Filter),sampler.MaxAnisotropy,sampler.MipLODBias,sampler.MinLOD,sampler.MaxLOD));
 }
 
 template <typename Texture>
@@ -746,9 +751,11 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 
         mark(d3d12::profile::texture_view);
         // CPU writes still revalidate texture contents above. Only the sampler
-        // depends exclusively on register state, so reuse its decoded value.
+        // depends on both guest registers and the live menu overrides.
         const auto& binding=m_cpu_texture_bindings[slot];
-        auto sampler = !registers_dirty&&guest_sampler[slot]&&binding.sampler_valid
+        const bool same_overrides=binding.anisotropy_override==g_cfg.video.anisotropic_level_override.get()&&
+            binding.lod_bias_override==g_cfg.video.texture_lod_bias.get()&&binding.strict_rendering==!!g_cfg.video.strict_rendering_mode;
+        auto sampler = !registers_dirty&&guest_sampler[slot]&&binding.sampler_valid&&same_overrides
             ? binding.sampler : get_sampler_desc(textures[i]);
         guest_sampler[slot]=true;
 		if constexpr (std::is_same_v<Texture, rsx::fragment_texture>)

@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "overlay_message.h"
 #include "overlay_loading_icon.hpp"
+#include "Emu/system_config.h"
 
 namespace rsx
 {
@@ -11,6 +12,7 @@ namespace rsx
 
 		void show_shader_compile_notification()
 		{
+			if(!g_cfg.misc.show_shader_compilation_hint)return;
 			if (!s_shader_loading_icon24)
 			{
 				// Creating the icon requires FS read, so it is important to cache it
@@ -28,6 +30,7 @@ namespace rsx
 
 		std::shared_ptr<atomic_t<u32>> show_ppu_compile_notification()
 		{
+			if(!g_cfg.misc.show_ppu_compilation_hint)return {};
 			if (!s_ppu_loading_icon24)
 			{
 				// Creating the icon requires FS read, so it is important to cache it

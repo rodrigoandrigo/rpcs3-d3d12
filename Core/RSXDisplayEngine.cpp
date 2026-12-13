@@ -3,6 +3,7 @@
 #include "RSXDisplayEngine.h"
 #include "RSXDisplayOutput.h"
 #include "RSXPowerMgmt.h"
+#include "Utilities/RuntimeMenuProbe.h"
 
 #include "Emu/RSX/RSXThread.h"
 #ifdef RPCS3_UWP
@@ -305,6 +306,12 @@ namespace rsx
 
 	void display_engine::post_vblank_event(u64 post_event_time)
 	{
+        if(menu_probe::enabled())
+        {
+            static thread_local u64 previous=0,actual_previous=0;const u64 actual=get_system_time();
+            if(previous)menu_probe::emit("vblank_event",fmt::format("{\"scheduled_period_us\":%llu,\"actual_period_us\":%llu}",post_event_time-previous,actual-actual_previous));
+            previous=post_event_time;actual_previous=actual;
+        }
 		vblank_count++;
 
 		if (m_pump->isHLE)
@@ -467,6 +474,7 @@ namespace rsx
 		const u64 max_preempt_count = g_cfg.core.max_cpu_preempt_count_per_frame;
 		if (!max_preempt_count)
 		{
+            if(menu_probe::enabled())menu_probe::emit("cpu_preemption",std::string("{\"effective_count\":0}"));
 			frame_times.clear();
 			lv2_obj::set_yield_frequency(0, 0);
 			return;
@@ -555,6 +563,7 @@ namespace rsx
 		}
 
 		frame_times.pop_front();
+        if(menu_probe::enabled())menu_probe::emit("cpu_preemption",fmt::format("{\"effective_count\":%llu}",preempt_count));
 		frame_times.push_back(frame_time_t{preempt_count, current_time, current_tsc});
 	}
 

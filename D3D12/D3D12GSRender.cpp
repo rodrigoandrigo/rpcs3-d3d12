@@ -1,6 +1,9 @@
 #ifdef _MSC_VER
 #include "stdafx.h"
 #include "D3D12CpuProfile.h"
+#include "Utilities/RuntimeMenuProbe.h"
+#include "../Overlays/overlay_debug_overlay.h"
+#include "Input/pad_thread.h"
 #include "D3D12VolumeAlias.h"
 #include "D3D12SamplerBank.h"
 #include "D3D12ResourceStates.h"
@@ -1392,6 +1395,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
         finish_scene_capture(nullptr,0,0);return false;
     }
     // UI refreshes do not modify guest surfaces or advance their lifetime.
+    m_ctx->rsxthr->display_ctrl().evaluate_cpu_usage_reduction_limits();
     m_feedback_snapshots.invalidate_all(); m_depth_aliases.invalidate_all(); m_half_aliases.invalidate_all(); m_volume_aliases.clear();
     ensure(info.buffer < std::size(m_ctx->display_buffers));
     const auto& display = m_ctx->display_buffers[info.buffer];
@@ -1470,8 +1474,17 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
         storage.dirty_textures.push_back(std::move(resolved));
     }
     const auto postprocess = d3d12::presentation().postprocess();
-    const UINT width = d3d12::display_extent(postprocess.width, m_frame ? static_cast<UINT>(std::max(0,m_frame->client_width())) : 0, static_cast<UINT>(display.width));
-    const UINT height = d3d12::display_extent(postprocess.height, m_frame ? static_cast<UINT>(std::max(0,m_frame->client_height())) : 0, static_cast<UINT>(display.height));
+    const UINT canvas_width = d3d12::display_extent(postprocess.width, m_frame ? static_cast<UINT>(std::max(0,m_frame->client_width())) : 0, static_cast<UINT>(display.width));
+    const UINT canvas_height = d3d12::display_extent(postprocess.height, m_frame ? static_cast<UINT>(std::max(0,m_frame->client_height())) : 0, static_cast<UINT>(display.height));
+    UINT width=canvas_width,height=canvas_height;
+    if(!g_cfg.video.stretch_to_display_area&&display.width&&display.height&&postprocess.color_space==d3d12::output_color_space::srgb)
+    {
+        if(u64(width)*display.height>u64(height)*display.width)width=std::max(1u,UINT(u64(height)*display.width/display.height));
+        else height=std::max(1u,UINT(u64(width)*display.height/display.width));
+    }
+    const auto output_mode=g_cfg.video.output_scaling.get();
+    const bool fsr1=output_mode==output_scaling_mode::fsr&&width>=source->GetDesc().Width&&height>=source->GetDesc().Height;
+    bool applied_fsr1=false;
     ensure(width && height);
     if (postprocess.color_space != d3d12::output_color_space::srgb && postprocess.transfer == d3d12::source_transfer::linear)
     {
@@ -1500,6 +1513,17 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
                 mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             }
         }
+        else if(fsr1)
+        {
+            applied_fsr1=true;
+            auto pass=d3d12::run_spatial_pass(m_device.Get(),commands,source,D3D12_RESOURCE_STATE_GENERIC_READ,
+                width,height,d3d12::spatial_pass::fsr1,m_spatial_pipelines,d3d12::display_component_mapping(ram_source));
+            output=pass->image;storage.temporary_passes.push_back(std::move(pass));
+            auto sharpen=d3d12::run_spatial_pass(m_device.Get(),commands,output.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                width,height,d3d12::spatial_pass::rcas,m_spatial_pipelines,D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                g_cfg.video.rcas_sharpening_intensity.get()/100.f);
+            output=sharpen->image;storage.temporary_passes.push_back(std::move(sharpen));
+        }
         else
         {
             CHECK_HRESULT(m_device->CreateCommittedResource(
@@ -1521,7 +1545,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
             m_device->CreateShaderResourceView(source, &srv,
                 CD3DX12_CPU_DESCRIPTOR_HANDLE(m_output_scaling_pass.texture_descriptor_heap->GetCPUDescriptorHandleForHeapStart()).Offset(m_frame_index, m_descriptor_stride_srv_cbv_uav));
             D3D12_SAMPLER_DESC sampler{};
-            sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+            sampler.Filter = output_mode==output_scaling_mode::nearest?D3D12_FILTER_MIN_MAG_MIP_POINT:D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
             sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
             sampler.MaxLOD = D3D12_FLOAT32_MAX;
             sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
@@ -1575,6 +1599,13 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
             output = pass->image;storage.temporary_passes.push_back(std::move(pass));
         }
     }
+    if(width!=canvas_width||height!=canvas_height)
+    {
+        auto pass=d3d12::run_spatial_pass(m_device.Get(),commands,output.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            canvas_width,canvas_height,d3d12::spatial_pass::letterbox,m_spatial_pipelines);
+        output=pass->image;storage.temporary_passes.push_back(std::move(pass));
+    }
+    if(menu_probe::enabled())menu_probe::emit("gpu_presentation",fmt::format("{\"mode\":%u,\"fsr1_easu_rcas\":%s,\"sharpness\":%f,\"content_width\":%u,\"content_height\":%u,\"canvas_width\":%u,\"canvas_height\":%u}",u32(output_mode),applied_fsr1?"true":"false",applied_fsr1?g_cfg.video.rcas_sharpening_intensity.get()/100.f:0.f,width,height,canvas_width,canvas_height));
     if (bound)
         d3d12::barriers::record(commands,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(original_source,
             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET)));
@@ -1582,7 +1613,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     d3d12::runtime::command_descriptors=storage.descriptors_heap_index;
     d3d12::runtime::command_samplers=storage.current_sampler_index;
     d3d12::runtime::command_segments=static_cast<unsigned>(storage.segments.pending());
-    d3d12::runtime::attempted_width=width;d3d12::runtime::attempted_height=height;
+    d3d12::runtime::attempted_width=canvas_width;d3d12::runtime::attempted_height=canvas_height;
     storage.close("guest_present");
     {d3d12::runtime::operation submitting(d3d12::runtime::stage::submit);storage.execute(m_command_queue.Get(),m_temporal_insertion?&*m_temporal_insertion:nullptr);}
     // Script-only same-frame comparison. Copy after submitting the producer so
@@ -1634,7 +1665,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     m_temporal_prefix_tainted=false;
     storage.dirty_textures.push_back(output); // retain through producer GPU completion
     d3d12::presentation().publish(output.Get(), postprocess.color_space, postprocess.white_nits);
-    d3d12::runtime::published(display.width,display.height,width,height);
+    d3d12::runtime::published(display.width,display.height,canvas_width,canvas_height);
     CHECK_HRESULT(m_command_queue->Signal(storage.frame_finished_fence.Get(), storage.fence_value));
     CHECK_HRESULT(storage.frame_finished_fence->SetEventOnCompletion(storage.fence_value++, storage.frame_finished_handle));
     storage.in_use = true;
@@ -1659,6 +1690,26 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     if (profile_frames % 120 == 0)
         rsx_log.notice("D3D12 upload profile: vertex_us=%llu texture_us=%llu vertex_bytes=%llu texture_bytes=%llu",
             m_timers.vertex_upload_duration, m_timers.texture_upload_duration, m_timers.buffer_upload_size, m_timers.texture_upload_bytes);
+    if(g_cfg.video.debug_overlay||g_cfg.io.pad_debug_overlay)
+    {
+        std::string text;
+        if(g_cfg.video.debug_overlay)text=fmt::format("D3D12 native | Guest %ux%u | Output %ux%u\nDraw calls: %u | PSO hits: %llu | PSO misses: %llu\n",u32(display.width),u32(display.height),canvas_width,canvas_height,m_timers.draw_calls_count,d3d12::runtime::pso_hits.load(),d3d12::runtime::pso_misses.load());
+        if(g_cfg.io.pad_debug_overlay)
+        {
+            std::lock_guard lock(pad::g_pad_mutex);
+            if(auto* thread=pad::get_pad_thread(true))
+            {
+                const auto& controller=thread->GetPads()[0];
+                if(controller)
+                {
+                    u32 buttons=0;for(const auto& button:controller->m_buttons)if(button.m_pressed)buttons|=button.m_outKeyCode;
+                    fmt::append(text,"Pad 1: status=%x buttons=%x sticks=%u,%u,%u,%u\n",controller->m_port_status,buttons,controller->m_sticks[0].m_value,controller->m_sticks[1].m_value,controller->m_sticks[2].m_value,controller->m_sticks[3].m_value);
+                    if(menu_probe::enabled())menu_probe::emit("input_state",fmt::format("{\"status\":%u,\"buttons\":%u,\"axis0\":%u,\"axis1\":%u,\"axis2\":%u,\"axis3\":%u}",controller->m_port_status,buttons,controller->m_sticks[0].m_value,controller->m_sticks[1].m_value,controller->m_sticks[2].m_value,controller->m_sticks[3].m_value));
+                }
+            }
+        }
+        rsx::overlays::set_debug_overlay_text(std::move(text));
+    }
     reset_timer();
     const auto profile_readback_start = steady_clock::now();
     if (m_frame && m_frame->can_consume_frame())

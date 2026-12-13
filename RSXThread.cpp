@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "RSXThread.h"
+#include "Utilities/RuntimeMenuProbe.h"
 
 #include "Capture/rsx_capture.h"
 #include "Common/surface_store.h"
@@ -1972,11 +1973,13 @@ namespace rsx
 
 	void thread::fifo_wake_delay(u64 div)
 	{
+        const u64 probe_begin=menu_probe::enabled()?get_system_time():0;
 		// TODO: Nanoseconds accuracy
 		u64 remaining = g_cfg.video.driver_wakeup_delay;
 
 		if (!remaining)
 		{
+            if(probe_begin)menu_probe::emit("rsx_wake",std::string("{\"wait_us\":0}"));
 			return;
 		}
 
@@ -2022,6 +2025,7 @@ namespace rsx
 
 			remaining = until - current;
 		}
+        if(probe_begin)menu_probe::emit("rsx_wake",fmt::format("{\"wait_us\":%llu}",get_system_time()-probe_begin));
 	}
 
 	u32 thread::get_fifo_cmd() const

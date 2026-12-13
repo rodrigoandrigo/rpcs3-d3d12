@@ -257,6 +257,9 @@ private:
 		D3D12_SAMPLER_DESC sampler{};
 		D3D12_CPU_DESCRIPTOR_HANDLE view_handle{}, sampler_handle{};
 		bool view_valid=false, sampler_valid=false;
+		u32 anisotropy_override=0;
+		double lod_bias_override=0;
+		bool strict_rendering=false;
 	};
 	std::array<cpu_texture_binding,20> m_cpu_texture_bindings{};
     d3d12::cpu_descriptor_cache m_cpu_descriptor_cache;

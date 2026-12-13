@@ -7,6 +7,8 @@
 #include <unordered_map>
 #include <cmath>
 #include "Utilities/File.h"
+#include "Utilities/RuntimeMenuProbe.h"
+#include <bit>
 #define STB_IMAGE_WRITE_STATIC
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
@@ -186,6 +188,24 @@ namespace d3d12::ui
 		{
 			manager->dispose(retired);
 			state.images.clear();
+		}
+		if(menu_probe::enabled())
+		{
+			u64 hash=14695981039346656037ull;unsigned vertices=0,guides=0;
+			float x0=float(width),y0=float(height),x1=0,y1=0,alpha=0;
+			std::string lines="[";bool first=true;
+			for(const auto& d:result->draws)
+			{
+				vertices+=d.command.verts.size();alpha=std::max(alpha,d.command.config.color.a);
+				if(d.command.config.primitives==primitive_type::line_strip){if(!first)lines+=",";first=false;lines+=std::to_string(d.command.verts.size());}
+				if(d.command.config.primitives==primitive_type::line_list)guides+=d.command.verts.size();
+				for(auto v:d.command.verts)
+				{
+					x0=std::min(x0,v[0]);y0=std::min(y0,v[1]);x1=std::max(x1,v[0]);y1=std::max(y1,v[1]);
+					for(unsigned c=0;c<4;++c){hash^=std::bit_cast<u32>(v[c]);hash*=1099511628211ull;}
+				}
+			}
+			menu_probe::emit("ui_draws",fmt::format("{\"commands\":%u,\"vertices\":%u,\"guide_vertices\":%u,\"lines\":%s],\"bbox\":[%f,%f,%f,%f],\"alpha\":%f,\"geometry_hash\":\"%llx\"}",u32(result->draws.size()),vertices,guides,lines,x0,y0,x1,y1,alpha,hash));
 		}
 		return result;
 	}

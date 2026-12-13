@@ -304,7 +304,7 @@ namespace rsx
 			{
 				m_fps_graph.set_title("Framerate: 00.0");
 				m_fps_graph.set_font_size(static_cast<u16>(m_font_size * 0.8));
-				m_fps_graph.set_color(convert_color_code(m_color_body, m_opacity));
+				m_fps_graph.set_color(convert_color_code(m_color_body));
 				m_fps_graph.set_guide_interval(10);
 			}
 
@@ -322,7 +322,7 @@ namespace rsx
 			{
 				m_frametime_graph.set_title("Frametime: 0.0");
 				m_frametime_graph.set_font_size(static_cast<u16>(m_font_size * 0.8));
-				m_frametime_graph.set_color(convert_color_code(m_color_body, m_opacity));
+				m_frametime_graph.set_color(convert_color_code(m_color_body));
 				m_frametime_graph.set_guide_interval(8);
 			}
 
@@ -692,12 +692,16 @@ namespace rsx
 
 			if (m_framerate_graph_enabled)
 			{
-				compiled_resources.add(m_fps_graph.get_compiled());
+				auto graph=m_fps_graph.get_compiled();
+				for(auto& command:graph.draw_commands)command.config.color.a*=m_opacity;
+				compiled_resources.add(graph);
 			}
 
 			if (m_frametime_graph_enabled)
 			{
-				compiled_resources.add(m_frametime_graph.get_compiled());
+				auto graph=m_frametime_graph.get_compiled();
+				for(auto& command:graph.draw_commands)command.config.color.a*=m_opacity;
+				compiled_resources.add(graph);
 			}
 
 			return compiled_resources;
