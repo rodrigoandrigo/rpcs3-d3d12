@@ -54,6 +54,10 @@ void D3D12GSRender::upload_and_bind_scale_offset_matrix(size_t descriptorIndex)
 	constants.alpha_ref = m_ctx->register_state->alpha_ref();
 	constants.alpha_func = static_cast<u32>(m_ctx->register_state->alpha_func());
 	const bool top_origin = m_ctx->register_state->shader_window_origin() == rsx::window_origin::top;
+    if(auto* image=active_framebuffer())
+    {const auto d=image->GetDesc();const auto guest=d3d12::guest_size(image);
+     constants.framebuffer_inverse_scale[0]=float(guest.width)/float(d.Width);
+     constants.framebuffer_inverse_scale[1]=float(guest.height)/float(d.Height);}
 	constants.wpos_scale = top_origin ? 1.f : -1.f;
 	constants.wpos_bias = top_origin ? 0.f : static_cast<float>(m_ctx->register_state->shader_window_height());
 	static_assert(sizeof(constants.textures) == sizeof(m_ctx->program.fragment_program.texture_params));
@@ -75,8 +79,8 @@ void D3D12GSRender::upload_and_bind_scale_offset_matrix(size_t descriptorIndex)
 			if (!target) target = m_rtts.get_texture_from_depth_stencil_if_applicable(address);
 			if (target)
 			{
-				physical[0] = float(target->GetDesc().Width);
-				physical[1] = float(target->GetDesc().Height);
+				physical[0] = float(d3d12::guest_size(target).width);
+				physical[1] = float(d3d12::guest_size(target).height);
 				if (target->GetDesc().SampleDesc.Count > 1)
 				{
 					physical[0] *= 2;

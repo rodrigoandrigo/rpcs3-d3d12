@@ -280,6 +280,12 @@ public:
 	void on_unbind_context(rsx::context* ctx) override;
 	void on_release_context_resources(rsx::context* ctx) override;
 	bool m_targets_dirty = true, m_targets_bound = false;
+    rsx::surface_scaling_config_t m_resolution_policy{};
+    ID3D12Resource* active_framebuffer() const
+    {
+        for(const auto& target:m_rtts.m_bound_render_targets)if(target.second)return target.second;
+        return m_rtts.m_bound_depth_stencil.second;
+    }
 	rsx::framebuffer_layout m_framebuffer_layout{};
 	virtual ~D3D12GSRender();
 

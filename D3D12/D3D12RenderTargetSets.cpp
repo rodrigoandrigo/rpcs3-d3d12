@@ -20,6 +20,23 @@
 #include "D3D12SurfaceRestore.h"
 #include "../Common/TextureUtils.h"
 
+namespace d3d12
+{
+rsx::surface_scaling_config_t resolution_policy()
+{
+    return {static_cast<u16>(g_cfg.video.strict_rendering_mode?100:g_cfg.video.resolution_scale_percent.get()),
+        static_cast<u16>(g_cfg.video.min_scalable_dimension.get())};
+}
+guest_extent host_size(UINT w,UINT h)
+{
+    const auto policy=resolution_policy();
+    const UINT scale=std::max(w,h)>policy.min_scalable_dimension?policy.scale_percent:100;
+    if(!w||!h||UINT64(w)*scale/100>D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION||UINT64(h)*scale/100>D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        throw std::invalid_argument("D3D12 scaled framebuffer exceeds texture dimension limit");
+    const auto [x,y]=rsx::apply_resolution_scale<true>(policy,u16(w),u16(h));return {x,y};
+}
+}
+
 namespace
 {
 	u32 get_max_depth_value(rsx::surface_depth_format2 format)
@@ -125,7 +142,7 @@ void D3D12GSRender::clear_surface(u32 arg)
 	if ((arg & 0xf3) == 0) return;
     m_feedback_snapshots.invalidate_all(); m_depth_aliases.invalidate_all(); m_half_aliases.invalidate_all(); m_volume_aliases.invalidate_all();
 	const auto& clip = m_ctx->draw_state.scissor;
-	const D3D12_RECT scissor{clip.x1, clip.y1, clip.x2, clip.y2};
+	D3D12_RECT scissor{clip.x1, clip.y1, clip.x2, clip.y2};
 	reclaim_batch_capacity();
     get_current_resource_storage().pending_gpu_work = true;
 
@@ -133,6 +150,9 @@ void D3D12GSRender::clear_surface(u32 arg)
 
 	std::chrono::time_point<steady_clock> rtt_duration_start = steady_clock::now();
 	prepare_render_targets(get_current_resource_storage().command_list.Get());
+    if(auto* image=active_framebuffer())
+    {const auto d=image->GetDesc();scissor=d3d12::scaled_rect(scissor,d3d12::guest_size(image),{UINT(d.Width),d.Height});}
+
 
 	if (!m_ctx->graphics_state.test(rsx::pipeline_state::rtt_config_valid)) return;
     if (m_object_motion_enabled && (arg & 0xf0))
@@ -221,6 +241,17 @@ void D3D12GSRender::clear_surface(u32 arg)
 
 void D3D12GSRender::prepare_render_targets(ID3D12GraphicsCommandList *copycmdlist)
 {
+    const auto policy=d3d12::resolution_policy();
+    if(policy!=m_resolution_policy)
+    {
+        // Commit GPU-owned contents with each resource's old guest geometry
+        // before retiring it. Settings never reinterpret outstanding resources.
+        std::vector<u32> addresses;
+        for(const auto& [key,record]:m_watched_surfaces)addresses.push_back(record.address);
+        for(auto address:addresses)synchronize_surface_memory(address,1,true);
+        copycmdlist=get_current_resource_storage().command_list.Get();
+        m_resolution_policy=policy;m_targets_dirty=true;
+    }
 	apply_surface_invalidations();
 	// Exit early if there is no rtt changes
 	if (!m_targets_dirty && !m_ctx->graphics_state.test(rsx::pipeline_state::rtt_config_dirty))
@@ -248,20 +279,27 @@ void D3D12GSRender::prepare_render_targets(ID3D12GraphicsCommandList *copycmdlis
 	const u64 rows = u64(layout.height) * (samples > 1 ? samples / 2 : 1);
 	u64 resident_bytes = 0;
 	for (const auto& [key, record] : m_watched_surfaces)
-		resident_bytes += u64(record.pitch) * record.resource->GetDesc().Height *
-			(record.resource->GetDesc().SampleDesc.Count > 1 ? record.resource->GetDesc().SampleDesc.Count / 2 : 1);
+    {
+        const auto desc=record.resource->GetDesc();
+        const u32 pixel_bytes=record.is_depth?
+            (desc.Format==DXGI_FORMAT_R32G8X24_TYPELESS?8:desc.Format==DXGI_FORMAT_R32_TYPELESS?4:2):
+            rsx::get_format_block_size_in_bytes(record.color);
+        // Eviction budgets count physical GPU storage; coherence ranges below
+        // still count original guest pitch/height. Scaling must not hide VRAM.
+        resident_bytes+=u64(desc.Width)*desc.Height*pixel_bytes*desc.SampleDesc.Count;
+    }
 	const bool trim = resident_bytes > 256ull * 1024 * 1024 || m_watched_surfaces.size() > 64;
 	std::vector<u32> retire;
 	for (const auto& [key, record] : m_watched_surfaces)
 	{
 		const auto desc = record.resource->GetDesc();
-		const u64 old_size = u64(record.pitch) * desc.Height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
+		const u64 old_size = u64(record.pitch) * d3d12::guest_size(record.resource.Get()).height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
 		bool conflict = false, reused = false;
 		const auto consider = [&](u32 address, u32 pitch, bool depth)
 		{
 			if (!address || u64(record.address) >= u64(address) + u64(pitch) * rows || u64(address) >= u64(record.address) + old_size) return;
 			const bool compatible = address == record.address && record.is_depth == depth && record.pitch == pitch &&
-				desc.Width == layout.width && desc.Height == layout.height && desc.SampleDesc.Count == samples &&
+				d3d12::guest_size(record.resource.Get()).width == layout.width && d3d12::guest_size(record.resource.Get()).height == layout.height && desc.SampleDesc.Count == samples &&
 				(depth ? record.depth == layout.depth_format : record.color == layout.color_format);
 			reused |= compatible;
 			conflict |= !compatible;
@@ -342,7 +380,8 @@ void D3D12GSRender::restore_bound_surfaces(std::span<const u64> preserved)
 		const auto desc = record.resource->GetDesc();
 		const u32 sx = desc.SampleDesc.Count > 1 ? 2 : 1;
 		const u32 sy = desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1;
-		const usz width = desc.Width * sx, rows = desc.Height * sy;
+		const auto guest_size=d3d12::guest_size(record.resource.Get());
+		const usz width = guest_size.width * sx, rows = guest_size.height * sy;
 		const usz pixel_size = record.is_depth
 			? (record.depth == rsx::surface_depth_format2::z16_uint || record.depth == rsx::surface_depth_format2::z16_float ? 2 : 4)
 			: rsx::get_format_block_size_in_bytes(record.color);
@@ -382,6 +421,11 @@ void D3D12GSRender::restore_bound_surfaces(std::span<const u64> preserved)
 				std::memcpy(pixels.data() + i * 4, &depth, 4);
 			}
 		}
+        if(guest_size.width!=desc.Width||guest_size.height!=desc.Height)
+        {
+            pixels=d3d12::resize_guest_grid(pixels,guest_size.width,guest_size.height,UINT(desc.Width),desc.Height,record.is_depth?4:UINT(pixel_size),desc.SampleDesc.Count);
+            if(!stencil.empty())stencil=d3d12::resize_guest_grid(stencil,guest_size.width,guest_size.height,UINT(desc.Width),desc.Height,1,desc.SampleDesc.Count);
+        }
 		auto restored = d3d12::restore_surface(m_device.Get(), get_current_resource_storage().command_list.Get(),
 			record.resource.Get(), record.is_depth ? get_depth_stencil_surface_format(record.depth) : get_color_surface_format(record.color), pixels, stencil, &m_sample_pipeline_cache);
 		if (d3d12::profile::enabled())
@@ -413,8 +457,18 @@ void rsx::render_targets::init(ID3D12Device *device)
 
 namespace
 {
+    d3d12::readback_plane normalize(ID3D12Resource* image,d3d12::readback_plane plane)
+    {
+        const auto desc=image->GetDesc();const auto guest=d3d12::guest_size(image);
+        if(guest.width==desc.Width&&guest.height==desc.Height)return plane;
+        const UINT sx=desc.SampleDesc.Count>1?2:1,sy=desc.SampleDesc.Count>1?desc.SampleDesc.Count/2:1;
+        const UINT bytes=UINT(plane.bytes.size()/(size_t(plane.width)*plane.height));
+        plane.bytes=d3d12::resize_guest_grid(plane.bytes,UINT(desc.Width),desc.Height,guest.width,guest.height,bytes,desc.SampleDesc.Count);
+        plane.width=guest.width*sx;plane.height=guest.height*sy;plane.row_bytes=size_t(plane.width)*bytes;
+        return plane;
+    }
     d3d12::readback_plane download(ID3D12Resource* surface, ID3D12Device* device,
-        ID3D12CommandQueue* queue, resource_storage& storage, D3D12_RESOURCE_STATES state, UINT plane, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache = nullptr, ID3D12Resource* staging = nullptr)
+        ID3D12CommandQueue* queue, resource_storage& storage, D3D12_RESOURCE_STATES state, UINT plane, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache = nullptr, ID3D12Resource* staging = nullptr, bool raw = false)
     {
         d3d12::profile::scope download_profiling(d3d12::profile::surface_download);
         if (surface->GetDesc().SampleDesc.Count > 1)
@@ -423,11 +477,11 @@ namespace
             auto samples = d3d12::expand_samples(device, storage.command_list.Get(), surface, state, depth, plane, cache, pattern);
             auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), samples->image.Get(), D3D12_RESOURCE_STATE_GENERIC_READ, 0,[&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);},staging);
             storage.set_new_command_list(true);
-            return result;
+            return raw?std::move(result):normalize(surface,std::move(result));
         }
         auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), surface, state, plane,[&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);},staging);
         storage.set_new_command_list(true);
-        return result;
+        return raw?std::move(result):normalize(surface,std::move(result));
     }
     void reverse_components(std::vector<std::byte>& bytes, usz size)
     {
@@ -482,7 +536,7 @@ void D3D12GSRender::dump_diagnostic_targets()
     const std::string folder=std::string(root)+fmt::format("/targets-%llu/",GetTickCount64());
     fs::create_path(folder);
     fs::file manifest(folder+"surfaces.csv",fs::rewrite);
-    manifest.write(std::string("id,address,depth,bound,source_format,plane_format,width,height,row_bytes,samples,file\n"));
+    manifest.write(std::string("id,address,depth,bound,source_format,plane_format,width,height,row_bytes,samples,file,guest_width,guest_height\n"));
     u32 index=0;
     u64 bytes=0;
     for (const auto& [key,record]:m_watched_surfaces)
@@ -492,13 +546,13 @@ void D3D12GSRender::dump_diagnostic_targets()
         bool bound=m_rtts.m_bound_depth_stencil.second==record.resource.Get();
         for (const auto& target:m_rtts.m_bound_render_targets) bound|=target.second==record.resource.Get();
         const auto state=bound?(record.is_depth?D3D12_RESOURCE_STATE_DEPTH_WRITE:D3D12_RESOURCE_STATE_RENDER_TARGET):D3D12_RESOURCE_STATE_GENERIC_READ;
-        const auto plane=download(record.resource.Get(),m_device.Get(),m_command_queue.Get(),get_current_resource_storage(),state,0,m_active_sample_pattern);
+        const auto plane=download(record.resource.Get(),m_device.Get(),m_command_queue.Get(),get_current_resource_storage(),state,0,m_active_sample_pattern,nullptr,nullptr,true);
         const std::string file=fmt::format("surface-%u.bin",index);
         fs::file output(folder+file,fs::rewrite);
         output.write(plane.bytes.data(),plane.bytes.size());
-        manifest.write(fmt::format("%u,%u,%u,%u,%u,%u,%u,%u,%llu,%u,%s\n",index,record.address,
+        manifest.write(fmt::format("%u,%u,%u,%u,%u,%u,%u,%u,%llu,%u,%s,%u,%u\n",index,record.address,
             record.is_depth,bound,u32(desc.Format),u32(plane.format),plane.width,plane.height,
-            u64(plane.row_bytes),desc.SampleDesc.Count,file));
+            u64(plane.row_bytes),desc.SampleDesc.Count,file,d3d12::guest_size(record.resource.Get()).width,d3d12::guest_size(record.resource.Get()).height));
         bytes+=plane.bytes.size(); ++index;
     }
     rsx_log.notice("D3D12 diagnostic targets: %u surfaces, %llu bytes, %s",index,bytes,folder);
@@ -581,7 +635,7 @@ void D3D12GSRender::copy_render_target_to_dma_location()
             auto [address, surface] = m_rtts.m_bound_render_targets[i];
             if (!surface || colors[i].empty()) continue;
             const auto desc = surface->GetDesc();
-            const UINT rows = desc.Height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
+            const UINT rows = d3d12::guest_size(surface).height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
             invalidate_address(address);
             write_pitched(address, colors[i], colors[i].size() / rows,
                 m_ctx->register_state->surface_pitch(::narrow<u32>(i)), rows);
@@ -592,7 +646,7 @@ void D3D12GSRender::copy_render_target_to_dma_location()
         auto data = copy_depth_stencil_buffer_to_memory();
         auto [address, surface] = m_rtts.m_bound_depth_stencil;
         const auto desc = surface->GetDesc();
-        const UINT rows = desc.Height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
+        const UINT rows = d3d12::guest_size(surface).height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
         if (!data[1].empty())
             for (usz i = 0; i < data[1].size(); ++i) data[0][i * 4 + 3] = data[1][i];
         invalidate_address(address);

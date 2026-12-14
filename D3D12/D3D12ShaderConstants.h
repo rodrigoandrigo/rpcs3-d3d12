@@ -35,7 +35,7 @@ namespace d3d12
         std::int32_t input_attributes[32]{};
         std::uint32_t vertex_index_offset{};
         std::uint32_t vertex_base_index{};
-        std::uint32_t vertex_reserved[2]{};
+        float framebuffer_inverse_scale[2]{1.f,1.f};
         float vertex_texture_scale[4][4]{};
     };
 
@@ -84,7 +84,7 @@ cbuffer SCALE_OFFSET : register(b0)
     uint4 input_attributes_blob[8];
     uint vertex_index_offset;
     uint vertex_base_index;
-    uint2 vertex_reserved;
+    float2 framebuffer_inverse_scale;
     float4 vertex_texture_scale[4];
 };
 )";

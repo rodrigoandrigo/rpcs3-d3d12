@@ -127,8 +127,11 @@ bool D3D12GSRender::resolve_sampler_state(rsx::flags32_t& invalidated_programs)
 			if (target)
 			{
 				const auto description = target->GetDesc();
-				physical[0] = float(description.Width);
-				physical[1] = float(description.Height);
+				// Normalized coordinates span the same guest image at every
+				// internal scale; using allocation pixels here crops multipass draws.
+				const auto guest=d3d12::guest_size(target);
+				physical[0] = float(guest.width);
+				physical[1] = float(guest.height);
 				if (description.SampleDesc.Count > 1)
 				{
 					physical[0] *= 2;

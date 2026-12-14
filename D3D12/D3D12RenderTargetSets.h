@@ -12,6 +12,8 @@
 #include "D3D12MemoryHelpers.h"
 #include "D3D12SurfaceRanges.h"
 #include "D3D12SamplePositions.h"
+#include "D3D12ResolutionScale.h"
+#include "../Utils/rsx_utils.h"
 
 namespace d3d12 { struct sample_pipeline_cache; }
 
@@ -298,6 +300,8 @@ struct render_target_traits
 		ID3D12Device* device, const std::array<float, 4> &clear_color, float, u8)
 	{
 		DXGI_FORMAT dxgi_format = get_color_surface_format(color_format);
+		const auto guest=d3d12::guest_extent{UINT(width),UINT(height)};
+		const auto host=d3d12::host_size(UINT(width),UINT(height));width=host.width;height=host.height;
 		ComPtr<ID3D12Resource> rtt;
 		rsx_log.warning("Creating RTT");
 
@@ -325,6 +329,7 @@ struct render_target_traits
 
 		std::wstring name = L"rtt_@" + std::to_wstring(address);
 		rtt->SetName(name.c_str());
+		d3d12::set_guest_size(rtt.Get(),guest.width,guest.height);
 
 		return rtt;
 	}
@@ -355,6 +360,8 @@ struct render_target_traits
 		ID3D12Device* device, const std::array<float, 4>& , float clear_depth, u8 clear_stencil)
 	{
 		D3D12_CLEAR_VALUE clear_depth_value = {};
+		const auto guest=d3d12::guest_extent{UINT(width),UINT(height)};
+		const auto host=d3d12::host_size(UINT(width),UINT(height));width=host.width;height=host.height;
 		clear_depth_value.DepthStencil.Depth = clear_depth;
 		clear_depth_value.DepthStencil.Stencil = clear_stencil;
 
@@ -378,6 +385,7 @@ struct render_target_traits
 			));
 		std::wstring name = L"ds_@" + std::to_wstring(address);
 		new_depth_stencil->SetName(name.c_str());
+		d3d12::set_guest_size(new_depth_stencil.Get(),guest.width,guest.height);
 
 		return new_depth_stencil;
 	}
@@ -404,13 +412,17 @@ struct render_target_traits
 	static
 	bool rtt_has_format_width_height(const ComPtr<ID3D12Resource> &rtt, surface_color_format surface_color_format, size_t width, size_t height, bool=false)
 	{
+		const auto guest=d3d12::guest_size(rtt.Get());if(guest.width!=width||guest.height!=height)return false;
 		DXGI_FORMAT dxgi_format = get_color_surface_format(surface_color_format);
+		const auto host=d3d12::host_size(UINT(width),UINT(height));width=host.width;height=host.height;
 		return rtt->GetDesc().Format == dxgi_format && rtt->GetDesc().Width == width && rtt->GetDesc().Height == height;
 	}
 
 	static
 	bool ds_has_format_width_height(const ComPtr<ID3D12Resource> &rtt, surface_depth_format2 format, size_t width, size_t height, bool=false)
 	{
+		const auto guest=d3d12::guest_size(rtt.Get());if(guest.width!=width||guest.height!=height)return false;
+		const auto host=d3d12::host_size(UINT(width),UINT(height));width=host.width;height=host.height;
 		return rtt->GetDesc().Format == get_depth_stencil_typeless_surface_format(format)
 			&& rtt->GetDesc().Width == width && rtt->GetDesc().Height == height;
 	}

@@ -797,10 +797,14 @@ void D3D12GSRender::emit_draw()
 		0.f,
 		1.f,
 	};
+    if(auto* image=active_framebuffer())
+    {const auto d=image->GetDesc();const auto g=d3d12::guest_size(image);viewport.Width*=float(d.Width)/g.width;viewport.Height*=float(d.Height)/g.height;}
 	get_current_resource_storage().command_list->RSSetViewports(1, &viewport);
 
 	const auto& clip = m_ctx->draw_state.scissor;
-	const D3D12_RECT scissor{clip.x1, clip.y1, clip.x2, clip.y2};
+	D3D12_RECT scissor{clip.x1, clip.y1, clip.x2, clip.y2};
+    if(auto* image=active_framebuffer())
+    {const auto d=image->GetDesc();scissor=d3d12::scaled_rect(scissor,d3d12::guest_size(image),{UINT(d.Width),d.Height});}
     storage.trace.note("RSSetScissorRects",scissor.left,scissor.top,scissor.right,scissor.bottom);
 	get_current_resource_storage().command_list->RSSetScissorRects(1, &scissor);
 	if (g_cfg.video.debug_output)
@@ -1411,6 +1415,10 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     }
 
     ID3D12Resource* source = m_rtts.get_texture_from_render_target_if_applicable(address);
+    if(source&&menu_probe::enabled())
+    {const auto d=source->GetDesc();const auto g=d3d12::guest_size(source);
+     menu_probe::emit("internal_resolution",fmt::format("{\"guest_width\":%u,\"guest_height\":%u,\"host_width\":%u,\"host_height\":%u}",g.width,g.height,UINT(d.Width),d.Height));}
+
 	if (g_cfg.video.debug_output)
 	{
 		static u32 traced = 0;
@@ -1805,7 +1813,7 @@ void D3D12GSRender::on_invalidate_memory_range(rsx::context*, const utils::addre
 		if (const auto found = m_watched_surfaces.find(key); found != m_watched_surfaces.end())
 		{
 			const auto desc = found->second.resource->GetDesc();
-			const u64 size = u64(found->second.pitch) * desc.Height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
+			const u64 size = u64(found->second.pitch) * d3d12::guest_size(found->second.resource.Get()).height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
 			if (m_rtts.invalidate_memory_range(found->second.address, static_cast<u32>(size)))
 				m_ctx->graphics_state |= rsx::pipeline_state::rtt_config_dirty | rsx::pipeline_state::vertex_program_state_dirty | rsx::pipeline_state::fragment_program_state_dirty;
 		}
@@ -1885,14 +1893,14 @@ void D3D12GSRender::watch_bound_surfaces(bool dirty, bool force_dirty)
             if (dirty && may_write && !found->second.dirty)
             {
                 const auto shape = image->GetDesc();
-                const u64 rows = u64(shape.Height) * (shape.SampleDesc.Count > 1 ? shape.SampleDesc.Count / 2 : 1);
+                const u64 rows = u64(d3d12::guest_size(image).height) * (shape.SampleDesc.Count > 1 ? shape.SampleDesc.Count / 2 : 1);
                 found->second.dirty = true;
                 m_guest_pages.set(key, found->second.address, u64(found->second.pitch)*rows, d3d12::guest_protection::inaccessible, true);
             }
             return;
         }
 		const auto desc = image->GetDesc();
-		const u64 rows = u64(desc.Height) * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
+		const u64 rows = u64(d3d12::guest_size(image).height) * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
 		const u64 size = u64(pitch) * rows;
 		const bool valid_size = size && size <= UINT32_MAX;
 		const bool writable = valid_size && vm::check_addr(address, vm::page_writable, static_cast<u32>(size));
@@ -1904,7 +1912,7 @@ void D3D12GSRender::watch_bound_surfaces(bool dirty, bool force_dirty)
 		{
 			if (other_key == key) continue;
 			const auto other_desc = other.resource->GetDesc();
-			const u64 other_size = u64(other.pitch) * other_desc.Height * (other_desc.SampleDesc.Count > 1 ? other_desc.SampleDesc.Count / 2 : 1);
+			const u64 other_size = u64(other.pitch) * d3d12::guest_size(other.resource.Get()).height * (other_desc.SampleDesc.Count > 1 ? other_desc.SampleDesc.Count / 2 : 1);
 			if (u64(other.address) < u64(address) + size && u64(address) < u64(other.address) + other_size)
 				fmt::throw_exception("D3D12 simultaneous overlapping guest surface attachments are unsupported");
 		}
@@ -1923,6 +1931,12 @@ ID3D12Resource* D3D12GSRender::volume_alias_source(u32 address,u32 width,u32 hei
 {
     auto* image=m_rtts.get_texture_from_render_target_if_applicable(address);
     if(!image)return nullptr;
+    const auto guest=d3d12::guest_size(image);const auto desc=image->GetDesc();
+    if(guest.width!=desc.Width||guest.height!=desc.Height)
+    {
+        // A byte reinterpretation as 3D cannot consume scaled 2D rows.
+        synchronize_surface_memory(address,1,false);return nullptr;
+    }
     const auto found=m_watched_surfaces.find((1ull<<63)|reinterpret_cast<u64>(image));
     if(found==m_watched_surfaces.end() || found->second.address!=address)return nullptr;
     return d3d12::volume_alias_supported(image->GetDesc(),width,height,depth,pitch,found->second.pitch)?image:nullptr;
@@ -1949,7 +1963,7 @@ void D3D12GSRender::synchronize_surface_memory(u32 address, u32 length, bool wri
             m_volume_aliases.invalidate(record.resource.Get());
         }
 		const auto desc = record.resource->GetDesc();
-		const u32 rows = desc.Height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
+		const u32 rows = d3d12::guest_size(record.resource.Get()).height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
 		if (record.dirty)
 		{
             d3d12::profile::download(record.address,::narrow<u32>(u64(record.pitch)*rows),static_cast<unsigned>(desc.Format),::narrow<u32>(desc.Width),desc.Height,record.is_depth);

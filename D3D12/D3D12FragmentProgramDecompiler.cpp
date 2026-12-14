@@ -236,12 +236,12 @@ void D3D12FragmentDecompiler::insertMainStart(std::stringstream & OS)
 		}
 	}
 
-	//NOTE: Framebuffer scaling not actually supported. wpos_scale is used to reconstruct the true window height
+	// Reconstruct RSX pixel coordinates from physical raster coordinates.
 	// Shared RSX source loads use GLSL reciprocal clip-W. SV_Position.w
 	// has the same meaning in HLSL's pixel stage, before origin adjustment.
-	OS << "\tfloat4 gl_FragCoord = In.Position;\n";
+	OS << "\tfloat4 gl_FragCoord = In.Position; gl_FragCoord.xy *= framebuffer_inverse_scale;\n";
 	if (properties.has_w_access) OS << "\tfloat in_w = 1. / In.Position.w;\n";
-	OS << "	float4 wpos = In.Position;\n";
+	OS << "	float4 wpos = gl_FragCoord;\n";
 	OS << "	wpos.xy *= float2(abs(wpos_scale), wpos_scale);\n";
 	OS << "	wpos.y += wpos_bias;\n";
 	OS << "	float4 ssa = is_front_face ? float4(1., 1., 1., 1.) : float4(-1., -1., -1., -1.);\n";
