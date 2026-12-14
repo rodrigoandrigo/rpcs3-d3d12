@@ -323,7 +323,7 @@ namespace rsx
 
 		// sync
 		void sync();
-		flags32_t read_barrier(u32 memory_address, u32 memory_range, bool unconditional);
+		flags32_t read_barrier(u32 memory_address, u32 memory_range, bool unconditional, bool defer_backend = false);
 		void sync_hint(FIFO::interrupt_hint hint, reports::sync_hint_payload_t payload);
 
 		// id

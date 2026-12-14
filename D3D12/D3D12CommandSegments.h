@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <stdexcept>
+#include <functional>
 namespace d3d12
 {
 struct command_segment
@@ -72,7 +73,8 @@ public:
     // the matching closed prefix, before its following guest copy/HUD segment.
     // The complete batch is one Execute call, preserving cross-list ordering.
     bool submit(ID3D12CommandQueue* queue,ID3D12GraphicsCommandList* tail=nullptr,
-        const command_segment* insertion=nullptr,const command_replacement* replacement=nullptr)
+        const command_segment* insertion=nullptr,const command_replacement* replacement=nullptr,
+        const std::function<void(ID3D12CommandList* const*,UINT)>& on_submit={})
     {
         if(!queue)throw std::invalid_argument("Missing command queue");
         bool found=!insertion;
@@ -110,6 +112,7 @@ public:
         if(tail)lists[size++]=tail;
         if(!size)return false;
         queue->ExecuteCommandLists(size,lists.data());
+        if(on_submit)on_submit(lists.data(),size);
         for(std::size_t i=0;i<count_;++i){retired_[retired_count_++]=std::move(pending_[i]);pending_[i]={};}
         count_=0;if(insertion)retired_[retired_count_++]=*insertion;
         if(replacement)retired_[retired_count_++]=replacement->segment;return true;

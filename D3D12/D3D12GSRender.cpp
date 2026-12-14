@@ -294,6 +294,8 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 	m_per_frame_storage[1].init(m_device.Get());
     m_per_frame_storage[1].submission_epoch=&m_submission_epoch;
 	m_per_frame_storage[1].reset();
+    m_query_pool.init(m_device.Get());
+    for(auto& storage:m_per_frame_storage)storage.on_submitted=[this](auto queue,auto lists,UINT count){m_query_pool.submitted(queue,lists,count);};
 
 	m_output_scaling_pass.init(m_device.Get(), m_command_queue.Get());
 
@@ -337,6 +339,7 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
 		);
 
 	// The embedded frontend owns overlays. Do not initialize the retired D2D UI.
+    d3d12::presentation().attach(m_device.Get(),m_command_queue.Get());
 }
 
 D3D12GSRender::~D3D12GSRender()
@@ -886,6 +889,8 @@ void D3D12GSRender::emit_draw()
         }
     }
 
+    d3d12::query_pool::ticket query_sample;
+    if(m_active_query && !m_active_query->orphaned && m_active_query->ctx_id==m_ctx->id()){query_sample=m_query_pool.begin(storage.command_list.Get());m_queries[query_key(m_active_query)].samples.push_back(query_sample);m_temporal_prefix_tainted=true;}
     storage.trace.note("DrawPipeline",m_current_vertex_shader->id,m_current_fragment_shader->id,static_cast<unsigned>(m_draw_topology),vertex_count);
     storage.trace.draw(indexed_draw,static_cast<unsigned>(vertex_count),static_cast<unsigned>(storage.descriptors_heap_index),static_cast<unsigned>(storage.current_sampler_index));
 	get_current_resource_storage().pending_gpu_work = true;
@@ -912,6 +917,7 @@ void D3D12GSRender::emit_draw()
 
 
 
+    if(query_sample)m_query_pool.end(storage.command_list.Get(),query_sample);
 	std::chrono::time_point<steady_clock> end_duration = steady_clock::now();
 	m_timers.draw_calls_duration += std::chrono::duration_cast<std::chrono::microseconds>(end_duration - start_duration).count();
 	m_timers.draw_calls_count++;
@@ -1672,7 +1678,6 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     }
     m_temporal_prefix_tainted=false;
     storage.dirty_textures.push_back(output); // retain through producer GPU completion
-    d3d12::presentation().publish(output.Get(), postprocess.color_space, postprocess.white_nits);
     d3d12::runtime::published(display.width,display.height,canvas_width,canvas_height);
     CHECK_HRESULT(m_command_queue->Signal(storage.frame_finished_fence.Get(), storage.fence_value));
     CHECK_HRESULT(storage.frame_finished_fence->SetEventOnCompletion(storage.fence_value++, storage.frame_finished_handle));
@@ -1719,16 +1724,21 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
         rsx::overlays::set_debug_overlay_text(std::move(text));
     }
     reset_timer();
+    auto overlay=d3d12::ui::capture(*m_native_ui,*m_ctx->rsxthr,UINT(output->GetDesc().Width),output->GetDesc().Height);
+    d3d12::presentation().publish(output.Get(),postprocess.color_space,postprocess.white_nits,overlay);
     const auto profile_readback_start = steady_clock::now();
-    if (m_frame && m_frame->can_consume_frame())
+    const bool gpu_host=d3d12::presentation().gpu_consumer();
+    const bool screenshot=g_user_asked_for_screenshot.exchange(false);
+    if (m_frame && m_frame->can_consume_frame() && (!gpu_host||screenshot))
     {
-        d3d12::enqueue_uwp_frame(m_device.Get(), m_command_queue.Get(), output.Get(), [host=m_frame, ui=m_native_ui, snapshot=d3d12::ui::capture(*m_native_ui, *m_ctx->rsxthr, output->GetDesc().Width, output->GetDesc().Height)](d3d12::cpu_frame&& frame)
+        if(screenshot)++d3d12::runtime::screenshot_readbacks;else ++d3d12::runtime::cpu_frame_readbacks;
+        d3d12::enqueue_uwp_frame(m_device.Get(), m_command_queue.Get(), output.Get(), [host=m_frame, ui=m_native_ui, snapshot=std::move(overlay),screenshot,gpu_host](d3d12::cpu_frame&& frame)
         {
             if (host->can_consume_frame())
             {
-                if (g_user_asked_for_screenshot.exchange(false))
+                if (screenshot)
                     host->take_screenshot(std::vector<u8>(frame.pixels),frame.width,frame.height,true);
-                d3d12::ui::deliver(*ui, snapshot, std::move(frame), *host);
+                if(!gpu_host)d3d12::ui::deliver(*ui, snapshot, std::move(frame), *host);
             }
         });
     }
@@ -1982,6 +1992,7 @@ void D3D12GSRender::synchronize_surface_memory(u32 address, u32 length, bool wri
 			}
 			else bytes = rsx::download_color_surface(record.resource.Get(), record.color, m_device.Get(),
 				m_command_queue.Get(), m_readback_resources, get_current_resource_storage(), state, m_active_sample_pattern, &m_sample_pipeline_cache);
+			d3d12::runtime::surface_readback_bytes+=bytes.size();
 			ensure(rows && bytes.size() % rows == 0);
 			const usz row_bytes = bytes.size() / rows;
 			ensure(row_bytes <= record.pitch);

@@ -250,12 +250,12 @@ void resource_storage::note_submission()
 }
 void resource_storage::execute(ID3D12CommandQueue* queue,const d3d12::command_segment* insertion,const d3d12::command_replacement* replacement)
 {
-    if(segments.submit(queue,command_list.Get(),insertion,replacement)){note_submission();submitted_command_list=true;}
+    if(segments.submit(queue,command_list.Get(),insertion,replacement,[&](auto lists,UINT count){if(on_submitted)on_submitted(queue,lists,count);})){note_submission();submitted_command_list=true;}
     pending_gpu_work = false;
 }
 void resource_storage::execute_pending(ID3D12CommandQueue* queue)
 {
-    if(segments.submit(queue))note_submission();
+    if(segments.submit(queue,nullptr,nullptr,nullptr,[&](auto lists,UINT count){if(on_submitted)on_submitted(queue,lists,count);}))note_submission();
 }
 
 void resource_storage::init(ID3D12Device *device)

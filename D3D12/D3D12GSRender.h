@@ -4,6 +4,8 @@
 #include "D3D12Utils.h"
 #include "D3D12SamplerBank.h"
 #include "D3D12NativeUI.h"
+#include "D3D12Queries.h"
+#include "D3D12Blit.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/System.h"
 #include "Emu/RSX/Core/RSXRenderBackend.h"
@@ -54,7 +56,7 @@ struct D3D12DLLManagement
 };
 
 namespace d3d12 {struct masked_clear_cache;}
-class D3D12GSRender : public rsx::render_backend
+class D3D12GSRender : public rsx::render_backend, public rsx::reports::occlusion_query_provider
 {
     std::shared_ptr<d3d12::ui::session> m_native_ui = d3d12::ui::create();
 private:
@@ -98,6 +100,13 @@ private:
 	void synchronize_surface_memory(u32 address, u32 length, bool write);
 	bool request_surface_memory(u32 address, u32 length, bool write, bool lease = false);
 
+    bool can_blit_cached(const rsx::blit_src_info&,const rsx::blit_dst_info&,bool) const;
+    d3d12::blit_pipelines m_blit_pipelines;
+    d3d12::query_pool m_query_pool;
+    struct query_group { std::vector<d3d12::query_pool::ticket> samples; bool complete=false; u32 result=0; };
+    std::unordered_map<u64,query_group> m_queries;
+    rsx::reports::occlusion_query_info* m_active_query=nullptr;
+    static u64 query_key(const rsx::reports::occlusion_query_info* q) { return (u64(q->ctx_id)<<32)|q->slot_index; }
 	PipelineStateObjectCache m_pso_cache;
 	std::tuple<ComPtr<ID3D12PipelineState>, size_t, size_t> m_current_pso;
 	D3D12PipelineProperties m_current_pipeline_properties{};
@@ -257,6 +266,8 @@ private:
 		D3D12_SAMPLER_DESC sampler{};
 		D3D12_CPU_DESCRIPTOR_HANDLE view_handle{}, sampler_handle{};
 		bool view_valid=false, sampler_valid=false;
+		// Core consumes RSX texture dirty bits before native descriptor upload.
+		bool sampler_registers_dirty=true;
 		u32 anisotropy_override=0;
 		double lod_bias_override=0;
 		bool strict_rendering=false;
@@ -274,6 +285,14 @@ public:
 	bool is_framebuffer_bound() const override { return m_targets_bound; }
 	std::string logical_id() const override { return "D3D12"; }
 	std::string configured_logical_id() const override { return "D3D12"; }
+    bool can_accelerate_scaled_image(const rsx::blit_src_info&,const rsx::blit_dst_info&,bool) override;
+    bool scaled_image_from_memory(const rsx::blit_src_info&,const rsx::blit_dst_info&,bool) override;
+    rsx::reports::occlusion_query_provider* occlusion_queries() override { return this; }
+    void begin_occlusion_query(rsx::reports::occlusion_query_info*) override;
+    void end_occlusion_query(rsx::reports::occlusion_query_info*) override;
+    bool check_occlusion_query_status(rsx::reports::occlusion_query_info*) override;
+    void get_occlusion_query_result(rsx::reports::occlusion_query_info*) override;
+    void discard_occlusion_query(rsx::reports::occlusion_query_info*) override;
 	bool resolve_sampler_state(rsx::flags32_t& invalidated_programs) override;
 	void clear() override;
 	void on_bind_context(rsx::context* ctx) override;

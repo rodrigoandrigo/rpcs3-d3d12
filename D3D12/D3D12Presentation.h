@@ -6,10 +6,13 @@
 #include <cstdint>
 #include <utility>
 #include <stdexcept>
+#include <atomic>
+#include <memory>
 #include "D3D12PostProcessSettings.h"
 
 namespace d3d12
 {
+namespace ui {struct snapshot;}
 // One embedding context per DLL. No HWND, CoreWindow or UI objects are retained
 // here. The frontend owns presentation and the DIRECT queue; completed output
 // textures are immutable snapshots and remain alive through host GPU use.
@@ -24,7 +27,11 @@ class presentation_context
     postprocess_settings m_postprocess;
     output_color_space m_color_space = output_color_space::srgb;
     float m_white_nits = 0.f;
+    std::shared_ptr<ui::snapshot> m_overlay;
+    std::atomic<bool> m_gpu_consumer{false};
 public:
+    bool gpu_consumer() const {return m_gpu_consumer.load(std::memory_order_acquire);}
+    void set_gpu_consumer(bool value){m_gpu_consumer.store(value,std::memory_order_release);}
     void set_postprocess(postprocess_settings settings, bool preserve_independent = false)
     {
         settings.validate();std::lock_guard lock(m_mutex);
@@ -49,10 +56,12 @@ public:
     {
         ptr<ID3D12Resource> image;std::uint64_t serial;
         output_color_space color_space;float white_nits;
+        ptr<ID3D12Device> device;ptr<ID3D12CommandQueue> queue;
+        std::shared_ptr<ui::snapshot> overlay;
     };
     published_frame acquire_color_frame()
     {
-        std::lock_guard lock(m_mutex);return {m_latest,m_serial,m_color_space,m_white_nits};
+        std::lock_guard lock(m_mutex);return {m_latest,m_serial,m_color_space,m_white_nits,m_device,m_queue,m_overlay};
     }
     postprocess_settings postprocess()
     {
@@ -83,7 +92,7 @@ public:
     }
     // Called after ExecuteCommandLists on the SAME queue used by the frontend.
     // Queue ordering makes subsequent host sampling safe without CPU waiting.
-    void publish(ID3D12Resource* immutable_output,output_color_space color=output_color_space::srgb,float white=0.f)
+    void publish(ID3D12Resource* immutable_output,output_color_space color=output_color_space::srgb,float white=0.f,std::shared_ptr<ui::snapshot> overlay={})
     {
         if(immutable_output)
         {
@@ -93,8 +102,12 @@ public:
                 (color!=output_color_space::srgb&&(!std::isfinite(white)||white<=0||white>10000)))throw std::invalid_argument("Published frame color/format mismatch");
         }
         std::lock_guard lock(m_mutex);
-        m_latest = immutable_output;m_color_space=color;m_white_nits=color==output_color_space::srgb?0.f:white;
+        m_latest = immutable_output;m_color_space=color;m_white_nits=color==output_color_space::srgb?0.f:white;m_overlay=std::move(overlay);
         ++m_serial;
+    }
+    void refresh_overlay(std::shared_ptr<ui::snapshot> overlay)
+    {
+        std::lock_guard lock(m_mutex);m_overlay=std::move(overlay);if(m_latest)++m_serial;
     }
     ptr<ID3D12Resource> acquire(std::uint64_t& serial)
     {
@@ -105,12 +118,12 @@ public:
     void clear_frame()
     {
         std::lock_guard lock(m_mutex);
-        m_latest.Reset();m_color_space=output_color_space::srgb;m_white_nits=0;
+        m_latest.Reset();m_overlay.reset();m_color_space=output_color_space::srgb;m_white_nits=0;
     }
     void detach()
     {
         std::lock_guard lock(m_mutex);
-        m_latest.Reset();m_color_space=output_color_space::srgb;m_white_nits=0;
+        m_latest.Reset();m_overlay.reset();m_color_space=output_color_space::srgb;m_white_nits=0;m_gpu_consumer=false;
         m_queue.Reset();
         m_device.Reset();
     }

@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "D3D12NativeUI.h"
+#include "D3D12HostDraw.h"
+#include "D3D12Presentation.h"
+#include "D3D12RuntimeStatus.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/GSFrameBase.h"
 #include "Emu/RSX/Overlays/overlay_manager.h"
@@ -374,6 +377,43 @@ namespace d3d12::ui
 		ensure(fs::write_file(path, fs::rewrite, png));
 		rsx_log.success("D3D12_SHARED_UI_CAPTURE: %s commands=%u", path, compiled->draws.size());
 	}
+    void render_gpu(host::renderer& gpu,ID3D11DeviceContext* context,ID3D11RenderTargetView* target,std::shared_ptr<snapshot> ui)
+    {
+        if(!ui||ui->draws.empty())return;
+        std::vector<host::vertex> vertices;
+        struct batch {const draw* source;UINT first,count;D3D11_PRIMITIVE_TOPOLOGY topology;};
+        std::vector<batch> batches;
+        for(const auto& d:ui->draws)
+        {
+            const UINT first=UINT(vertices.size());const auto& v=d.command.verts;
+            auto append=[&](size_t n){vertices.push_back({v[n].values[0],v[n].values[1],v[n].values[2],v[n].values[3]});};
+            D3D11_PRIMITIVE_TOPOLOGY topology=D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            switch(d.command.config.primitives)
+            {
+            case primitive_type::quad_list:for(size_t i=0;i+3<v.size();i+=4){append(i);append(i+1);append(i+2);append(i+2);append(i+1);append(i+3);}break;
+            case primitive_type::triangle_strip:for(size_t i=2;i<v.size();++i){append(i-2);append(i-1);append(i);}break;
+            case primitive_type::triangle_fan:for(size_t i=2;i<v.size();++i){append(0);append(i-1);append(i);}break;
+            case primitive_type::line_list:topology=D3D11_PRIMITIVE_TOPOLOGY_LINELIST;for(size_t i=0;i<v.size();++i)append(i);break;
+            case primitive_type::line_strip:topology=D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;for(size_t i=0;i<v.size();++i)append(i);break;
+            }
+            batches.push_back({&d,first,UINT(vertices.size())-first,topology});
+        }
+        gpu.bind(context,target,ui->width,ui->height);gpu.begin_ui(context,vertices);
+        for(const auto& b:batches)
+        {
+            if(!b.count)continue;const auto& d=*b.source;const auto& config=d.command.config;const auto& shape=config.sdf_config;
+            host::draw_constants data{};data.screen[0]=float(ui->width);data.screen[1]=float(ui->height);data.screen[2]=d.image?(d.image->font?2.f:1.f):0;data.screen[3]=config.clip_region?1.f:0.f;
+            const float color[]{config.color.r,config.color.g,config.color.b,config.color.a};std::copy_n(color,4,data.color);
+            const float clip[]{config.clip_rect.x1,config.clip_rect.y1,config.clip_rect.x2,config.clip_rect.y2};std::copy_n(clip,4,data.clip);
+            const float geometry[]{shape.cx,shape.cy,shape.hx,shape.hy};std::copy_n(geometry,4,data.shape);
+            const float border[]{shape.border_color.r,shape.border_color.g,shape.border_color.b,shape.border_color.a};std::copy_n(border,4,data.border);
+            data.params[0]=float(static_cast<u8>(shape.func));data.params[1]=shape.br;data.params[2]=shape.bw;data.params[3]=shape.ca;
+            ID3D11ShaderResourceView* image=nullptr;
+            if(d.image)image=gpu.texture(d.image,d.image->w,d.image->h,d.image->layers,d.image->font,d.image->data.data());
+            gpu.draw(context,data,image,b.topology,b.count,b.first);
+            ++d3d12::runtime::gpu_overlay_draws;
+        }
+    }
 	void deliver(session& state, std::shared_ptr<snapshot> ui, cpu_frame&& frame, GSFrameBase& host)
 	{
 		{
@@ -390,6 +430,10 @@ namespace d3d12::ui
 	}
 	void refresh(session& state, rsx::thread& owner, GSFrameBase& host)
 	{
+        if(presentation().gpu_consumer())
+        {
+            presentation().refresh_overlay(capture(state,owner,host.client_width(),host.client_height()));return;
+        }
 		cpu_frame frame;
 		{
 			std::lock_guard lock(state.mutex);

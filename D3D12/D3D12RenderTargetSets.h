@@ -232,7 +232,7 @@ public:
 		* Search for given address in stored color surface
 		* Return an empty surface_type otherwise.
 		*/
-	surface_type get_texture_from_render_target_if_applicable(u32 address)
+	surface_type get_texture_from_render_target_if_applicable(u32 address) const
 	{
 		auto It = m_render_targets_storage.find(address);
 		if (It != m_render_targets_storage.end())

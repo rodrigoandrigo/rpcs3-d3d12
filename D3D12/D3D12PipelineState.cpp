@@ -7,6 +7,7 @@
 #include "D3D12Formats.h"
 #include "D3D12BlendConstants.h"
 #include "D3D12ShaderCache.h"
+#include "D3D12RuntimeStatus.h"
 #include "D3D12MRT.h"
 #include "Emu/RSX/Overlays/overlay_compile_notification.h"
 #include "Utilities/File.h"
@@ -102,16 +103,47 @@ HRESULT Shader::RecoverCachedBytecode() const
 
 bool D3D12GSRender::resolve_sampler_state(rsx::flags32_t& invalidated_programs)
 {
+	++d3d12::runtime::sampler_resolves;
 	struct descriptor final : rsx::sampled_image_descriptor_base
 	{
 		u32 remap = 0;
+		u64 surface_shape = 0;
 		u32 encoded_component_map() const override { return remap; }
 	};
 	auto& samplers = m_fs_sampler_descriptors;
 	for (u32 index = 0; index < samplers.size(); ++index)
 	{
-		auto image = std::make_unique<descriptor>();
+		if (!(m_ctx->program.fp_metadata.referenced_textures_mask & (1u << index))) continue;
 		const auto& texture = m_ctx->register_state->fragment_textures[index];
+		// Surface aliases can appear, disappear or change guest shape without a
+		// texture-register write. Keep this cheap lookup even for clean units;
+		// actual resource uploads/feedback remain owned by upload_texture_bank.
+		auto* target = static_cast<ID3D12Resource*>(nullptr);
+		u64 surface_shape = 0;
+		if (texture.enabled() && texture.width() && texture.height() &&
+			texture.get_extended_texture_dimension() == rsx::texture_dimension_extended::texture_dimension_2d)
+		{
+			const auto address = rsx::get_address(m_ctx, texture.offset(), texture.location());
+			target = m_rtts.get_texture_from_render_target_if_applicable(address);
+			if (!target) target = m_rtts.get_texture_from_depth_stencil_if_applicable(address);
+			if (target)
+			{
+				const auto guest = d3d12::guest_size(target);
+				surface_shape = u64(guest.width) | (u64(guest.height) << 24) |
+					(u64(target->GetDesc().SampleDesc.Count) << 48);
+			}
+		}
+		if (samplers[index] && !(m_ctx->textures.fragment_textures_dirty & (1u << index)) &&
+			static_cast<const descriptor&>(*samplers[index]).surface_shape == surface_shape)
+		{
+			++d3d12::runtime::sampler_state_reuses;
+			continue;
+		}
+		++d3d12::runtime::sampler_state_updates;
+		m_cpu_texture_bindings[index].sampler_registers_dirty = true;
+		invalidated_programs |= rsx::fragment_program_state_dirty;
+		auto image = std::make_unique<descriptor>();
+		image->surface_shape = surface_shape;
 		image->texcoord_xform = {};
 		if (texture.enabled() && texture.width() && texture.height())
 		{
@@ -121,9 +153,7 @@ bool D3D12GSRender::resolve_sampler_state(rsx::flags32_t& invalidated_programs)
 			image->ref_address = rsx::get_address(m_ctx, texture.offset(), texture.location());
 			image->remap = texture.remap();
 			float physical[3] = {float(texture.width()), float(texture.height()), float(std::max<u16>(1, texture.depth()))};
-			const bool direct_surface = image->image_type == rsx::texture_dimension_extended::texture_dimension_2d;
-			auto* target = direct_surface ? m_rtts.get_texture_from_render_target_if_applicable(image->ref_address) : nullptr;
-			if (!target && direct_surface) target = m_rtts.get_texture_from_depth_stencil_if_applicable(image->ref_address);
+
 			if (target)
 			{
 				const auto description = target->GetDesc();
@@ -149,7 +179,17 @@ bool D3D12GSRender::resolve_sampler_state(rsx::flags32_t& invalidated_programs)
 	auto& vertex_samplers = m_vs_sampler_descriptors;
 	for (u32 index = 0; index < vertex_samplers.size(); ++index)
 	{
+		if (!(m_ctx->program.vp_metadata.referenced_textures_mask & (1u << index))) continue;
+		if (vertex_samplers[index] && !(m_ctx->textures.vertex_textures_dirty & (1u << index)))
+		{
+			++d3d12::runtime::sampler_state_reuses;
+			continue;
+		}
+		++d3d12::runtime::sampler_state_updates;
+		m_cpu_texture_bindings[16 + index].sampler_registers_dirty = true;
+		invalidated_programs |= rsx::vertex_program_state_dirty;
 		auto image = std::make_unique<descriptor>();
+		image->texcoord_xform = {};
 		const auto& texture = m_ctx->register_state->vertex_textures[index];
 		if (texture.enabled())
 		{
@@ -163,7 +203,10 @@ bool D3D12GSRender::resolve_sampler_state(rsx::flags32_t& invalidated_programs)
 	}
 
 
-	invalidated_programs |= rsx::vertex_program_state_dirty | rsx::fragment_program_state_dirty;
+	// Preserve the core's ucode/control-state dirty bits. Only the stage whose
+	// texture environment changed needs additional program-state decoding.
+	if (invalidated_programs & rsx::fragment_program_state_dirty) ++d3d12::runtime::fragment_sampler_invalidations;
+	if (invalidated_programs & rsx::vertex_program_state_dirty) ++d3d12::runtime::vertex_sampler_invalidations;
 	return true;
 }
 

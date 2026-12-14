@@ -2081,10 +2081,10 @@ namespace rsx
 		}
 	}
 
-	flags32_t thread::read_barrier(u32 memory_address, u32 memory_range, bool unconditional)
+	flags32_t thread::read_barrier(u32 memory_address, u32 memory_range, bool unconditional, bool defer_backend)
 	{
 		flags32_t zcull_flags = (unconditional)? reports::sync_none : reports::sync_defer_copy;
-		return m_renderer->read_barrier(memory_address, memory_range, unconditional) |
+		return (defer_backend ? 0 : m_renderer->read_barrier(memory_address, memory_range, unconditional)) |
 			zcull_ctrl->read_barrier(this, memory_address, memory_range, zcull_flags);
 	}
 

@@ -275,11 +275,14 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 		const u32 slot=i+(std::is_same_v<Texture,rsx::vertex_texture> ? 16u : 0u);
 		const auto view_handle=CD3DX12_CPU_DESCRIPTOR_HANDLE(view_base,i,m_descriptor_stride_srv_cbv_uav);
 		const auto sampler_handle=CD3DX12_CPU_DESCRIPTOR_HANDLE(sampler_base,i,m_descriptor_stride_samplers);
-        const bool registers_dirty=[&]{if constexpr(std::is_same_v<Texture,rsx::vertex_texture>)return bool(m_ctx->textures.vertex_textures_dirty&(1u<<i));else return bool(m_ctx->textures.fragment_textures_dirty&(1u<<i));}();
+        const bool registers_dirty=m_cpu_texture_bindings[slot].sampler_registers_dirty || [&]{if constexpr(std::is_same_v<Texture,rsx::vertex_texture>)return bool(m_ctx->textures.vertex_textures_dirty&(1u<<i));else return bool(m_ctx->textures.fragment_textures_dirty&(1u<<i));}();
 		// CPU invalidation is independent of changes to texture registers.
 		// Revisit cache entries and attachment feedback on every draw.
-		if constexpr (std::is_same_v<Texture, rsx::vertex_texture>) m_ctx->textures.vertex_textures_dirty &= ~(1u << i);
-		else m_ctx->textures.fragment_textures_dirty &= ~(1u << i);
+		if (referenced & (1u << i))
+		{
+			if constexpr (std::is_same_v<Texture, rsx::vertex_texture>) m_ctx->textures.vertex_textures_dirty &= ~(1u << i);
+			else m_ctx->textures.fragment_textures_dirty &= ~(1u << i);
+		}
 
 		if (!(referenced & (1u << i)) || !textures[i].enabled())
 		{
@@ -752,12 +755,13 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
         mark(d3d12::profile::texture_view);
         // CPU writes still revalidate texture contents above. Only the sampler
         // depends on both guest registers and the live menu overrides.
-        const auto& binding=m_cpu_texture_bindings[slot];
+        auto& binding=m_cpu_texture_bindings[slot];
         const bool same_overrides=binding.anisotropy_override==g_cfg.video.anisotropic_level_override.get()&&
             binding.lod_bias_override==g_cfg.video.texture_lod_bias.get()&&binding.strict_rendering==!!g_cfg.video.strict_rendering_mode;
         auto sampler = !registers_dirty&&guest_sampler[slot]&&binding.sampler_valid&&same_overrides
             ? binding.sampler : get_sampler_desc(textures[i]);
         guest_sampler[slot]=true;
+        binding.sampler_registers_dirty=false;
 		if constexpr (std::is_same_v<Texture, rsx::fragment_texture>)
 		{
 			if (g_cfg.video.log_programs)

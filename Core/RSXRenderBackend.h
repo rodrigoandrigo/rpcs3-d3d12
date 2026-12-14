@@ -124,6 +124,11 @@ namespace rsx
 
 		// Load an image from memory with optional scaling and rotation.
 		// Returns false to tell the HW decoder to perform the operation on the CPU as a fallback when the operation cannot be safely accelerated.
+        // Opt in only when recording is guaranteed for the decoded operation.
+        // The common blit decoder may then defer surface readback, while still
+        // honoring ZCULL report dependencies. Otherwise the CPU barrier runs
+        // before the reservation lock, exactly as for the fallback path.
+        virtual bool can_accelerate_scaled_image(const blit_src_info&, const blit_dst_info&, bool) { return false; }
 		virtual bool scaled_image_from_memory(const blit_src_info& /*src_info*/, const blit_dst_info& /*dst_info*/, bool /*interpolate*/) { return false; }
 
 		// Sync

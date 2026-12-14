@@ -118,6 +118,7 @@ struct resource_storage
 
     d3d12::command_segments segments;
     std::uint64_t submissions = 0;
+    std::function<void(ID3D12CommandQueue*,ID3D12CommandList* const*,UINT)> on_submitted;
     std::uint64_t* submission_epoch = nullptr; // render-thread owner, optional
     HRESULT split_command_list(std::uint64_t boundary);
     void execute(ID3D12CommandQueue*,const d3d12::command_segment* insertion=nullptr,const d3d12::command_replacement* replacement=nullptr);

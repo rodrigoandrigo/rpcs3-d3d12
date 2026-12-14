@@ -215,7 +215,7 @@ namespace rsx
 
 				RSX(ctx)->invalidate_fragment_program(dst_dma, dst_offset, data_length);
 
-				if (const auto result = RSX(ctx)->read_barrier(src_address, data_length, false);
+				if (const auto result = RSX(ctx)->read_barrier(src_address, data_length, false, true);
 					result == rsx::result_zcull_intr)
 				{
 					if (RSX(ctx)->copy_zcull_stats(src_address, data_length, dst_address) >= data_length)
@@ -238,7 +238,7 @@ namespace rsx
 				}
 
 				RSX(ctx)->invalidate_fragment_program(dst_dma, dst_offset, data_length);
-				RSX(ctx)->read_barrier(src_address, data_length, true);
+				RSX(ctx)->read_barrier(src_address, data_length, true, true);
 			}
 
 			if (src_address == dst_address &&
@@ -582,6 +582,14 @@ namespace rsx
 			const u16 out_w = REGS(ctx)->blit_engine_output_width();
 			const u16 out_h = REGS(ctx)->blit_engine_output_height();
 
+            // ZCULL barriers were resolved during decode. Decide GPU ownership
+            // before requesting CPU visibility and before taking reservations.
+            const bool gpu_candidate = !g_cfg.video.force_cpu_blit_processing &&
+                (dst.dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER || src.dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
+            const bool deferred_readback = gpu_candidate && RSX(ctx)->renderer()->can_accelerate_scaled_image(src,dst,in_inter == blit_engine::transfer_interpolator::foh);
+            if (!deferred_readback)
+                RSX(ctx)->renderer()->read_barrier(src.rsx_address,src.pitch*src.height,true);
+
 			// Lock here. RSX cannot execute any locking operations from this point, including ZCULL read barriers
 			const u32 read_length = src.pitch * src.height;
 			const u32 write_length = dst.pitch * dst.clip_height;
@@ -596,6 +604,10 @@ namespace rsx
 				// HW-accelerated blit
 				return;
 			}
+
+            // Opt-in backends must not change their answer after preflight:
+            // synchronizing here would deadlock under the reservation lock.
+            ensure(!deferred_readback);
 
 			// Conservative MM flush
 			rsx::simple_array<utils::address_range64> flush_mm_ranges =
