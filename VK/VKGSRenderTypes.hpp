@@ -242,6 +242,11 @@ namespace vk
 		u32 present_image = -1;
 		command_buffer_chunk* swap_command_buffer = nullptr;
 
+		VkQueryPool profile_timestamp_pool = VK_NULL_HANDLE;
+		PFN_vkCmdWriteTimestamp profile_write_timestamp = nullptr;
+		bool profile_timestamp_pending = false;
+		bool profile_timestamp_disabled = false;
+
 		data_heap_manager::managed_heap_snapshot_t heap_snapshot;
 		u64 last_frame_sync_time = 0;
 
@@ -257,6 +262,11 @@ namespace vk
 		{
 			vkDestroySemaphore(dev, present_wait_semaphore, nullptr);
 			vkDestroySemaphore(dev, acquire_signal_semaphore, nullptr);
+			if (profile_timestamp_pool)
+			{
+				vkDestroyQueryPool(dev, profile_timestamp_pool, nullptr);
+				profile_timestamp_pool = VK_NULL_HANDLE;
+			}
 		}
 
 		// Copy shareable information

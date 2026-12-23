@@ -547,6 +547,7 @@ namespace vk
 		}
 
 		m_graphics_queue_family = graphics_queue_idx;
+		m_graphics_queue_timestamp_bits = pdev.get_queue_properties(graphics_queue_idx).timestampValidBits;
 		m_present_queue_family = present_queue_idx;
 		m_transfer_queue_family = transfer_queue_idx;
 

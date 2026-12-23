@@ -1,11 +1,13 @@
 #include "stdafx.h"
 #include "RSXThread.h"
+#include <chrono>
 #include "Utilities/RuntimeMenuProbe.h"
 
 #include "Capture/rsx_capture.h"
 #include "Common/surface_store.h"
 #include "Core/RSXReservationLock.hpp"
 #include "Core/RSXEngLock.hpp"
+#include "Core/RSXFrameProfile.h"
 #include "Core/RSXRendererFactory.h"
 #include "Host/MM.h"
 #include "Host/RSXDMAWriter.h"
@@ -484,7 +486,12 @@ namespace rsx
 		[[maybe_unused]] const s32 version = GET_OR_USE_SERIALIZATION_VERSION(ar.is_writing(), rsx);
 
 		// Device
-		ar(iomap_table, tiles, zculls, enable_second_vhandler, requested_vsync);
+		{
+			std::lock_guard lock(m_tile_mapping_mutex);
+			ar(iomap_table, tiles, zculls, enable_second_vhandler, requested_vsync);
+			if (!ar.is_writing())
+				reset_tile_translation_locked();
+		}
 		ar(device_addr, local_mem_size);
 		m_display.save(ar);
 
@@ -567,6 +574,8 @@ namespace rsx
 		}
 
 		ar(ctx.draw_processor.m_element_push_buffer, ctx.fb.zcull_surface_active, ctx.fb.surface_info, ctx.fb.depth_surface_info, ctx.fb.layout);
+		if (!ar.is_writing())
+			ctx.fb.memory_sources = {};
 		ar(ctx.display_buffers, ctx.display_buffers_count, ctx.current_display_buffer);
 		ar(ctx.in_begin_end, ctx.register_state->current_draw_clause);
 		ar(ctx.fw.label_addr, ctx.fw.main_mem_size, ctx.fw.rsx_event_port, ctx.fw.driver_info, ctx.fw.unsent_gcm_events);
@@ -1425,6 +1434,30 @@ namespace rsx
 		}
 	}
 
+	bool thread::sync_replay_guest_data()
+	{
+		if (is_current_thread() || is_stopped() ||
+			!m_replay_writeback.compare_and_swap_test(replay_writeback::idle, replay_writeback::requested))
+			return false;
+
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (!is_stopped() && thread_ctrl::state() != thread_state::aborting)
+		{
+			if (m_replay_writeback.compare_and_swap_test(replay_writeback::complete, replay_writeback::idle))
+				return true;
+			if (std::chrono::steady_clock::now() >= deadline)
+				break;
+			// The local task may defer while the backend is servicing a lock
+			// wait. Nudge the pending request again instead of reading early.
+			if (m_replay_writeback == replay_writeback::requested)
+				raise_backend_interrupt();
+			thread_ctrl::wait_for(1000);
+		}
+
+		m_replay_writeback.compare_and_swap_test(replay_writeback::requested, replay_writeback::idle);
+		return false;
+	}
+
 	void thread::do_local_task(FIFO::state state)
 	{
 		if (!m_renderer->on_local_task(state))
@@ -1441,10 +1474,18 @@ namespace rsx
 
 		if (state != FIFO::state::lock_wait)
 		{
-			if (!m_ctx->in_begin_end &&
-				m_surface_write_back_requested.exchange(false))
+			if (!m_ctx->in_begin_end)
 			{
-				flush_guest_data();
+				const bool replay = m_replay_writeback.compare_and_swap_test(
+					replay_writeback::requested, replay_writeback::flushing);
+				const bool writeback = m_surface_write_back_requested.exchange(false);
+				if (writeback || replay)
+					flush_guest_data();
+				if (replay)
+				{
+					sync();
+					m_replay_writeback.store(replay_writeback::complete);
+				}
 			}
 
 			if (!m_ctx->in_begin_end && atomic_storage<u32>::load(m_invalidated_memory_range.end) != 0)
@@ -1525,12 +1566,15 @@ namespace rsx
 
 	std::array<u32, 4> thread::get_color_surface_addresses() const
 	{
-		return m_ctx->core.graph().get_color_surface_addresses();
+		std::array<u32, 4> addresses{};
+		for (u32 i = 0; i < addresses.size(); ++i)
+			addresses[i] = rsx::get_address(m_ctx, m_ctx->register_state->surface_offset(i), m_ctx->register_state->surface_dma(i));
+		return addresses;
 	}
 
 	u32 thread::get_zeta_surface_address() const
 	{
-		return m_ctx->core.graph().get_zeta_surface_address();
+		return rsx::get_address(m_ctx, m_ctx->register_state->surface_z_offset(), m_ctx->register_state->surface_z_dma());
 	}
 
 	void thread::on_framebuffer_options_changed(u32 opt)
@@ -2124,17 +2168,21 @@ namespace rsx
 		if (rsx_thread_running && address < rsx::constants::local_mem_base)
 		{
 			// Each bit represents io entry to be unmapped
-			u64 unmap_status[512 / 64]{};
-
-			for (u32 ea = address >> 20, end = ea + (size >> 20); ea < end; ea++)
+			guest_io_unmap_mask unmap_status{};
+			if (((address | size) & 0xfffff) == 0 &&
+				u64(address) + size <= rsx::constants::local_mem_base)
 			{
-				const u32 io = std::rotl<u32>(iomap_table.io[ea], 32 - 20);
-
-				if (io + 1)
+				unmap_status = unmap_whole_io_pages_for_guest(address >> 20, size >> 20);
+			}
+			else
+			{
+				// Retain the legacy event behavior for non-aligned VM
+				// notifications, which are not proof of whole bucket loss.
+				for (u32 ea = address >> 20, end = ea + (size >> 20); ea < end; ea++)
 				{
-					unmap_status[io / 64] |= 1ull << (io & 63);
-					iomap_table.io[ea].release(-1);
-					iomap_table.ea[io].release(-1);
+					const u32 io = unmap_io_page_for_guest(ea);
+					if (io != umax && io / 64 < unmap_status.size())
+						unmap_status[io / 64] |= 1ull << (io & 63);
 				}
 			}
 
@@ -2184,6 +2232,13 @@ namespace rsx
 				hle_lock->unlock();
 			}
 
+		}
+
+		// LOCAL has no legacy IO event. Notify the backend for an
+		// active LOCAL writer before the host mapping is removed, using
+		// the exact VM interval, not a rounded 1 MiB IO page.
+		if (rsx_thread_running && (address < rsx::constants::local_mem_base || record_local_vm_unmap(address, size)))
+		{
 			// Pause RSX thread momentarily to handle unmapping
 			eng_lock elock(this);
 
@@ -2613,6 +2668,21 @@ namespace rsx
 		}
 #endif
 
+		// Same guest-frame boundary used by the display path. The profile
+		// doesn't queue a flip, image capture or fence wait of its own.
+		const auto& frame_profile_config = rsx::frame_profile::settings();
+		if (frame_profile_config.collection != rsx::frame_profile::mode::off && is_current_thread())
+		{
+			static thread_local rsx::frame_profile::writer profile(frame_profile_config);
+			static thread_local bool warned = false;
+			if (!profile.frame(get_system_time(), ctx->id(), forced,
+				static_cast<u32>(g_cfg.video.renderer.get()), ctx->stats) && !warned)
+			{
+				rsx_log.error("RSX frame profile output unavailable; use a new writable path.");
+				warned = true;
+			}
+		}
+
 		// Save current state for the next flip
 		m_display.queue_frame(ctx, buffer);
 
@@ -2660,7 +2730,8 @@ namespace rsx
 #ifdef RPCS3_UWP
 		m_profiler.enabled = true; // for the slow-frame log above
 #else
-		m_profiler.enabled = !!g_cfg.video.debug_overlay;
+		m_profiler.enabled = !!g_cfg.video.debug_overlay ||
+			frame_profile_config.collection == rsx::frame_profile::mode::timed;
 #endif
 	}
 
@@ -2670,14 +2741,17 @@ namespace rsx
 		raise_backend_interrupt();
 	}
 
-	void thread::notify_tile_unbound(u32 tile)
+	void thread::publish_tile_mapping_changes(u32 tile, const tile_mapping_changes& changes)
 	{
+		if (!changes.old_ranges && !changes.new_ranges)
+			return;
 		reader_lock lock(m_renderer_lock);
-
-		if (m_renderer)
-		{
-			m_renderer->notify_tile_unbound(tile);
-		}
+		if (!m_renderer)
+			return;
+		if (changes.old_ranges)
+			m_renderer->notify_tile_unbound(tile, *changes.old_ranges);
+		if (changes.new_ranges)
+			m_renderer->notify_tile_bound(tile, *changes.new_ranges);
 	}
 
 } // namespace rsx

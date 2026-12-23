@@ -7,6 +7,7 @@
 #include "shared.h"
 
 #include "Emu/Cell/timers.hpp"
+#include "Emu/RSX/Core/RSXFrameProfile.h"
 #include "Emu/RSX/uwp_rsx_sampler.h"
 
 #include "util/sysinfo.hpp"
@@ -575,6 +576,7 @@ namespace vk
 
 	VkResult wait_for_fence(fence* pFence, u64 timeout)
 	{
+		rsx::frame_profile::scope profile(rsx::frame_profile::metric::vk_fence_wait_path);
 #ifdef RPCS3_UWP
 		uwp_fence_wait_timer uwp_timer;
 #endif

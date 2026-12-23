@@ -190,6 +190,7 @@ namespace rsx
 		u32 dma;
 		u32 rsx_address;
 		u8 *pixels;
+		u32 dma_offset = umax; // original offset, before the source origin
 	};
 
 	struct blit_dst_info
@@ -211,6 +212,7 @@ namespace rsx
 		u32 rsx_address;
 		u8 *pixels;
 		bool swizzled;
+		u32 dma_offset = umax; // original offset, before the destination origin
 	};
 
 	struct surface_scaling_config_t

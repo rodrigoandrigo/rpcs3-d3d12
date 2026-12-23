@@ -6,6 +6,7 @@
 
 #include "Emu/IdManager.h"
 #include "Emu/RSX/RSXOffload.h"
+#include "Emu/RSX/Core/RSXFrameProfile.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/system_config.h"
 
@@ -53,7 +54,10 @@ namespace vk
 			.pSignalSemaphores = submit_info.signal_semaphores.data()
 		};
 
-		vkQueueSubmit(submit_info.queue, 1, &info, submit_info.pfence->handle);
+		{
+			rsx::frame_profile::scope profile(rsx::frame_profile::metric::vk_submit_call);
+			vkQueueSubmit(submit_info.queue, 1, &info, submit_info.pfence->handle);
+		}
 		release_global_submit_lock();
 #ifdef RPCS3_UWP
 		g_uwp_submit_us += get_system_time() - uwp_start;

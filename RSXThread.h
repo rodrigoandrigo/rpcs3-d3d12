@@ -3,6 +3,7 @@
 #include <queue>
 #include <deque>
 #include <map>
+#include <span>
 
 #include "RSXFIFO.h"
 #include "RSXOffload.h"
@@ -220,7 +221,7 @@ namespace rsx
 		void request_renderer_update();
 
 		// Callable from any thread
-		void notify_tile_unbound(u32 tile);
+		void publish_tile_mapping_changes(u32 tile, const tile_mapping_changes& changes);
 
 		core_renderer& core() { return m_ctx->core; }
 		display_output& display() { return m_display_out; }
@@ -361,6 +362,9 @@ namespace rsx
 		void flush_guest_data(context* ctx);
 		void flush_guest_data();
 		atomic_t<bool> m_surface_write_back_requested = false;
+		// One isolated synthetic replay: idle -> requested -> flushing -> complete.
+		enum class replay_writeback : u8 { idle, requested, flushing, complete };
+		atomic_t<replay_writeback> m_replay_writeback{replay_writeback::idle};
 
 		// FIFO channel switch. The puller runs only the current context's channel.
 		void save_fifo_channel(FIFO::channel_state& channel) const;
@@ -423,6 +427,10 @@ namespace rsx
 			m_surface_write_back_requested = true;
 			raise_backend_interrupt();
 		}
+
+		// For single-shot replay after FIFO completion, not from the RSX
+		// thread or while its external pause is held.
+		bool sync_replay_guest_data();
 
 		// Emu App/Game flip, only immediately flips when called from rsxthread
 		bool request_emu_flip(context* ctx, u32 buffer) { return m_display.request_emu_flip(ctx->id(), buffer); }

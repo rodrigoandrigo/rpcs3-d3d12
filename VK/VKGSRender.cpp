@@ -1338,15 +1338,9 @@ void VKGSRender::on_descriptor_pool_fragmentation(bool is_fatal)
 	flush_command_queue(true, true);
 }
 
-void VKGSRender::notify_tile_unbound(u32 tile)
+void VKGSRender::notify_tile_unbound(u32 /*tile*/, std::span<const utils::address_range32> /*ranges*/)
 {
-	//TODO: Handle texture writeback
-	if (false)
-	{
-		u32 addr = rsx::get_address(m_ctx, RSX(m_ctx)->tiles[tile].offset, RSX(m_ctx)->tiles[tile].location);
-		RSX(m_ctx)->on_notify_pre_memory_unmapped(addr, RSX(m_ctx)->tiles[tile].size, *std::make_unique<std::vector<std::pair<u64, u64>>>());
-		res()->surface_cache.invalidate_surface_address(addr, false);
-	}
+	// TODO: Handle texture writeback.
 
 	{
 		std::lock_guard lock(m_sampler_mutex);

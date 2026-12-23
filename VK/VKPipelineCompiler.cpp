@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "VKPipelineCompiler.h"
+#include "Emu/RSX/Core/RSXFrameProfile.h"
 #include "VKRenderPass.h"
 #include "vkutils/device.h"
 #include "Utilities/Thread.h"
@@ -182,6 +183,7 @@ namespace vk
 		const std::vector<glsl::program_input>& cs_inputs,
 		op_flags flags)
 	{
+		rsx::frame_profile::scope profile(rsx::frame_profile::metric::vk_compute_pipeline_link);
 		auto program = std::make_unique<glsl::program>(*m_device, create_info, cs_inputs);
 		program->link(m_pipeline_cache, flags & SEPARATE_SHADER_OBJECTS);
 		return program;
@@ -193,6 +195,7 @@ namespace vk
 		const std::vector<glsl::program_input>& fs_inputs,
 		op_flags flags)
 	{
+		rsx::frame_profile::scope profile(rsx::frame_profile::metric::vk_graphics_pipeline_link);
 		auto program = std::make_unique<glsl::program>(*m_device, create_info, vs_inputs, fs_inputs);
 		program->link(m_pipeline_cache, flags & SEPARATE_SHADER_OBJECTS);
 		return program;

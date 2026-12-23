@@ -241,8 +241,10 @@ namespace rsx
 				RSX(ctx)->read_barrier(src_address, data_length, true, true);
 			}
 
-			if (src_address == dst_address &&
-				in_w == clip_w && in_h == clip_h &&
+			// A nonzero clip origin shifts the source only. Equal base
+			// images and equal decoded pixel origins do not prove a no-op.
+			if (src_address == dst_address && src_dma == dst_dma && src_offset == dst_offset &&
+				in_offset == out_offset && !clip_x && !clip_y && in_bpp == out_bpp && in_w == clip_w && in_h == clip_h &&
 				in_pitch == out_pitch &&
 				rsx::fcmp(scale_x, 1.f) && rsx::fcmp(scale_y, 1.f))
 			{
@@ -295,6 +297,7 @@ namespace rsx
 			src_info.offset_y = in_y;
 			src_info.dma = src_dma;
 			src_info.rsx_address = src_address;
+			src_info.dma_offset = src_offset;
 			src_info.pixels = pixels_src;
 
 			dst_info.format = dst_color_format;
@@ -312,6 +315,7 @@ namespace rsx
 			dst_info.scale_y = scale_y;
 			dst_info.dma = dst_dma;
 			dst_info.rsx_address = dst_address;
+			dst_info.dma_offset = dst_offset;
 			dst_info.pixels = pixels_dst;
 			dst_info.swizzled = (REGS(ctx)->blit_engine_context_surface() == blit_engine::context_surface::swizzle2d);
 
@@ -582,11 +586,19 @@ namespace rsx
 			const u16 out_w = REGS(ctx)->blit_engine_output_width();
 			const u16 out_h = REGS(ctx)->blit_engine_output_height();
 
+			// The backend's bounded tiled CPU path needs its own physical
+			// pins and may service ownership before locking reservations.
+			if (RSX(ctx)->renderer()->try_tiled_image_copy(src, dst))
+				return;
+
             // ZCULL barriers were resolved during decode. Decide GPU ownership
             // before requesting CPU visibility and before taking reservations.
             const bool gpu_candidate = !g_cfg.video.force_cpu_blit_processing &&
                 (dst.dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER || src.dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
-            const bool deferred_readback = gpu_candidate && RSX(ctx)->renderer()->can_accelerate_scaled_image(src,dst,in_inter == blit_engine::transfer_interpolator::foh);
+            const auto preflight = gpu_candidate
+                ? RSX(ctx)->renderer()->preflight_scaled_image(src, dst, in_inter == blit_engine::transfer_interpolator::foh)
+                : rsx::scaled_image_preflight::cpu_fallback;
+            const bool deferred_readback = preflight == rsx::scaled_image_preflight::gpu_without_readback;
             if (!deferred_readback)
                 RSX(ctx)->renderer()->read_barrier(src.rsx_address,src.pitch*src.height,true);
 
@@ -597,8 +609,7 @@ namespace rsx
 				dst.rsx_address, write_length,
 				src.rsx_address, read_length);
 
-			if (!g_cfg.video.force_cpu_blit_processing &&
-				(dst.dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER || src.dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER) &&
+			if (preflight != rsx::scaled_image_preflight::cpu_fallback &&
 				RSX(ctx)->renderer()->scaled_image_from_memory(src, dst, in_inter == blit_engine::transfer_interpolator::foh))
 			{
 				// HW-accelerated blit

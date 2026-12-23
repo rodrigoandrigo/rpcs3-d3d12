@@ -1,4 +1,5 @@
 #pragma once
+#include "Emu/RSX/Core/RSXFrameProfileCounters.h"
 
 #include "swapchain_core.h"
 #include "util/logs.hpp"
@@ -193,7 +194,10 @@ namespace vk
 			// Fence behind this frame's work (queue order: signals once the copy is done).
 			vkResetFences(dev, 1, &m_fences[image]);
 			acquire_global_submit_lock();
-			vkQueueSubmit(dev.get_graphics_queue(), 0, nullptr, m_fences[image]);
+			{
+				rsx::frame_profile::scope operation(rsx::frame_profile::metric::vk_uwp_present_fence_submit, 0);
+				vkQueueSubmit(dev.get_graphics_queue(), 0, nullptr, m_fences[image]);
+			}
 			release_global_submit_lock();
 
 			if (m_pending >= 0)

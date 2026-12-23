@@ -4,6 +4,8 @@
 #include "vkutils/buffer_object.h"
 #include "vkutils/memory.h"
 #include "Emu/RSX/Overlays/overlay_manager.h"
+#include "Emu/RSX/Core/RSXFrameProfile.h"
+#include <limits>
 #include "Emu/RSX/Overlays/overlay_debug_overlay.h"
 #include "Emu/Cell/Modules/cellVideoOut.h"
 
@@ -23,6 +25,61 @@ extern atomic_t<recording_mode> g_recording_mode;
 
 namespace
 {
+	bool begin_present_timestamp(vk::render_device& device, vk::frame_context_t& frame, VkCommandBuffer commands)
+	{
+		using namespace rsx::frame_profile;
+		if (settings().collection != mode::timed || frame.profile_timestamp_disabled || frame.profile_timestamp_pending)
+			return false;
+		if (!frame.profile_timestamp_pool)
+		{
+			const u32 bits = device.get_graphics_queue_timestamp_bits();
+			frame.profile_write_timestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(
+				vkGetDeviceProcAddr(device, "vkCmdWriteTimestamp"));
+			VkQueryPoolCreateInfo desc{};
+			desc.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+			desc.queryType = VK_QUERY_TYPE_TIMESTAMP;
+			desc.queryCount = 2;
+			if (!bits || bits > 64 || device.gpu().get_limits().timestampPeriod <= 0 ||
+				!frame.profile_write_timestamp || vkCreateQueryPool(device, &desc, nullptr, &frame.profile_timestamp_pool) != VK_SUCCESS)
+			{
+				frame.profile_timestamp_disabled = true;
+				frame.profile_timestamp_pool = VK_NULL_HANDLE;
+				count(metric::vk_present_tail_gpu_unavailable, 1);
+				return false;
+			}
+		}
+		vkCmdResetQueryPool(commands, frame.profile_timestamp_pool, 0, 2);
+		frame.profile_write_timestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, frame.profile_timestamp_pool, 0);
+		return true;
+	}
+
+	void retire_present_timestamp(vk::render_device& device, vk::frame_context_t& frame, bool completed)
+	{
+		using namespace rsx::frame_profile;
+		if (!frame.profile_timestamp_pending)
+			return;
+		frame.profile_timestamp_pending = false;
+		u64 ticks[2]{};
+		if (!completed || vkGetQueryPoolResults(device, frame.profile_timestamp_pool, 0, 2,
+			sizeof(ticks), ticks, sizeof(u64), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+		{
+			// Do not recycle the pool if the fence or query was unavailable.
+			frame.profile_timestamp_disabled = true;
+			count(metric::vk_present_tail_gpu_unavailable, 1);
+			return;
+		}
+		const u32 bits = device.get_graphics_queue_timestamp_bits();
+		const u64 mask = bits == 64 ? ~u64{0} : (u64{1} << bits) - 1;
+		const long double elapsed = static_cast<long double>((ticks[1] - ticks[0]) & mask) *
+			device.gpu().get_limits().timestampPeriod;
+		if (!(elapsed >= 0 && elapsed < static_cast<long double>((std::numeric_limits<u64>::max)())))
+		{
+			count(metric::vk_present_tail_gpu_unavailable, 1);
+			return;
+		}
+		count(metric::vk_present_tail_gpu_duration_ns, static_cast<u64>(elapsed));
+	}
+
 	VkFormat RSX_display_format_to_vk_format(u8 format)
 	{
 		switch (format)
@@ -200,6 +257,18 @@ void VKGSRender::advance_queued_frames()
 		// Surface storage is double buffered and should be safe to tag on frame boundary
 		resources->surface_cache.trim(*m_current_command_buffer, vk::vmm_determine_memory_load_severity());
 
+		if (rsx::frame_profile::settings().collection != rsx::frame_profile::mode::off)
+		{
+			rsx::frame_profile::sample(rsx::frame_profile::gauge::vk_bound_texture_cache_bytes,
+				resources->texture_cache.get_texture_memory_in_use());
+			rsx::frame_profile::sample(rsx::frame_profile::gauge::vk_bound_surface_cache_bytes,
+				resources->surface_cache.m_active_memory_used);
+			rsx::frame_profile::count(rsx::frame_profile::metric::vk_frame_texture_calls,
+				resources->texture_cache.get_texture_upload_calls_this_frame());
+			rsx::frame_profile::count(rsx::frame_profile::metric::vk_frame_texture_misses,
+				resources->texture_cache.get_texture_upload_misses_this_frame());
+		}
+
 		// Texture cache is also double buffered to prevent use-after-free
 		resources->texture_cache.on_frame_end();
 	}
@@ -261,7 +330,9 @@ void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
 	ensure(ctx->swap_command_buffer);
 
 	// Perform hard swap here
-	if (ctx->swap_command_buffer->wait(FRAME_PRESENT_TIMEOUT) != VK_SUCCESS)
+	const bool completed = ctx->swap_command_buffer->wait(FRAME_PRESENT_TIMEOUT) == VK_SUCCESS;
+	retire_present_timestamp(*m_device, *ctx, completed);
+	if (!completed)
 	{
 		// Lost surface/device, release swapchain
 		swapchain_unavailable = true;
@@ -830,6 +901,10 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 	}
 
+	const bool timed_present = info.emu_flip && !need_media_capture &&
+		!vk::is_renderpass_open(*m_current_command_buffer) &&
+		begin_present_timestamp(*m_device, *m_current_frame, *m_current_command_buffer);
+
 	if (!image_to_flip || aspect_ratio.x1 || aspect_ratio.y1)
 	{
 		// Clear the window background to black
@@ -1032,6 +1107,20 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, present_layout, subresource_range);
 	}
 
+	if (timed_present)
+	{
+		if (!vk::is_renderpass_open(*m_current_command_buffer))
+		{
+			m_current_frame->profile_write_timestamp(*m_current_command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+				m_current_frame->profile_timestamp_pool, 1);
+			m_current_frame->profile_timestamp_pending = true;
+		}
+		else
+		{
+			m_current_frame->profile_timestamp_disabled = true;
+			rsx::frame_profile::count(rsx::frame_profile::metric::vk_present_tail_gpu_unavailable, 1);
+		}
+	}
 	queue_swap_request();
 
 	m_ctx->stats.flip_time = m_profiler.duration();

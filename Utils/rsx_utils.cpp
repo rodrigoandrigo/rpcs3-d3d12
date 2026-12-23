@@ -31,13 +31,28 @@ namespace rsx
 {
 	atomic_t<u64> g_rsx_shared_tag{ 0 };
 
-	void convert_scale_image(u8 *dst, AVPixelFormat dst_format, int dst_width, int dst_height, int dst_pitch,
+	bool try_convert_scale_image(u8 *dst, AVPixelFormat dst_format, int dst_width, int dst_height, int dst_pitch,
 		const u8 *src, AVPixelFormat src_format, int src_width, int src_height, int src_pitch, int src_slice_h, bool bilinear)
 	{
 		std::unique_ptr<SwsContext, void(*)(SwsContext*)> sws(sws_getContext(src_width, src_height, src_format,
 			dst_width, dst_height, dst_format, bilinear ? SWS_FAST_BILINEAR : SWS_POINT, nullptr, nullptr, nullptr), sws_freeContext);
 
-		sws_scale(sws.get(), &src, &src_pitch, 0, src_slice_h, &dst, &dst_pitch);
+		if (!sws)
+			return false;
+		// Packed formats use plane zero. Supply the complete arrays
+		// expected by swscale rather than addresses of scalar locals.
+		const u8* sources[4]{src};
+		u8* destinations[4]{dst};
+		const int source_pitches[4]{src_pitch};
+		const int destination_pitches[4]{dst_pitch};
+		return sws_scale(sws.get(), sources, source_pitches, 0, src_slice_h, destinations, destination_pitches) == dst_height;
+	}
+
+	void convert_scale_image(u8 *dst, AVPixelFormat dst_format, int dst_width, int dst_height, int dst_pitch,
+		const u8 *src, AVPixelFormat src_format, int src_width, int src_height, int src_pitch, int src_slice_h, bool bilinear)
+	{
+		try_convert_scale_image(dst, dst_format, dst_width, dst_height, dst_pitch, src, src_format,
+			src_width, src_height, src_pitch, src_slice_h, bilinear);
 	}
 
 	void clip_image(u8 *dst, const u8 *src, int clip_x, int clip_y, int clip_w, int clip_h, int bpp, int src_pitch, int dst_pitch)

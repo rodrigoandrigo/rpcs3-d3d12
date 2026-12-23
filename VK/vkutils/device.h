@@ -155,6 +155,7 @@ namespace vk
 		VkQueue m_transfer_queue = VK_NULL_HANDLE;
 
 		u32 m_graphics_queue_family = 0;
+		u32 m_graphics_queue_timestamp_bits = 0;
 		u32 m_present_queue_family = 0;
 		u32 m_transfer_queue_family = 0;
 
@@ -210,6 +211,7 @@ namespace vk
 		VkQueue get_graphics_queue() const { return m_graphics_queue; }
 		VkQueue get_transfer_queue() const { return m_transfer_queue; }
 		u32 get_graphics_queue_family() const { return m_graphics_queue_family; }
+		u32 get_graphics_queue_timestamp_bits() const { return m_graphics_queue_timestamp_bits; }
 		u32 get_present_queue_family() const { return m_graphics_queue_family; }
 		u32 get_transfer_queue_family() const { return m_transfer_queue_family; }
 

@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "Emu/RSX/VK/VKGSRenderTypes.hpp"
 #include "VKTextureCache.h"
+#include "Emu/RSX/Core/RSXFrameProfile.h"
 #include "VKCompute.h"
 #include "VKAsyncScheduler.h"
 #include "vkutils/data_heap.h"
@@ -336,6 +337,8 @@ namespace vk
 			region.bufferOffset = dma_mapping.first;
 			vkCmdCopyImageToBuffer(cmd, src->value, src->current_layout, dma_mapping.second->value, 1, &region);
 		}
+
+		rsx::frame_profile::count(rsx::frame_profile::metric::vk_surface_dma_span_bytes, dma_sync_region.length());
 
 		// Post-transfer barrier on dma layer
 		vk::insert_buffer_memory_barrier(
