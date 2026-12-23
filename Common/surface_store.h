@@ -4,9 +4,12 @@
 #include "simple_array.hpp"
 #include "ranged_map.hpp"
 #include "surface_cache_dma.hpp"
+#include "surface_framebuffer_binding.hpp"
 #include "../gcm_enums.h"
 #include "../Utils/rsx_utils.h"
 #include <list>
+#include <optional>
+#include <type_traits>
 
 #include "util/asm.hpp"
 #include "util/pair.hpp"
@@ -507,7 +510,11 @@ namespace rsx
 					}
 				}
 
-				if (Traits::surface_matches_properties(surface, format, width, height, antialias, scaling_config))
+				bool can_rebind = true;
+				if constexpr (requires { Traits::allow_in_place_pitch_change; })
+					can_rebind = pitch_compatible || Traits::allow_in_place_pitch_change;
+
+				if (can_rebind && Traits::surface_matches_properties(surface, format, width, height, antialias, scaling_config))
 				{
 					if (!pitch_compatible)
 					{
@@ -528,7 +535,8 @@ namespace rsx
 						old_surface = Traits::get(surface);
 					}
 
-					// This will be unconditionally moved to invalidated list shortly
+					// This will be unconditionally moved to invalidated list shortly.
+					m_dma_block.invalidate(Traits::get(surface)->get_memory_range());
 					free_rsx_memory(Traits::get(surface));
 					Traits::notify_surface_invalidated(surface);
 
@@ -684,6 +692,7 @@ namespace rsx
 
 		inline void invalidate(surface_storage_type& storage)
 		{
+			m_dma_block.invalidate(Traits::get(storage)->get_memory_range());
 			free_rsx_memory(Traits::get(storage));
 			Traits::notify_surface_invalidated(storage);
 			invalidated_resources.push_back(std::move(storage));
@@ -889,6 +898,94 @@ namespace rsx
 		}
 
 	protected:
+		// Transitional backend seam: import only an exact allocation whose
+		// alias resolution and native binding are managed by the caller.
+		// The common store is the persistent descriptor owner and accounts
+		// for its interval. Do not mix this with prepare_render_target() on
+		// the same store until binding/state ownership has also migrated.
+		bool import_exact_backend_surface(surface_storage_type surface, bool publish_context = true)
+		{
+			const auto image = Traits::get(surface);
+			ensure(image);
+			const auto range = image->get_memory_range();
+			auto& images = image->is_depth_surface() ? m_depth_stencil_storage : m_render_targets_storage;
+			try
+			{
+				if (!images.try_emplace(range, std::move(surface)))
+					return false;
+			}
+			catch (...)
+			{
+				const auto* partial = images.find_value(range.start);
+				if (partial && Traits::get(*partial) == image)
+					images.erase(range.start);
+				throw;
+			}
+			if (publish_context)
+				image->ctx = m_ctx;
+			allocate_rsx_memory(image);
+			cache_tag = rsx::get_shared_tag();
+			return true;
+		}
+
+		// For incremental backends that resolve aliases before calling us.
+		// Creation, descriptor ownership and first GPU use all go through Traits.
+		template <typename Format, typename... Args>
+		surface_type create_exact_backend_surface(command_list_type commands, u32 address, Format format,
+			surface_antialiasing aa, usz width, usz height, usz pitch, const surface_scaling_config_t& scale,
+			Args&&... args)
+		{
+			constexpr bool depth = std::is_same_v<Format, surface_depth_format2>;
+			ensure(!find_exact_backend_surface(address, depth));
+			auto surface = Traits::create_new_surface(commands, address, format, width, height, pitch,
+				aa, scale, std::forward<Args>(args)...);
+			const auto image = Traits::get(surface);
+			ensure(image);
+			// Pin the allocation before publishing it. A fresh image may
+			// already be in the attachment state and need no barrier.
+			Traits::prepare_surface_for_drawing(commands, image);
+			const bool inserted = import_exact_backend_surface(std::move(surface));
+			ensure(inserted);
+			return image;
+		}
+
+		const surface_storage_type* find_exact_backend_surface(u32 address, bool depth) const
+		{
+			return (depth ? m_depth_stencil_storage : m_render_targets_storage).find_value(address);
+		}
+
+		template <typename Format>
+		bool matches_exact_backend_surface(u32 address, bool depth, surface_type expected,
+			Format format, usz width, usz height, usz pitch, surface_antialiasing aa,
+			const surface_scaling_config_t& scale) const
+		{
+			const auto* saved = find_exact_backend_surface(address, depth);
+			return saved && expected && Traits::get(*saved) == expected &&
+				Traits::surface_is_pitch_compatible(*saved, pitch) &&
+				Traits::surface_matches_properties(*saved, format, width, height, aa, scale);
+		}
+
+		// For a backend with an external submission retirement queue.
+		// Detaching ends store ownership, not guest or GPU dependencies.
+		surface_storage_type withdraw_exact_backend_surface(u32 address, bool depth, surface_type expected,
+			bool retire = true)
+		{
+			auto& images = depth ? m_depth_stencil_storage : m_render_targets_storage;
+			const auto found = images.find(address);
+			if (found == images.end() || Traits::get(found->second) != expected)
+				return {};
+			m_dma_block.invalidate(expected->get_memory_range());
+			free_rsx_memory(expected);
+			// A reserved/handed-off descriptor still has one logical
+			// store owner; only an actual retirement drops that reference.
+			if (retire)
+				Traits::notify_surface_invalidated(found->second);
+			auto detached = std::move(found->second);
+			images.erase(address);
+			cache_tag = rsx::get_shared_tag();
+			return detached;
+		}
+
 		/**
 		* If render target already exists at address, issue state change operation on cmdList.
 		* Otherwise create one with width, height, clearColor info.
@@ -930,10 +1027,9 @@ namespace rsx
 		}
 
 		std::tuple<rsx::simple_array<surface_type>, rsx::simple_array<surface_type>>
-		find_overlapping_set(const utils::address_range32& range) const
+		find_overlapping_set(const utils::address_range32& range)
 		{
 			rsx::simple_array<surface_type> color_result, depth_result;
-			utils::address_range32 result_range;
 
 			if (m_render_targets_memory_range.valid() &&
 				range.overlaps(m_render_targets_memory_range))
@@ -963,10 +1059,10 @@ namespace rsx
 				}
 			}
 
-			return { color_result, depth_result, result_range };
+			return { color_result, depth_result };
 		}
 
-		void write_to_dma_buffers(
+		std::optional<typename surface_cache_dma_map::ticket> write_to_dma_buffers(
 			command_list_type command_list,
 			const utils::address_range32& range)
 		{
@@ -974,10 +1070,8 @@ namespace rsx
 			auto [color_data, depth_stencil_data] = find_overlapping_set(block_range);
 			auto [bo, offset, bo_timestamp] = m_dma_block
 				.with_range(command_list, block_range)
-				.get(block_range.start);
-
-			u64 src_offset, dst_offset, write_length;
-			auto block_length = block_range.length();
+				.get(block_range);
+			const auto transfer = m_dma_block.begin_write(block_range);
 
 			auto& all_data = color_data;
 			all_data += depth_stencil_data;
@@ -992,32 +1086,34 @@ namespace rsx
 
 			for (const auto& surface : all_data)
 			{
+				if (!m_dma_block.is_current(transfer))
+					return std::nullopt;
 				if (surface->last_use_tag <= bo_timestamp)
 				{
 					continue;
 				}
 
 				const auto this_range = surface->get_memory_range();
-				const auto max_length = this_range.length();
-				if (this_range.start < block_range.start)
-				{
-					src_offset = block_range.start - this_range.start;
-					dst_offset = 0;
-				}
-				else
-				{
-					src_offset = 0;
-					dst_offset = this_range.start - block_range.start;
-				}
-
-				write_length = std::min(max_length, block_length - dst_offset);
+				const auto clipped = this_range.get_intersect(block_range);
+				if (!clipped.valid())
+					continue;
+				const u64 src_offset = clipped.start - this_range.start;
+				const u64 dst_offset = u64(offset) + clipped.start - block_range.start;
+				const u64 write_length = u64(clipped.end) - clipped.start + 1;
 				Traits::write_render_target_to_memory(command_list, bo, surface, dst_offset, src_offset, write_length);
 			}
 
-			m_dma_block.touch(block_range);
+			if (!m_dma_block.stamp_ordered_write(transfer))
+				return std::nullopt;
+			return transfer;
 		}
 
 	public:
+		bool dma_ticket_is_current(const typename surface_cache_dma_map::ticket& transfer) const
+		{
+			return m_dma_block.is_current(transfer);
+		}
+
 		/**
 		 * Update bound color and depth surface.
 		 * Must be called everytime surface format, clip, or addresses changes.
@@ -1042,48 +1138,21 @@ namespace rsx
 			m_invalidate_on_write = (antialias != rsx::surface_antialiasing::center_1_sample);
 			m_active_raster_type = raster_type;
 
-			// Make previous RTTs sampleable
-			for (const auto& i : m_bound_render_target_ids)
-			{
-				auto &rtt = m_bound_render_targets[i];
-				Traits::prepare_surface_for_sampling(command_list, std::get<1>(rtt));
-				rtt = std::make_pair(0, nullptr);
-			}
-
 			m_bound_render_target_ids.clear();
-			if (const auto rtt_indices = utility::get_rtt_indexes(set_surface_target);
-				!rtt_indices.empty()) [[likely]]
-			{
-				// Create/Reuse requested rtts
-				for (u8 surface_index : rtt_indices)
+			rebind_framebuffer_attachments(m_bound_render_targets, m_bound_depth_stencil, set_surface_target,
+				surface_addresses, address_z,
+				[&](u32, surface_type surface, bool) { Traits::prepare_surface_for_sampling(command_list, surface); },
+				[&](u8 slot, u32 address)
 				{
-					if (surface_addresses[surface_index] == 0)
-						continue;
-
-					m_bound_render_targets[surface_index] = std::make_pair(surface_addresses[surface_index],
-						bind_address_as_render_targets(command_list, surface_addresses[surface_index], color_format, antialias,
-							clip_width, clip_height, surface_pitch[surface_index], scaling_config, std::forward<Args>(extra_params)...));
-
-					m_bound_render_target_ids.push_back(surface_index);
-				}
-			}
-
-			// Same for depth buffer
-			if (std::get<1>(m_bound_depth_stencil) != nullptr)
-			{
-				Traits::prepare_surface_for_sampling(command_list, std::get<1>(m_bound_depth_stencil));
-			}
-
-			if (address_z) [[likely]]
-			{
-				m_bound_depth_stencil = std::make_pair(address_z,
-					bind_address_as_depth_stencil(command_list, address_z, depth_format, antialias,
-						clip_width, clip_height, zeta_pitch, scaling_config, std::forward<Args>(extra_params)...));
-			}
-			else
-			{
-				m_bound_depth_stencil = std::make_pair(0, nullptr);
-			}
+					return bind_address_as_render_targets(command_list, address, color_format, antialias,
+						clip_width, clip_height, surface_pitch[slot], scaling_config, std::forward<Args>(extra_params)...);
+				},
+				[&](u32 address)
+				{
+					return bind_address_as_depth_stencil(command_list, address, depth_format, antialias,
+						clip_width, clip_height, zeta_pitch, scaling_config, std::forward<Args>(extra_params)...);
+				},
+				[&](u8 slot) { m_bound_render_target_ids.push_back(slot); });
 		}
 
 		// Prepare a render target surface for drawing without binding it to the current RTV/DSV set.
@@ -1545,6 +1614,7 @@ namespace rsx
 
 		void invalidate_all()
 		{
+			m_dma_block.invalidate_all();
 			// Unbind and invalidate all resources
 			auto free_resource_list = [&](auto &data, const utils::address_range32& range)
 			{
@@ -1571,6 +1641,7 @@ namespace rsx
 
 		void invalidate_range(const rsx::address_range32& range)
 		{
+			m_dma_block.invalidate(range);
 			for (auto it = m_render_targets_storage.begin_range(range); it != m_render_targets_storage.end(); ++it)
 			{
 				auto& rtt = it->second;
@@ -1615,6 +1686,25 @@ namespace rsx
 			return true;
 		}
 
+		void collapse_surface_for_cleanup(command_list_type cmd, const surface_storage_type& surface,
+			rsx::surface_access access, problem_severity severity)
+		{
+			if (!can_collapse_surface(surface, severity))
+				return;
+
+			if constexpr (requires { Traits::try_collapse_for_cleanup(cmd, Traits::get(surface), access, severity); })
+			{
+				// Some stores cannot prove that the contents are available
+				// until they see the command batch. Keep unresolved
+				// references alive when the optional materialization fails.
+				Traits::try_collapse_for_cleanup(cmd, Traits::get(surface), access, severity);
+			}
+			else
+			{
+				Traits::get(surface)->memory_barrier(cmd, access);
+			}
+		}
+
 		void trim_invalidated_resources(command_list_type cmd, problem_severity severity)
 		{
 			// It is possible to have stale invalidated resources holding references to other invalidated resources.
@@ -1626,10 +1716,7 @@ namespace rsx
 					continue;
 				}
 
-				if (can_collapse_surface(surface, severity))
-				{
-					surface->memory_barrier(cmd, rsx::surface_access::transfer_read);
-				}
+				collapse_surface_for_cleanup(cmd, surface, rsx::surface_access::transfer_read, severity);
 			}
 		}
 
@@ -1642,13 +1729,7 @@ namespace rsx
 					auto surface = Traits::get(It->second);
 					if (surface->dirty())
 					{
-						// Force memory barrier to release some resources
-						if (can_collapse_surface(It->second, severity))
-						{
-							// NOTE: Do not call memory_barrier under fatal conditions as it can create allocations!
-							// It would be safer to leave the resources hanging around and spill them instead
-							surface->memory_barrier(cmd, rsx::surface_access::memory_read);
-						}
+						collapse_surface_for_cleanup(cmd, It->second, rsx::surface_access::memory_read, severity);
 					}
 					else if (!surface->test())
 					{

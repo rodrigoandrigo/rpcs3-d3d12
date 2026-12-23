@@ -378,16 +378,16 @@ namespace rsx
 				dbnum = ++mem_indexer;
 			}
 
-			// todo: hook tile call sys_rsx call or something
+			const auto tiles = rsx->snapshot_tiles();
 			frame_capture_data::tile_state tilestate;
 			for (u32 i = 0; i < limits::tiles_count; ++i)
 			{
-				const auto tile = rsx->tiles[i].pack();
+				const auto tile = tiles[i].pack();
 				auto& tstate = tilestate.tiles[i];
 				tstate.tile = tile.tile;
 				tstate.limit = tile.limit;
-				tstate.pitch = rsx->tiles[i].bound ? u32{tile.pitch} : 0;
-				tstate.format = rsx->tiles[i].bound ? u32{tile.format} : 0;
+				tstate.pitch = tiles[i].bound ? u32{tile.pitch} : 0;
+				tstate.format = tiles[i].bound ? u32{tile.format} : 0;
 			}
 
 			for (u32 i = 0; i < limits::zculls_count; ++i)

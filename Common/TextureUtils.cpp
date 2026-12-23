@@ -1920,9 +1920,27 @@ namespace rsx
 
 	f32 decode_e4m12(u32 value)
 	{
-		// Rebias by 2^111: unsigned E4M12 with bias 16, see E4M12Conversion.glsl
-		const uint bits = (value << 11) & 0x07FFF800u;
-		return std::bit_cast<f32>(bits) * std::bit_cast<f32>(0x77000000u);
+		// Unsigned E4M12 with bias 16. Decode exponent zero as
+		// m * 2^-27 without manufacturing an FP32 subnormal input:
+		// the host may flush that input before a floating multiply.
+		const u32 raw = value & 0xffffu;
+		if (raw < 0x1000)
+			return static_cast<f32>(raw) * (1.f / 134217728.f);
+		return std::bit_cast<f32>((raw << 11) + (111u << 23));
+	}
+
+	u16 encode_e4m12(f32 value)
+	{
+		// Match the shared GLSL codec's rebias and half-up rounding.
+		// Handle the guest denormal range in normal FP64 arithmetic.
+		if (!(value > 0.f))
+			return 0; // zero, negatives and NaN
+		if (value >= std::bit_cast<f32>(0x3f7ff800u))
+			return 0xffff;
+		if (value < (1.f / 32768.f))
+			return static_cast<u16>(static_cast<double>(value) * 134217728.0 + 0.5);
+		const auto rebased = std::bit_cast<u32>(value) - (111u << 23);
+		return static_cast<u16>((rebased + 0x400u) >> 11);
 	}
 
 	f32 get_depth_clear_value(rsx::surface_depth_format2 format, u32 raw)

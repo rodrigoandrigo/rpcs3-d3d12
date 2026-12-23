@@ -3,6 +3,8 @@
 #include "Emu/CPU/CPUThread.h"
 #include "Emu/RSX/rsx_methods.h"
 
+#include <functional>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -158,6 +160,26 @@ namespace rsx
 	};
 
 
+	class thread;
+	struct context;
+
+	// Small deterministic case for checking FIFO ordering without a title,
+	// render target, or host-specific API. The final reference is expected.
+	std::unique_ptr<frame_capture_data> make_fifo_reference_replay(u32 first, u32 final);
+
+	// RSX local memory offsets of two separate, pitched guest surfaces.
+	inline constexpr u32 parity_clear_extent = 16;
+	inline constexpr u32 parity_clear_pitch = 128;
+	inline constexpr u32 parity_clear_plane_bytes = parity_clear_extent * parity_clear_pitch;
+	inline constexpr u32 parity_clear_color_offset = 0x10000;
+	inline constexpr u32 parity_clear_zeta_offset = 0x20000;
+	inline constexpr u32 parity_clear_reference = 0x23571234;
+	inline constexpr u32 parity_clear_request_bytes = 8 + 2 * parity_clear_plane_bytes;
+	std::unique_ptr<frame_capture_data> make_pitched_clear_replay(std::span<const u8> request);
+	// Packed callback output: color guest rows, then Z24S8 guest rows,
+	// then little-endian FIFO and ZPASS values. Empty means capture failure.
+	std::vector<u8> collect_pitched_clear_result(thread& render, context& ctx);
+
 	class rsx_replay_thread : public cpu_thread
 	{
 		struct rsx_context
@@ -183,11 +205,14 @@ namespace rsx
 		u32 user_mem_addr{};
 		current_state cs{};
 		std::unique_ptr<frame_capture_data> frame;
+		std::function<void(thread&, context&)> completion;
 
 	public:
-		rsx_replay_thread(std::unique_ptr<frame_capture_data>&& frame_data)
+		rsx_replay_thread(std::unique_ptr<frame_capture_data>&& frame_data,
+			std::function<void(thread&, context&)> done = {})
 			: cpu_thread(0)
 			, frame(std::move(frame_data))
+			, completion(std::move(done))
 		{
 		}
 

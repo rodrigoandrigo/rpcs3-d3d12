@@ -3,7 +3,10 @@
 #include <util/types.hpp>
 #include "Utilities/address_range.h"
 
+#include <algorithm>
+#include <array>
 #include <unordered_map>
+#include <utility>
 
 namespace rsx
 {
@@ -105,8 +108,9 @@ namespace rsx
 				m_current = &m_data_ptr[std::min(start_block_id, metadata.head_block)];
 				m_end = &m_data_ptr[range.end / BlockSize];
 
-				--m_current;
-				forward_scan();
+				m_it = m_current->begin();
+				if (m_it == m_current->end())
+					forward_scan();
 			}
 
 			void erase()
@@ -162,7 +166,7 @@ namespace rsx
 				return *this;
 			}
 
-			T& operator ++ (int)
+			iterator operator ++ (int)
 			{
 				ensure(m_current);
 				auto old = *this;
@@ -183,6 +187,14 @@ namespace rsx
 			m_data[block_for(range.start)].insert_or_assign(range.start, std::forward<T>(value));
 		}
 
+		bool try_emplace(const utils::address_range32& range, T&& value)
+		{
+			const bool inserted = m_data[block_for(range.start)].try_emplace(range.start, std::forward<T>(value)).second;
+			if (inserted)
+				broadcast_insert(range);
+			return inserted;
+		}
+
 		usz count(const u32 key) const
 		{
 			const auto& block = m_data[block_for(key)];
@@ -193,6 +205,13 @@ namespace rsx
 			}
 
 			return 0;
+		}
+
+		const T* find_value(u32 key) const
+		{
+			const auto& block = m_data[block_for(key)];
+			const auto it = block.find(key);
+			return it == block.end() ? nullptr : &it->second;
 		}
 
 		iterator find(const u32 key)
@@ -239,6 +258,8 @@ namespace rsx
 			{
 				e.clear();
 			}
+			for (auto& meta : m_metadata)
+				meta.head_block = umax;
 		}
 	};
 }

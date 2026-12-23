@@ -6,6 +6,8 @@
 #include "Emu/Cell/lv2/sys_rsx.h"
 #include "Emu/Cell/lv2/sys_memory.h"
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/GCM.h"
+#include "Emu/RSX/Utils/rsx_utils.h"
 
 #include "util/asm.hpp"
 
@@ -15,6 +17,125 @@
 
 namespace rsx
 {
+	static void append_method(frame_capture_data& capture, u32 method, u32 arg)
+	{
+		// Capture v6 stores one argument per entry. Start a fresh packet for
+		// every write, so a memory update at a packet boundary is legal.
+		frame_capture_data::replay_command cmd;
+		cmd.rsx_command = {(1u << 18) | (method << 2), arg};
+		capture.replay_commands.emplace_back(std::move(cmd));
+	}
+
+	std::unique_ptr<frame_capture_data> make_fifo_reference_replay(u32 first, u32 final)
+	{
+		auto capture = std::make_unique<frame_capture_data>();
+		capture->reg_state.reset();
+		append_method(*capture, NV406E_SET_REFERENCE, first);
+		append_method(*capture, NV406E_SET_REFERENCE, final);
+		return capture;
+	}
+
+	static constexpr u32 parity_clear_report_offset = 0x10;
+
+	std::unique_ptr<frame_capture_data> make_pitched_clear_replay(std::span<const u8> request)
+	{
+		if (request.size() != parity_clear_request_bytes)
+			return {};
+
+		const auto word = [&](usz i)
+		{
+			return u32{request[i]} | (u32{request[i + 1]} << 8) |
+				(u32{request[i + 2]} << 16) | (u32{request[i + 3]} << 24);
+		};
+		const u32 color = word(0), zeta = word(4);
+		const auto initial_guest = request.subspan(8);
+
+		auto capture = std::make_unique<frame_capture_data>();
+		capture->reg_state.reset();
+		const auto emit = [&](u32 method, u32 value) { append_method(*capture, method, value); };
+
+		// Install both guest snapshots before even the first method runs.
+		emit(NV4097_SET_CONTEXT_DMA_COLOR_A, CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
+		for (u32 plane = 0; plane < 2; plane++)
+		{
+			const auto src = initial_guest.subspan(plane * parity_clear_plane_bytes, parity_clear_plane_bytes);
+			frame_capture_data::memory_block_data bytes;
+			bytes.data.assign(src.begin(), src.end());
+			// A repeated payload may deduplicate; use the index actually stored.
+			const auto data = capture->memory_data_map.emplace(std::move(bytes), u64{plane} + 1).first;
+			const frame_capture_data::memory_block key{
+				plane == 0 ? parity_clear_color_offset : parity_clear_zeta_offset,
+				CELL_GCM_LOCATION_LOCAL, data->second};
+			capture->memory_map.emplace(key, u64{plane} + 1);
+			capture->replay_commands.front().memory_state.emplace(u64{plane} + 1);
+		}
+		// Initialize the local report sink to a value no no-draw query can
+		// produce, so a lost GET_REPORT cannot look like a zero count.
+		{
+			frame_capture_data::memory_block_data bytes;
+			bytes.data.assign(sizeof(CellGcmReportData), 0xff);
+			constexpr u64 id = 3;
+			capture->memory_data_map.emplace(std::move(bytes), id);
+			capture->memory_map.emplace(frame_capture_data::memory_block{parity_clear_report_offset,
+				CELL_GCM_CONTEXT_DMA_REPORT_LOCATION_LOCAL, id}, id);
+			capture->replay_commands.front().memory_state.emplace(id);
+		}
+		emit(NV4097_SET_CONTEXT_DMA_ZETA, CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
+		emit(NV4097_SET_SURFACE_COLOR_AOFFSET, parity_clear_color_offset);
+		emit(NV4097_SET_SURFACE_ZETA_OFFSET, parity_clear_zeta_offset);
+		emit(NV4097_SET_SURFACE_PITCH_A, parity_clear_pitch);
+		emit(NV4097_SET_SURFACE_PITCH_Z, parity_clear_pitch);
+		emit(NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_0);
+		emit(NV4097_SET_SURFACE_FORMAT, CELL_GCM_SURFACE_A8R8G8B8 |
+			(CELL_GCM_SURFACE_Z24S8 << 5) | (CELL_GCM_SURFACE_PITCH << 8) | (4u << 16) | (4u << 24));
+		constexpr u32 bounds = parity_clear_extent << 16;
+		emit(NV4097_SET_SURFACE_CLIP_HORIZONTAL, bounds);
+		emit(NV4097_SET_SURFACE_CLIP_VERTICAL, bounds);
+		emit(NV4097_SET_SCISSOR_HORIZONTAL, bounds);
+		emit(NV4097_SET_SCISSOR_VERTICAL, bounds);
+		emit(NV4097_SET_STENCIL_MASK, 0xff);
+		emit(NV4097_SET_COLOR_CLEAR_VALUE, color);
+		emit(NV4097_SET_ZSTENCIL_CLEAR_VALUE, zeta);
+		emit(NV4097_CLEAR_SURFACE, CELL_GCM_CLEAR_Z | CELL_GCM_CLEAR_S |
+			CELL_GCM_CLEAR_R | CELL_GCM_CLEAR_G | CELL_GCM_CLEAR_B | CELL_GCM_CLEAR_A);
+		emit(NV4097_SET_CONTEXT_DMA_REPORT, CELL_GCM_CONTEXT_DMA_REPORT_LOCATION_LOCAL);
+		emit(NV4097_GET_REPORT, (CELL_GCM_ZPASS_PIXEL_CNT << 24) | parity_clear_report_offset);
+		emit(NV406E_SET_REFERENCE, parity_clear_reference);
+		return capture;
+	}
+
+	std::vector<u8> collect_pitched_clear_result(thread& render, context& ctx)
+	{
+		if (!ctx.fifo.ctrl || ctx.fifo.ctrl->ref != parity_clear_reference ||
+			!render.sync_replay_guest_data())
+			return {};
+
+		const u32 color = get_address(&ctx, parity_clear_color_offset, CELL_GCM_LOCATION_LOCAL, parity_clear_plane_bytes);
+		const u32 zeta = get_address(&ctx, parity_clear_zeta_offset, CELL_GCM_LOCATION_LOCAL, parity_clear_plane_bytes);
+		if (!vm::check_addr(color, vm::page_readable, parity_clear_plane_bytes) ||
+			!vm::check_addr(zeta, vm::page_readable, parity_clear_plane_bytes))
+			return {};
+
+		// No guest CPU exists in this case and the FIFO is at its last stop.
+		// After acknowledged RSX writeback, copy the complete logical guest
+		// ranges including pitch gaps; they are part of the memory artifact.
+		const u32 report_addr = get_address(&ctx, parity_clear_report_offset, CELL_GCM_CONTEXT_DMA_REPORT_LOCATION_LOCAL,
+			sizeof(CellGcmReportData));
+		if (!vm::check_addr(report_addr, vm::page_readable, sizeof(CellGcmReportData)))
+			return {};
+		const u32 report = vm::_ptr<CellGcmReportData>(report_addr)->value;
+
+		std::vector<u8> result(2 * parity_clear_plane_bytes + 2 * sizeof(u32));
+		std::memcpy(result.data(), vm::base(color), parity_clear_plane_bytes);
+		std::memcpy(result.data() + parity_clear_plane_bytes, vm::base(zeta), parity_clear_plane_bytes);
+		for (u32 byte = 0; byte < sizeof(u32); ++byte)
+		{
+			result[2 * parity_clear_plane_bytes + byte] = static_cast<u8>(parity_clear_reference >> (8 * byte));
+			result[2 * parity_clear_plane_bytes + sizeof(u32) + byte] = static_cast<u8>(report >> (8 * byte));
+		}
+		return result;
+	}
+
 	be_t<u32> rsx_replay_thread::allocate_context()
 	{
 		u32 buffer_size = 4;
@@ -210,15 +331,29 @@ namespace rsx
 				if (!(!replay_cmd.memory_state.empty() || (replay_cmd.display_buffer_state != 0) || (replay_cmd.tile_state != 0)))
 					continue;
 
-				// wait until rsx idle and at our first 'stop' to apply state
+				// Diagnostic state must be applied only at the explicit FIFO
+				// boundary. A temporarily idle FIFO is not that boundary.
 				while (thread_ctrl::state() != thread_state::aborting &&
-					   !render->is_fifo_idle(replay_ctx) &&
-						ctrl->get != fifo_stops[stopIdx])
+					!render->is_stopped() && ctrl->get != fifo_stops[stopIdx] &&
+					(completion || !render->is_fifo_idle(replay_ctx)))
 				{
 					if (Emu.IsPaused())
 						thread_ctrl::wait_for(10'000);
 					else
 						std::this_thread::yield();
+				}
+
+				if (thread_ctrl::state() == thread_state::aborting)
+					break;
+				if (completion)
+				{
+					if (render->is_stopped())
+						return;
+					render->pause();
+					const bool consumed = render->external_interrupt_ack.load() && ctrl->get == fifo_stops[stopIdx];
+					render->unpause();
+					if (!consumed)
+						fmt::throw_exception("Capture Replay: unexpected FIFO stop for diagnostic replay");
 				}
 
 				stopIdx++;
@@ -232,6 +367,9 @@ namespace rsx
 				ctrl->put = fifo_stops[stopIdx];
 			}
 
+			if (thread_ctrl::state() == thread_state::aborting)
+				break;
+
 			// dump put to end of stops, which should have actual end
 			u32 end = fifo_stops.back();
 			ctrl->put = end;
@@ -242,6 +380,26 @@ namespace rsx
 					thread_ctrl::wait_for(10'000);
 				else
 					std::this_thread::yield();
+			}
+
+			if (thread_ctrl::state() == thread_state::aborting)
+				break;
+
+			if (completion)
+			{
+				// GET can advance before the last handler returns. Wait for
+				// an RSX pause acknowledgement, then let RSX service any
+				// synchronization requests issued by the diagnostic exporter.
+				render->pause();
+				const bool consumed = render->external_interrupt_ack.load() && ctrl->get == end;
+				render->unpause();
+				if (thread_ctrl::state() == thread_state::aborting || render->is_stopped())
+					break;
+				if (!consumed)
+					fmt::throw_exception("Capture Replay: diagnostic FIFO did not reach its final stop");
+
+				completion(*render, *replay_ctx);
+				break;
 			}
 
 			// Check if the captured application used syscall instead of a gcm command to flip
