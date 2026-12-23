@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <list>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
@@ -27,6 +28,7 @@ class gpu_references
 {
     struct item { Microsoft::WRL::ComPtr<IUnknown> object; uint64_t bytes; };
     std::unordered_map<IUnknown*, item> objects;
+    std::unordered_map<const void*, std::shared_ptr<const void>> retirement_tokens;
     uint64_t total = 0;
 public:
     void hold(IUnknown* object, uint64_t bytes = 0)
@@ -42,10 +44,16 @@ public:
         if (!object || objects.find(object) != objects.end()) return;
         hold(object, resource_allocation_bytes(device,object));
     }
+    // One token per logical owner across all slots that recorded it.
+    // Each slot releases its copy at the same completion boundary as COM refs.
+    void hold_retirement_token(const std::shared_ptr<const void>& token)
+    {
+        if (token) retirement_tokens.try_emplace(token.get(), token);
+    }
     uint64_t bytes() const { return total; }
     size_t size() const { return objects.size(); }
     // Caller must have completed all commands borrowing these objects.
-    void clear_completed() { objects.clear(); total = 0; }
+    void clear_completed() { objects.clear(); retirement_tokens.clear(); total = 0; }
 };
 
 // Counts cache-owned allocation footprints, not driver residency. Active GPU

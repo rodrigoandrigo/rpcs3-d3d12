@@ -1,6 +1,7 @@
 #pragma once
 #include "D3D12PostProcess.h"
 #include <map>
+#include <optional>
 
 namespace d3d12
 {
@@ -15,6 +16,30 @@ struct blit_work
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srv,rtv;
 };
 struct blit_rect { float x,y,width,height; };
+inline std::optional<D3D12_BOX> direct_blit_source_box(const D3D12_RESOURCE_DESC& sd,
+    const D3D12_RESOURCE_DESC& dd, blit_rect src, blit_rect dst, D3D12_RECT clip)
+{
+    if (sd.SampleDesc.Count != 1 || dd.SampleDesc.Count != 1 ||
+        src.width <= 0 || src.height <= 0 || dst.width <= 0 || dst.height <= 0)
+        return std::nullopt;
+    const bool exact=sd.Format==dd.Format && src.width==dst.width && src.height==dst.height &&
+        std::floor(src.x)==src.x && std::floor(src.y)==src.y && std::floor(dst.x)==dst.x && std::floor(dst.y)==dst.y &&
+        std::floor(src.width)==src.width && std::floor(src.height)==src.height && std::floor(dst.width)==dst.width && std::floor(dst.height)==dst.height &&
+        src.x>=0 && src.y>=0 && dst.x>=0 && dst.y>=0 &&
+        src.x+src.width<=sd.Width && src.y+src.height<=sd.Height &&
+        dst.x+dst.width<=dd.Width && dst.y+dst.height<=dd.Height &&
+        clip.left>=dst.x && clip.top>=dst.y && clip.right<=dst.x+dst.width && clip.bottom<=dst.y+dst.height &&
+        clip.left<clip.right && clip.top<clip.bottom;
+    if (!exact)
+        return std::nullopt;
+    // Translate the destination scissor into source texels. This is
+    // the actual copy box, with no filter samples outside its edges.
+    const UINT left = UINT(src.x) + (UINT(clip.left) - UINT(dst.x));
+    const UINT top = UINT(src.y) + (UINT(clip.top) - UINT(dst.y));
+    return D3D12_BOX{left, top, 0, left + UINT(clip.right - clip.left),
+        top + UINT(clip.bottom - clip.top), 1};
+}
+
 inline std::shared_ptr<blit_work> gpu_blit(ID3D12Device* device,ID3D12GraphicsCommandList* commands,
     ID3D12Resource* source,ID3D12Resource* destination,D3D12_RESOURCE_STATES source_state,
     D3D12_RESOURCE_STATES destination_state,blit_rect src,blit_rect dst,D3D12_RECT clip,bool linear,blit_pipelines& cache)
@@ -23,20 +48,43 @@ inline std::shared_ptr<blit_work> gpu_blit(ID3D12Device* device,ID3D12GraphicsCo
     const auto sd=source->GetDesc(),dd=destination->GetDesc();
     if(sd.SampleDesc.Count!=1 || dd.SampleDesc.Count!=1 || src.width<=0 || src.height<=0 || dst.width<=0 || dst.height<=0)
         throw std::invalid_argument("Invalid GPU blit geometry/sample count");
-    const bool copy=source!=destination && sd.Format==dd.Format && src.width==dst.width && src.height==dst.height &&
-        std::floor(src.x)==src.x && std::floor(src.y)==src.y && std::floor(dst.x)==dst.x && std::floor(dst.y)==dst.y &&
-        std::floor(src.width)==src.width && std::floor(src.height)==src.height && std::floor(dst.width)==dst.width && std::floor(dst.height)==dst.height &&
-        clip.left==dst.x && clip.top==dst.y && clip.right==dst.x+dst.width && clip.bottom==dst.y+dst.height;
-    if(copy)
+    if (const auto source_box = direct_blit_source_box(sd, dd, src, dst, clip))
     {
-        spatial_transition(commands,source,source_state,D3D12_RESOURCE_STATE_COPY_SOURCE);
-        spatial_transition(commands,destination,destination_state,D3D12_RESOURCE_STATE_COPY_DEST);
-        D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=source;to.pResource=destination;
+        D3D12_TEXTURE_COPY_LOCATION from{},to{};
+        from.pResource=source;
+        to.pResource=destination;
         from.Type=to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        D3D12_BOX box{UINT(src.x),UINT(src.y),0,UINT(src.x+src.width),UINT(src.y+src.height),1};
-        commands->CopyTextureRegion(&to,UINT(dst.x),UINT(dst.y),0,&from,&box);
-        spatial_transition(commands,source,D3D12_RESOURCE_STATE_COPY_SOURCE,source_state);
-        spatial_transition(commands,destination,D3D12_RESOURCE_STATE_COPY_DEST,destination_state);
+        const auto& box = *source_box;
+        const UINT width = box.right - box.left, height = box.bottom - box.top;
+        if (source == destination)
+        {
+            // A GPU copy cannot use the same subresource as both inputs.
+            // Snapshot only the requested source box before updating it.
+            auto snap = sd;
+            snap.Width = width;
+            snap.Height = height;
+            snap.Flags = D3D12_RESOURCE_FLAG_NONE;
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            spatial_check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &snap,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&work->snapshot)));
+            auto scratch = to;
+            scratch.pResource = work->snapshot.Get();
+            spatial_transition(commands, source, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            commands->CopyTextureRegion(&scratch, 0, 0, 0, &from, &box);
+            spatial_transition(commands, source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            spatial_transition(commands, scratch.pResource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            commands->CopyTextureRegion(&to, UINT(clip.left), UINT(clip.top), 0, &scratch, nullptr);
+            spatial_transition(commands, destination, D3D12_RESOURCE_STATE_COPY_DEST, destination_state);
+        }
+        else
+        {
+            spatial_transition(commands, source, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            spatial_transition(commands, destination, destination_state, D3D12_RESOURCE_STATE_COPY_DEST);
+            commands->CopyTextureRegion(&to, UINT(clip.left), UINT(clip.top), 0, &from, &box);
+            spatial_transition(commands, source, D3D12_RESOURCE_STATE_COPY_SOURCE, source_state);
+            spatial_transition(commands, destination, D3D12_RESOURCE_STATE_COPY_DEST, destination_state);
+        }
         ++runtime::blit_gpu_copies;return work;
     }
     if(!cache.root)

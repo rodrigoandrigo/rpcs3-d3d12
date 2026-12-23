@@ -1,5 +1,7 @@
 #pragma once
 #include "D3D12ResourceStates.h"
+#include "D3D12FormatContract.h"
+#include "Emu/RSX/Core/RSXFrameProfileCounters.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -31,11 +33,6 @@ inline cube_capture_state& diagnostic_cube_capture()
     static cube_capture_state state;
     return state;
 }
-// RSX Z16F is unsigned e4m12, not IEEE half. Matches the current RSX/VK codec.
-inline std::uint16_t pack_depth_e4m12(std::uint32_t bits)
-{
-    return static_cast<std::uint16_t>((bits - (120u << 23)) >> 11);
-}
 struct readback_plane
 {
     std::vector<std::byte> bytes;
@@ -55,16 +52,37 @@ inline readback_plane download_plane(ID3D12Device* device, ID3D12CommandQueue* q
     ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
     D3D12_RESOURCE_STATES state, UINT subresource,
     const std::function<void(ID3D12GraphicsCommandList*)>& submit={},
-    ID3D12Resource* reusable_staging=nullptr)
+    ID3D12Resource* reusable_staging=nullptr, const D3D12_BOX* color_region=nullptr)
 {
     using Microsoft::WRL::ComPtr;
+    if (!device || !queue || !commands || !source)
+        throw std::invalid_argument("Readback requires a device, queue, command list and source");
     const auto desc = source->GetDesc();
     if (desc.SampleDesc.Count != 1) throw std::runtime_error("Readback requires a single-sample surface");
+    if (subresource >= format_contract::subresource_count(device, desc))
+        throw std::invalid_argument("Readback subresource outside mips, layers or planes");
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT rows = 0;
     UINT64 row_bytes = 0, size = 0;
-    device->GetCopyableFootprints(&desc, subresource, 1, 0, &footprint, &rows, &row_bytes, &size);
-    if (!size || size == UINT64_MAX || size > SIZE_MAX || row_bytes > SIZE_MAX / ((std::max)(UINT64(1), UINT64(rows)*footprint.Footprint.Depth)))
+    auto layout = desc;
+    if (color_region)
+    {
+        const auto& box = *color_region;
+        // This overload only crops a typed, unsigned, uncompressed 2D
+        // blit target. Depth/stencil, arrays and planar surfaces keep
+        // their original per-subresource download.
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || subresource ||
+            desc.DepthOrArraySize != 1 || desc.MipLevels != 1 ||
+            (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B5G6R5_UNORM) ||
+            box.front != 0 || box.back != 1 || box.left >= box.right || box.top >= box.bottom ||
+            box.right > desc.Width || box.bottom > desc.Height)
+            throw std::invalid_argument("Invalid D3D12 color readback rectangle");
+        layout.Width = box.right - box.left;
+        layout.Height = box.bottom - box.top;
+    }
+    device->GetCopyableFootprints(&layout, subresource, 1, 0, &footprint, &rows, &row_bytes, &size);
+    UINT64 padded_end = 0;
+    if (size > SIZE_MAX || !format_contract::checked_footprint(footprint, rows, row_bytes, size, padded_end))
         throw std::runtime_error("Invalid D3D12 readback footprint");
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_READBACK;
@@ -122,19 +140,29 @@ inline readback_plane download_plane(ID3D12Device* device, ID3D12CommandQueue* q
     origin.pResource = source;
     origin.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     origin.SubresourceIndex = subresource;
-    commands->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
+    commands->CopyTextureRegion(&destination, 0, 0, 0, &origin, color_region);
     std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     d3d12::barriers::record(commands,1, &barrier);
     readback_check(commands->Close());
     ID3D12CommandList* list = commands;
-    if(submit)submit(commands);else queue->ExecuteCommandLists(1, &list);
+    if (submit)
+        submit(commands); // The supplied submitter records its own category.
+    else
+    {
+        rsx::frame_profile::scope operation(rsx::frame_profile::metric::d3d12_readback_direct_submit);
+        queue->ExecuteCommandLists(1, &list);
+    }
     readback_check(queue->Signal(fence.Get(), 1));
     // Do not release staging/allocators while healthy-device GPU work is pending.
     // Periodic checks retain the actual device-removal HRESULT rather than hanging
     // forever on an event that a removed device will never signal.
     while (fence->GetCompletedValue() < 1)
     {
-        const DWORD wait = WaitForSingleObjectEx(event.handle, 1000, FALSE);
+        DWORD wait;
+        {
+            rsx::frame_profile::scope operation(rsx::frame_profile::metric::d3d12_readback_wait_event);
+            wait = WaitForSingleObjectEx(event.handle, 1000, FALSE);
+        }
         if (wait == WAIT_FAILED) readback_check(HRESULT_FROM_WIN32(GetLastError()));
         readback_check(device->GetDeviceRemovedReason());
     }
@@ -156,6 +184,7 @@ inline readback_plane download_plane(ID3D12Device* device, ID3D12CommandQueue* q
             result.row_bytes);
     const D3D12_RANGE no_writes{0, 0};
     staging->Unmap(0, &no_writes);
+    rsx::frame_profile::count(rsx::frame_profile::metric::d3d12_readback_cpu_payload_bytes, result.bytes.size());
     return result;
 }
 }

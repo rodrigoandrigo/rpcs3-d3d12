@@ -74,6 +74,15 @@ inline DXGI_FORMAT depth_sample_format(DXGI_FORMAT format, UINT plane)
     }
 }
 
+inline bool supports_msaa_zeta_expansion(ID3D12Device* device, DXGI_FORMAT allocation, UINT plane, DXGI_FORMAT output)
+{
+    namespace formats = format_contract;
+    constexpr auto dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    return formats::native_view(formats::query(device, depth_sample_format(allocation, plane)),
+            dimension, formats::view_role::multisample_shader_load) &&
+        formats::native_view(formats::query(device, output), dimension, formats::view_role::render_target);
+}
+
 // Expand samples instead of averaging them: RSX memory exposes 2x1 / 2x2
 // sample grids. This also makes depth/stencil readable without a depth resolve.
 // Keep lane order consistent with the Vulkan/OpenGL shared Program/MSAA
@@ -82,7 +91,7 @@ inline DXGI_FORMAT depth_sample_format(DXGI_FORMAT format, UINT plane)
 inline std::shared_ptr<expanded_samples> expand_samples(ID3D12Device* device,
     ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
     D3D12_RESOURCE_STATES state, bool depth = false, UINT plane = 0, sample_pipeline_cache* cache = nullptr,
-    sample_pattern pattern = sample_pattern::center)
+    sample_pattern pattern = sample_pattern::center, bool preserve_d32_bits = false, bool native_d24 = false)
 {
     using Microsoft::WRL::ComPtr;
     const auto desc = source->GetDesc();
@@ -90,26 +99,33 @@ inline std::shared_ptr<expanded_samples> expand_samples(ID3D12Device* device,
     if (count != 2 && count != 4) throw std::runtime_error("Unsupported D3D12 sample count");
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || plane > 1)
         throw std::runtime_error("Unsupported D3D12 multisampled surface");
+    if (preserve_d32_bits && (!depth || plane || desc.Format != DXGI_FORMAT_R32G8X24_TYPELESS))
+        throw std::invalid_argument("Raw D32S8 expansion requires the float depth plane");
+    if (native_d24 && (preserve_d32_bits || !depth || plane || desc.Format != DXGI_FORMAT_R24G8_TYPELESS))
+        throw std::invalid_argument("Native D24 expansion requires the integer depth plane");
     const UINT sx = 2, sy = count / 2;
     auto result = std::make_shared<expanded_samples>();
-    const auto format = depth ? (plane ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_FLOAT) : desc.Format;
+    const auto format = native_d24 ? DXGI_FORMAT_R24G8_TYPELESS :
+        preserve_d32_bits ? DXGI_FORMAT_R32_UINT :
+        depth ? (plane ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_FLOAT) : desc.Format;
+    const auto output_state = native_d24 ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
     auto output = desc;
     output.Width *= sx;
     output.Height *= sy;
     output.Format = format;
     output.SampleDesc = {1, 0};
     output.Alignment = 0;
-    output.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    output.Flags = native_d24 ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     readback_check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &output,
-        D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(result->image.GetAddressOf())));
+        output_state, nullptr, IID_PPV_ARGS(result->image.GetAddressOf())));
     D3D12_DESCRIPTOR_HEAP_DESC dh{};
     dh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     dh.NumDescriptors = 1;
     dh.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     readback_check(device->CreateDescriptorHeap(&dh, IID_PPV_ARGS(result->srv.GetAddressOf())));
-    dh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    dh.Type = native_d24 ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     dh.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     readback_check(device->CreateDescriptorHeap(&dh, IID_PPV_ARGS(result->rtv.GetAddressOf())));
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
@@ -119,8 +135,16 @@ inline std::shared_ptr<expanded_samples> expand_samples(ID3D12Device* device,
         ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 1, 1, 1) : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     device->CreateShaderResourceView(source, &view, result->srv->GetCPUDescriptorHandleForHeapStart());
     const auto target = result->rtv->GetCPUDescriptorHandleForHeapStart();
-    device->CreateRenderTargetView(result->image.Get(), nullptr, target);
-    const std::uint64_t key = (std::uint64_t(format) << 16) | (count << 1) | plane;
+    if (native_d24)
+    {
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsv{};
+        dsv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        device->CreateDepthStencilView(result->image.Get(), &dsv, target);
+    }
+    else
+        device->CreateRenderTargetView(result->image.Get(), nullptr, target);
+    const std::uint64_t key = (std::uint64_t(format) << 16) | (std::uint64_t(native_d24) << 9) | (std::uint64_t(preserve_d32_bits) << 8) | (count << 1) | plane;
     if (cache)
     {
         if (cache->device && cache->device != device) throw std::runtime_error("MSAA shader cache belongs to another device");
@@ -150,9 +174,13 @@ inline std::shared_ptr<expanded_samples> expand_samples(ID3D12Device* device,
         const std::string vertex =
             "float4 main(uint id:SV_VertexID):SV_POSITION { float2 p=float2((id<<1)&2,id&2); return float4(p*float2(2,-2)+float2(-1,1),0,1); }";
         const std::string type = plane ? "uint4" : "float4";
-        const std::string fragment = "Texture2DMS<" + type + "> image:register(t0); " + type +
-            " main(float4 pos:SV_POSITION):SV_TARGET { uint2 p=uint2(pos.xy); uint s=(p.x%2)+(p.y%" +
-            std::to_string(sy) + ")*2; return image.Load(p/uint2(2," + std::to_string(sy) + "),s); }";
+        const std::string output_type = native_d24 ? "float" : preserve_d32_bits ? "uint" : type;
+        const std::string semantic = native_d24 ? "SV_Depth" : "SV_TARGET";
+        const std::string load = "image.Load(p/uint2(2," + std::to_string(sy) + "),s)";
+        const std::string sample = native_d24 ? load + ".x" : preserve_d32_bits ? "asuint(" + load + ".x)" : load;
+        const std::string fragment = "Texture2DMS<" + type + "> image:register(t0); " + output_type +
+            " main(float4 pos:SV_POSITION):" + semantic + " { uint2 p=uint2(pos.xy); uint s=(p.x%2)+(p.y%" +
+            std::to_string(sy) + ")*2; return " + sample + "; }";
         readback_check(D3DCompile(vertex.data(), vertex.size(), "sample-expand-vs", nullptr, nullptr,
             "main", "vs_5_0", 0, 0, &vs, &errors));
         readback_check(D3DCompile(fragment.data(), fragment.size(), "sample-expand-ps", nullptr, nullptr,
@@ -175,8 +203,17 @@ inline std::shared_ptr<expanded_samples> expand_samples(ID3D12Device* device,
             {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
         pso.SampleMask = UINT_MAX;
         pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        pso.NumRenderTargets = 1;
-        pso.RTVFormats[0] = format;
+        if (native_d24)
+        {
+            pso.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+            pso.DepthStencilState.DepthEnable = TRUE;
+            pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        }
+        else
+        {
+            pso.NumRenderTargets = 1;
+            pso.RTVFormats[0] = format;
+        }
         pso.SampleDesc.Count = 1;
         readback_check(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(result->pipeline.GetAddressOf())));
         if (cache) cache->entries.emplace(key, sample_pipeline_cache::shaders{result->root, result->pipeline});
@@ -197,15 +234,21 @@ inline std::shared_ptr<expanded_samples> expand_samples(ID3D12Device* device,
     const D3D12_RECT scissor{0, 0, LONG(output.Width), LONG(output.Height)};
     commands->RSSetViewports(1, &viewport);
     commands->RSSetScissorRects(1, &scissor);
-    commands->OMSetRenderTargets(1, &target, TRUE, nullptr);
+    if (native_d24)
+        commands->OMSetRenderTargets(0, nullptr, FALSE, &target);
+    else
+        commands->OMSetRenderTargets(1, &target, TRUE, nullptr);
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commands->DrawInstanced(3, 1, 0, 0);
     set_sample_positions(device, commands, pattern);
     std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     d3d12::barriers::record(commands,1, &barrier);
-    barrier.Transition = {result->image.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_GENERIC_READ};
-    d3d12::barriers::record(commands,1, &barrier);
+    if (!native_d24)
+    {
+        barrier.Transition = {result->image.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            output_state, D3D12_RESOURCE_STATE_GENERIC_READ};
+        d3d12::barriers::record(commands,1, &barrier);
+    }
     return result;
 }
 }

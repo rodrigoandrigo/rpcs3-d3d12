@@ -16,6 +16,19 @@
 
 using d3d12_data_heap = d3d12::streaming_heap;
 
+namespace d3d12
+{
+	class common_surface;
+
+	// Hold the allocation and its RSX descriptor together until the
+	// submitting slot retires. A descriptor alone is optional for fallback geometries.
+	struct retired_surface
+	{
+		ComPtr<ID3D12Resource> image;
+		std::shared_ptr<common_surface> descriptor;
+	};
+}
+
 struct texture_entry
 {
 	u8 m_format;
@@ -54,10 +67,13 @@ private:
 	std::unordered_map<u64, std::pair<texture_entry, ComPtr<ID3D12Resource>> > m_address_to_data; // Storage
 	std::list <std::tuple<u64, u32, u32> > m_protected_ranges; // address, start of protected range, size of protected range
 	d3d12::cache_budget m_usage;
+	d3d12::guest_pages* m_pages = nullptr;
+	u64 m_protection_prefix = 0;
+	u64 watch_key(u64 key) const;
 	void remove_protection_locked(u64 key);
 	void protect_data_locked(u64 key, u32 start, size_t size);
 public:
-	d3d12::guest_pages* pages = nullptr;
+	void attach_guest_pages(d3d12::guest_pages& pages, u32 context_namespace);
 	data_cache() = default;
 	~data_cache() = default;
 	data_cache(const data_cache&) = delete;
@@ -80,6 +96,7 @@ public:
 	std::optional<std::pair<texture_entry, ComPtr<ID3D12Resource>>> find_data_if_available(u64 key);
 
 	void unprotect_all();
+	u64 owned_bytes();
 
 	/**
 	* Remove data stored at key, and returns a ComPtr owning it.
@@ -94,6 +111,8 @@ public:
 * For instance command allocator : maintains 2 command allocators and
 * swap between them when frame is flipped.
 */
+namespace d3d12::barriers { class queue_split_audit; }
+
 struct resource_storage
 {
 	resource_storage() = default;
@@ -106,7 +125,7 @@ struct resource_storage
     std::vector<ComPtr<ID3D12GraphicsCommandList>> retired_command_lists;
     void close(const char* context);
 	bool pending_gpu_work = false; // Work since the last queue submission/reset.
-	bool in_use; // False until command list has been populated at least once
+	bool in_use = false; // A published frame has a pending completion fence.
 	ComPtr<ID3D12Fence> frame_finished_fence;
 	UINT64 fence_value;
 	HANDLE frame_finished_handle;
@@ -116,10 +135,24 @@ struct resource_storage
 	ComPtr<ID3D12CommandAllocator> command_allocator;
 	ComPtr<ID3D12GraphicsCommandList> command_list;
 
+	// Optional timestamp storage lives with the normal fenced frame slot.
+	ComPtr<ID3D12QueryHeap> profile_timestamp_heap;
+	ComPtr<ID3D12Resource> profile_timestamp_readback;
+	UINT64 profile_timestamp_frequency = 0;
+	bool profile_timestamp_initialized = false;
+	bool profile_timestamp_open = false;
+	bool profile_timestamp_pending = false;
+	void begin_present_timestamp(ID3D12CommandQueue* queue);
+	void end_present_timestamp();
+	void retire_present_timestamp();
+
     d3d12::command_segments segments;
     std::uint64_t submissions = 0;
+    bool submissions_unretired = false;
+    void confirm_queue_completion() noexcept { submissions_unretired = false; }
     std::function<void(ID3D12CommandQueue*,ID3D12CommandList* const*,UINT)> on_submitted;
     std::uint64_t* submission_epoch = nullptr; // render-thread owner, optional
+    d3d12::barriers::queue_split_audit* split_audit = nullptr; // same queue across both frame slots
     HRESULT split_command_list(std::uint64_t boundary);
     void execute(ID3D12CommandQueue*,const d3d12::command_segment* insertion=nullptr,const d3d12::command_replacement* replacement=nullptr);
     void execute_pending(ID3D12CommandQueue*);
@@ -143,6 +176,7 @@ struct resource_storage
 
 	/// Texture that were invalidated
 	std::list<ComPtr<ID3D12Resource> > dirty_textures;
+	std::list<d3d12::retired_surface> retired_surfaces;
 	std::list<std::shared_ptr<void>> temporary_passes;
 	d3d12::gpu_references recorded_objects;
 

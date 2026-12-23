@@ -3,11 +3,27 @@
 #include "D3D12CpuProfile.h"
 #include "D3D12SamplerBank.h"
 #include "D3D12ResourceStates.h"
+#include "D3D12QueueSplitAudit.h"
 #include "stdafx_d3d12.h"
 #include "D3D12MemoryHelpers.h"
+#include "Emu/RSX/Core/RSXFrameProfile.h"
 #include "util/vm.hpp"
 #include "util/asm.hpp"
+#include <limits>
 
+
+void data_cache::attach_guest_pages(d3d12::guest_pages& pages, u32 context_namespace)
+{
+	ensure(!m_pages && context_namespace && context_namespace < 0x80000000u);
+	m_pages = &pages;
+	m_protection_prefix = static_cast<u64>(context_namespace) << 32;
+}
+
+u64 data_cache::watch_key(u64 key) const
+{
+	ensure(key <= 0xffffffffu);
+	return m_protection_prefix | key;
+}
 
 void data_cache::store_and_protect_data(u64 key, u32 start, size_t size, u8 format, size_t w, size_t h, size_t d, size_t m, ComPtr<ID3D12Resource> data, u64 layout)
 {
@@ -42,8 +58,8 @@ void data_cache::protect_data_locked(u64 key, u32 start, size_t size)
 	u32 protected_range_size = ::narrow<u32>(range_end - protected_range_start);
 	m_protected_ranges.remove_if([&](const auto& range) { return std::get<0>(range) == key; });
 	m_protected_ranges.push_back(std::make_tuple(key, protected_range_start, protected_range_size));
-	ensure(pages);
-	pages->set(key, protected_range_start, protected_range_size, d3d12::guest_protection::readonly, false);
+	ensure(m_pages);
+	m_pages->set(watch_key(key), protected_range_start, protected_range_size, d3d12::guest_protection::readonly, false);
 }
 
 bool data_cache::invalidate_address(u32 addr)
@@ -65,7 +81,7 @@ bool data_cache::invalidate_range(u32 addr, u32 length)
         {
             if (auto entry = m_address_to_data.find(key); entry != m_address_to_data.end())
                 entry->second.first.m_is_dirty = true;
-            pages->remove(key);
+            m_pages->remove(watch_key(key));
             it = m_protected_ranges.erase(it);
             handled = true;
         }
@@ -83,19 +99,25 @@ std::optional<std::pair<texture_entry, ComPtr<ID3D12Resource>>> data_cache::find
     return it->second; // owning snapshot: never return a map pointer after unlock
 }
 
+u64 data_cache::owned_bytes()
+{
+	std::lock_guard lock(m_mut);
+	return m_usage.bytes();
+}
+
 void data_cache::unprotect_all()
 {
 	std::lock_guard lock(m_mut);
 	for (auto &protectedTexture : m_protected_ranges)
 	{
-		pages->remove(std::get<0>(protectedTexture));
+		m_pages->remove(watch_key(std::get<0>(protectedTexture)));
 	}
 	m_protected_ranges.clear();
 }
 
 void data_cache::remove_protection_locked(u64 key)
 {
-	if (pages) pages->remove(key);
+	if (m_pages) m_pages->remove(watch_key(key));
 	m_protected_ranges.remove_if([&](const auto& range) { return std::get<0>(range) == key; });
 }
 
@@ -161,6 +183,8 @@ void resource_storage::reserve_draw_descriptors(size_t resources, size_t sampler
 
 void resource_storage::reset()
 {
+    if(submissions_unretired || in_use)
+        throw std::logic_error("D3D12 frame storage reset without confirmed GPU completion");
     for(auto& heap:sampler_descriptor_heap)d3d12::reset_sampler_bank(heap.Get());
     segments.clear_completed();
     retired_command_lists.clear();
@@ -186,7 +210,7 @@ void resource_storage::close(const char* context)
     d3d12::runtime::command_list_generation=submissions;
     d3d12::runtime::command_retired_lists=static_cast<unsigned>(retired_command_lists.size());
     d3d12::runtime::last_operation="command_list.Close";
-    const HRESULT result=command_list->Close();
+    const HRESULT result=d3d12::barriers::valid_to_submit(command_list.Get()) ? command_list->Close() : E_INVALIDARG;
     // Semaphore-heavy workloads can close hundreds of lists per frame. Keep
     // validation/history collection hot, but format JSON only at presentation,
     // periodically, or on every failure. A rejected Close always gets its exact list.
@@ -210,7 +234,11 @@ void resource_storage::close(const char* context)
 
 void resource_storage::set_new_command_list(bool completed)
 {
-    if (completed) submitted_command_list=false;
+    if (completed)
+    {
+        submitted_command_list=false;
+        confirm_queue_completion(); // Explicit fence evidence at the call site.
+    }
     if (submitted_command_list)
     {
         // A queued list must retain its identity until GPU completion. Some
@@ -235,6 +263,8 @@ void resource_storage::set_new_command_list(bool completed)
 
 HRESULT resource_storage::split_command_list(std::uint64_t boundary)
 {
+    if(!d3d12::barriers::valid_to_submit(command_list.Get()))
+        return E_INVALIDARG;
     const auto hr=segments.split(m_device,command_allocator,command_list,boundary);
     if(hr==S_OK)
     {
@@ -246,16 +276,38 @@ HRESULT resource_storage::split_command_list(std::uint64_t boundary)
 }
 void resource_storage::note_submission()
 {
+    submissions_unretired = true;
     ++submissions;if(submission_epoch)++*submission_epoch;
 }
 void resource_storage::execute(ID3D12CommandQueue* queue,const d3d12::command_segment* insertion,const d3d12::command_replacement* replacement)
 {
-    if(segments.submit(queue,command_list.Get(),insertion,replacement,[&](auto lists,UINT count){if(on_submitted)on_submitted(queue,lists,count);})){note_submission();submitted_command_list=true;}
-    pending_gpu_work = false;
+    CHECK_HRESULT(d3d12::barriers::valid_to_submit(command_list.Get()) &&
+        (!insertion || d3d12::barriers::valid_to_submit(insertion->commands.Get())) &&
+        (!replacement || d3d12::barriers::valid_to_submit(replacement->segment.commands.Get())) ? S_OK : E_INVALIDARG);
+    segments.submit(queue,command_list.Get(),insertion,replacement,[&](auto lists, UINT count)
+    {
+        // Ownership is committed by segments.submit before this callback.
+        note_submission();
+        submitted_command_list = true;
+        pending_gpu_work = false;
+        rsx::frame_profile::count(rsx::frame_profile::metric::d3d12_segments_submit, count);
+        if (on_submitted) on_submitted(queue, lists, count);
+    }, split_audit
+        ? std::function<void(ID3D12GraphicsCommandList* const*,UINT)>(
+            [&](auto lists, UINT count) { split_audit->before_submit(queue, lists, count); })
+        : std::function<void(ID3D12GraphicsCommandList* const*,UINT)>{});
 }
 void resource_storage::execute_pending(ID3D12CommandQueue* queue)
 {
-    if(segments.submit(queue,nullptr,nullptr,nullptr,[&](auto lists,UINT count){if(on_submitted)on_submitted(queue,lists,count);}))note_submission();
+    segments.submit(queue,nullptr,nullptr,nullptr,[&](auto lists, UINT count)
+    {
+        note_submission();
+        rsx::frame_profile::count(rsx::frame_profile::metric::d3d12_segments_submit, count);
+        if (on_submitted) on_submitted(queue, lists, count);
+    }, split_audit
+        ? std::function<void(ID3D12GraphicsCommandList* const*,UINT)>(
+            [&](auto lists, UINT count) { split_audit->before_submit(queue, lists, count); })
+        : std::function<void(ID3D12GraphicsCommandList* const*,UINT)>{});
 }
 
 void resource_storage::init(ID3D12Device *device)
@@ -288,25 +340,116 @@ void resource_storage::init(ID3D12Device *device)
 	CHECK_HRESULT(device->CreateFence(fence_value++, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(frame_finished_fence.GetAddressOf())));
 }
 
+void resource_storage::begin_present_timestamp(ID3D12CommandQueue* queue)
+{
+	using namespace rsx::frame_profile;
+	if (settings().collection != mode::timed || profile_timestamp_pending)
+		return;
+	if (!profile_timestamp_initialized)
+	{
+		profile_timestamp_initialized = true;
+		const D3D12_QUERY_HEAP_DESC queries{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0};
+		const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
+		const auto buffer = CD3DX12_RESOURCE_DESC::Buffer(2 * sizeof(UINT64));
+		if (FAILED(queue->GetTimestampFrequency(&profile_timestamp_frequency)) || !profile_timestamp_frequency ||
+			FAILED(m_device->CreateQueryHeap(&queries, IID_PPV_ARGS(profile_timestamp_heap.GetAddressOf()))) ||
+			FAILED(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(profile_timestamp_readback.GetAddressOf()))))
+		{
+			profile_timestamp_heap.Reset();
+			profile_timestamp_readback.Reset();
+			count(metric::d3d12_present_tail_gpu_unavailable, 1);
+			return;
+		}
+	}
+	if (profile_timestamp_heap)
+	{
+		command_list->EndQuery(profile_timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+		profile_timestamp_open = true;
+	}
+}
+
+void resource_storage::end_present_timestamp()
+{
+	if (!profile_timestamp_open)
+		return;
+	command_list->EndQuery(profile_timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+	command_list->ResolveQueryData(profile_timestamp_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2,
+		profile_timestamp_readback.Get(), 0);
+	profile_timestamp_open = false;
+	profile_timestamp_pending = true;
+}
+
+void resource_storage::retire_present_timestamp()
+{
+	using namespace rsx::frame_profile;
+	if (!profile_timestamp_pending)
+		return;
+	profile_timestamp_pending = false;
+	const D3D12_RANGE read{0, 2 * sizeof(UINT64)};
+	void* bytes = nullptr;
+	if (FAILED(profile_timestamp_readback->Map(0, &read, &bytes)) || !bytes)
+	{
+		count(metric::d3d12_present_tail_gpu_unavailable, 1);
+		return;
+	}
+	UINT64 ticks[2]{};
+	std::memcpy(ticks, bytes, sizeof(ticks));
+	const D3D12_RANGE written{0, 0};
+	profile_timestamp_readback->Unmap(0, &written);
+	if (ticks[1] < ticks[0])
+	{
+		count(metric::d3d12_present_tail_gpu_unavailable, 1);
+		return;
+	}
+	const long double elapsed_ns = static_cast<long double>(ticks[1] - ticks[0]) * 1.0e9L / profile_timestamp_frequency;
+	if (elapsed_ns >= static_cast<long double>((std::numeric_limits<u64>::max)()))
+	{
+		count(metric::d3d12_present_tail_gpu_unavailable, 1);
+		return;
+	}
+	count(metric::d3d12_present_tail_gpu_duration_ns, static_cast<u64>(elapsed_ns));
+}
+
 void resource_storage::wait_and_clean()
 {
     d3d12::profile::scope profiling(d3d12::profile::frame_wait);
 	if (in_use)
 	{
-		while (frame_finished_fence->GetCompletedValue() < fence_value - 1)
+		for (;;)
 		{
-			if (WaitForSingleObjectEx(frame_finished_handle, 1000, FALSE) == WAIT_FAILED)
+			const auto completed = frame_finished_fence->GetCompletedValue();
+			if (completed == UINT64_MAX)
+			{
+				CHECK_HRESULT(m_device->GetDeviceRemovedReason());
+				CHECK_HRESULT(DXGI_ERROR_DEVICE_REMOVED);
+			}
+			if (completed >= fence_value - 1)
+				break;
+			DWORD wait_result;
+			{
+				rsx::frame_profile::scope profile(rsx::frame_profile::metric::d3d12_frame_wait_event);
+				wait_result = WaitForSingleObjectEx(frame_finished_handle, 1000, FALSE);
+			}
+			if (wait_result == WAIT_FAILED)
 				CHECK_HRESULT(HRESULT_FROM_WIN32(GetLastError()));
 			CHECK_HRESULT(m_device->GetDeviceRemovedReason());
 		}
 		CHECK_HRESULT(m_device->GetDeviceRemovedReason());
+		retire_present_timestamp();
+		confirm_queue_completion();
+		in_use = false;
 	}
 	else
+	{
+		if (submissions_unretired)
+			throw std::logic_error("D3D12 frame storage without a frame fence still has submitted work");
 		CHECK_HRESULT(command_list->Close());
-
+	}
 	reset();
 
 	dirty_textures.clear();
+	retired_surfaces.clear();
 	temporary_passes.clear();
 	retired_descriptor_heaps.clear();
 	recorded_objects.clear_completed();
@@ -318,6 +461,7 @@ void resource_storage::release()
 {
     segments.discard_after_completion();
 	dirty_textures.clear();
+	retired_surfaces.clear();
 	temporary_passes.clear();
 	retired_descriptor_heaps.clear();
 	recorded_objects.clear_completed();

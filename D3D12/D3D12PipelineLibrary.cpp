@@ -2,6 +2,7 @@
 #include "stdafx.h"
 #include "stdafx_d3d12.h"
 #include "D3D12PipelineLibrary.h"
+#include "Emu/RSX/Core/RSXFrameProfile.h"
 #include "D3D12PipelineProperties.h"
 #include "D3D12ShaderCache.h"
 #include "util/sysinfo.hpp"
@@ -18,6 +19,16 @@
 #include <atomic>
 #include <unordered_set>
 #include <vector>
+
+namespace
+{
+	HRESULT profiled_graphics_pso_create(ID3D12Device* device,
+		const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID iid, void** out)
+	{
+		rsx::frame_profile::scope profile(rsx::frame_profile::metric::d3d12_graphics_pso_create);
+		return device->CreateGraphicsPipelineState(desc, iid, out);
+	}
+}
 
 namespace d3d12::pso
 {
@@ -523,7 +534,7 @@ namespace d3d12::pso
 			{
 				{
 					std::lock_guard lk(s.lib_mutex);
-					hr = device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
+					hr = profiled_graphics_pso_create(device, &pd, IID_PPV_ARGS(&pso));
 					if (SUCCEEDED(hr) && pso)
 					{
 						lib_store_locked(name, &pd, pso);
@@ -739,7 +750,7 @@ namespace d3d12::pso
             !desc->StreamOutput.NumEntries&&SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_CACHE,&support,sizeof(support)))&&
             (support.SupportFlags&D3D12_SHADER_CACHE_SUPPORT_SINGLE_PSO);
         if(s.single_cache&&desc->pRootSignature==s.single_root)runtime::pso_cache_support=eligible?1:0;
-        if(!eligible)return device->CreateGraphicsPipelineState(desc,IID_PPV_ARGS(out.GetAddressOf()));
+        if(!eligible)return profiled_graphics_pso_create(device, desc,IID_PPV_ARGS(out.GetAddressOf()));
         const auto luid=device->GetAdapterLuid();
         const auto key=desc_key(desc);
         const auto folder=shader_cache::cache_dir()+"single_pso/";
@@ -760,15 +771,15 @@ namespace d3d12::pso
         if(!bytes.empty())
         {
             cached.CachedPSO={bytes.data(),bytes.size()};
-            const auto hr=device->CreateGraphicsPipelineState(&cached,IID_PPV_ARGS(out.GetAddressOf()));
-            if(SUCCEEDED(hr)){++runtime::pso_hits;return hr;}
+            const auto hr=profiled_graphics_pso_create(device, &cached,IID_PPV_ARGS(out.GetAddressOf()));
+            if(SUCCEEDED(hr)){++runtime::pso_hits;rsx::frame_profile::count(rsx::frame_profile::metric::d3d12_single_pso_hit, 1);return hr;}
             out.Reset();
             const auto removed=device->GetDeviceRemovedReason();
             if(FAILED(removed))return hr; // Never retry work on a removed device.
             fs::remove_file(path);
         }
         ++runtime::pso_misses;
-        const auto hr=device->CreateGraphicsPipelineState(desc,IID_PPV_ARGS(out.GetAddressOf()));
+        const auto hr=profiled_graphics_pso_create(device, desc,IID_PPV_ARGS(out.GetAddressOf()));
         if(SUCCEEDED(hr)&&out)
         {
             ComPtr<ID3DBlob> blob;
@@ -811,12 +822,13 @@ namespace d3d12::pso
 			{
 				out.Attach(loaded);
 				s.lib_hits++;
+				rsx::frame_profile::count(rsx::frame_profile::metric::d3d12_pipeline_library_hit, 1);
 				return S_OK;
 			}
 		}
 
 		s.lib_compiles++;
-		HRESULT hr = device->CreateGraphicsPipelineState(desc, IID_PPV_ARGS(out.GetAddressOf()));
+		HRESULT hr = profiled_graphics_pso_create(device, desc, IID_PPV_ARGS(out.GetAddressOf()));
 		if (SUCCEEDED(hr) && out)
 		{
 			{
@@ -889,7 +901,7 @@ namespace d3d12::pso
 		stop_background();save_final();
 	}
 
-	void shutdown() noexcept
+	void shutdown(bool save) noexcept
 	{
 		auto& s = m();
 		s.stopping = true;

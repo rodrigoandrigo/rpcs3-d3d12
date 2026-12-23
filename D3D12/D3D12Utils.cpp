@@ -3,6 +3,7 @@
 #include "D3D12ResourceStates.h"
 #include "stdafx_d3d12.h"
 #include "D3D12GSRender.h"
+#include "Emu/RSX/Core/RSXFrameProfileCounters.h"
 #include "d3dx12.h"
 #define STRINGIFY(x) #x
 
@@ -168,7 +169,10 @@ void D3D12GSRender::shader::init(ID3D12Device *device, ID3D12CommandQueue *gfx_c
 	d3d12::barriers::record(cmdList,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(vertex_buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)));
 	CHECK_HRESULT(cmdList->Close());
 
-	gfx_command_queue->ExecuteCommandLists(1, CommandListCast(cmdList.GetAddressOf()));
+	{
+		rsx::frame_profile::scope operation(rsx::frame_profile::metric::d3d12_sync_upload_submit);
+		gfx_command_queue->ExecuteCommandLists(1, CommandListCast(cmdList.GetAddressOf()));
+	}
 
 	// Now wait until upload has completed
 	gfx_command_queue->Signal(fence.Get(), 1);

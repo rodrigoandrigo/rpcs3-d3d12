@@ -1,5 +1,6 @@
 #include "D3D12ResourceStates.h"
 #include "D3D12UwpPresentation.h"
+#include "Emu/RSX/Core/RSXFrameProfileCounters.h"
 #include "D3D12RuntimeStatus.h"
 #include "d3dx12.h"
 #include <winrt/base.h>
@@ -96,7 +97,11 @@ void submit_readback(readback_context& context, ID3D12Device* device, ID3D12Comm
     transition = CD3DX12_RESOURCE_BARRIER::Transition(image, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     d3d12::barriers::record(commands,1, &transition);
     winrt::check_hresult(commands->Close());
-    ID3D12CommandList* lists[]{commands}; queue->ExecuteCommandLists(1, lists);
+    ID3D12CommandList* lists[]{commands};
+    {
+        rsx::frame_profile::scope operation(rsx::frame_profile::metric::d3d12_uwp_publish_submit);
+        queue->ExecuteCommandLists(1, lists);
+    }
     winrt::check_hresult(queue->Signal(context.fence.Get(), ++context.serial));
 }
 

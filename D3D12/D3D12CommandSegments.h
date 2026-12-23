@@ -74,7 +74,8 @@ public:
     // The complete batch is one Execute call, preserving cross-list ordering.
     bool submit(ID3D12CommandQueue* queue,ID3D12GraphicsCommandList* tail=nullptr,
         const command_segment* insertion=nullptr,const command_replacement* replacement=nullptr,
-        const std::function<void(ID3D12CommandList* const*,UINT)>& on_submit={})
+        const std::function<void(ID3D12CommandList* const*,UINT)>& on_submit={},
+        const std::function<void(ID3D12GraphicsCommandList* const*,UINT)>& before_submit={})
     {
         if(!queue)throw std::invalid_argument("Missing command queue");
         bool found=!insertion;
@@ -111,11 +112,21 @@ public:
         }
         if(tail)lists[size++]=tail;
         if(!size)return false;
+        if(before_submit)
+        {
+            std::array<ID3D12GraphicsCommandList*,66> closed{};
+            for(UINT i=0;i<size;++i)
+                closed[i]=static_cast<ID3D12GraphicsCommandList*>(lists[i]); // all entries came from direct graphics lists
+            before_submit(closed.data(),size);
+        }
         queue->ExecuteCommandLists(size,lists.data());
-        if(on_submit)on_submit(lists.data(),size);
+        // Execute has already happened. Commit retained owners before a
+        // fallible observer (such as the query/fence notifier) can throw.
         for(std::size_t i=0;i<count_;++i){retired_[retired_count_++]=std::move(pending_[i]);pending_[i]={};}
         count_=0;if(insertion)retired_[retired_count_++]=*insertion;
-        if(replacement)retired_[retired_count_++]=replacement->segment;return true;
+        if(replacement)retired_[retired_count_++]=replacement->segment;
+        if(on_submit)on_submit(lists.data(),size);
+        return true;
     }
     void clear_completed()
     {

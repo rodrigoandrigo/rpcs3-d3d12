@@ -94,6 +94,14 @@ public:
             }
         }
     }
+    // While the renderer is servicing a request, only pump() grants
+    // leases. Releases may race with this check, but a new lease cannot
+    // be granted until the current synchronization callback returns.
+    bool can_read_protected_guest_baseline()
+    {
+        std::lock_guard lock(mutex);
+        return !closed && !active;
+    }
     void notify_control()
     {
         {std::lock_guard lock(mutex); control_pending = true;}

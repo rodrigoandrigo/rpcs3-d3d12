@@ -1,4 +1,5 @@
 #pragma once
+#include "D3D12FormatContract.h"
 #include <d3d12.h>
 #include <vector>
 #include <algorithm>
@@ -15,16 +16,21 @@ struct texture_upload_plan
 };
 inline texture_upload_plan plan_texture_upload(ID3D12Device* device,const D3D12_RESOURCE_DESC& desc,UINT count)
 {
-    if(!device||!count)throw std::invalid_argument("Empty texture upload");
-    texture_upload_plan plan;plan.footprints.resize(count);plan.rows.resize(count);
-    UINT64 total=0;device->GetCopyableFootprints(&desc,0,count,0,plan.footprints.data(),plan.rows.data(),nullptr,&total);
-    if(!total||total==UINT64_MAX)throw std::runtime_error("Invalid texture footprint");
+    if(!device||!count||count>format_contract::subresource_count(device,desc))
+        throw std::invalid_argument("Invalid texture upload subresource range");
+    texture_upload_plan plan;
+    plan.footprints.resize(count);
+    plan.rows.resize(count);
+    std::vector<UINT64> active_row_bytes(count);
+    UINT64 total=0;
+    device->GetCopyableFootprints(&desc,0,count,0,plan.footprints.data(),plan.rows.data(),active_row_bytes.data(),&total);
     for(UINT i=0;i<count;++i)
     {
-        const auto& f=plan.footprints[i];
-        const UINT64 extent=UINT64(f.Footprint.RowPitch)*plan.rows[i]*f.Footprint.Depth;
-        if(f.Offset>SIZE_MAX||extent>SIZE_MAX-f.Offset)throw std::overflow_error("Texture upload size overflow");
-        plan.bytes=(std::max)(plan.bytes,static_cast<size_t>(f.Offset+extent));
+        UINT64 padded_end=0;
+        if(!format_contract::checked_footprint(plan.footprints[i],plan.rows[i],active_row_bytes[i],total,padded_end)||
+            padded_end>SIZE_MAX)
+            throw std::runtime_error("Invalid texture upload footprint");
+        plan.bytes=(std::max)(plan.bytes,static_cast<size_t>(padded_end));
     }
     return plan;
 }

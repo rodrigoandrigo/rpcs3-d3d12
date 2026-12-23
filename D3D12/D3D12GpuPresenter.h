@@ -1,4 +1,5 @@
 #pragma once
+#include "Emu/RSX/Core/RSXFrameProfileCounters.h"
 #include "D3D12Presentation.h"
 #include "D3D12HostDraw.h"
 #include <functional>
@@ -91,7 +92,12 @@ public:
         std::array barriers{transition(frame.image.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE),transition(s.image.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST)};
         s.commands->ResourceBarrier(2,barriers.data());s.commands->CopyResource(s.image.Get(),frame.image.Get());
         for(auto& b:barriers)std::swap(b.Transition.StateBefore,b.Transition.StateAfter);s.commands->ResourceBarrier(2,barriers.data());check(s.commands->Close());
-        ID3D12CommandList* lists[]{s.commands.Get()};queue->ExecuteCommandLists(1,lists);s.ready=++next_ready;check(queue->Signal(ready.Get(),s.ready));
+        ID3D12CommandList* lists[]{s.commands.Get()};
+        {
+            rsx::frame_profile::scope operation(rsx::frame_profile::metric::d3d12_gpu_host_present_submit);
+            queue->ExecuteCommandLists(1, lists);
+        }
+        s.ready=++next_ready;check(queue->Signal(ready.Get(),s.ready));
         check(context->Wait(ready11.Get(),s.ready));drawing.blit(c,target.Get(),s.view.Get(),width,height);
         if(overlay)overlay(drawing,c,target.Get(),frame.overlay);
         ID3D11ShaderResourceView* null=nullptr;c->PSSetShaderResources(0,1,&null);c->OMSetRenderTargets(0,nullptr,nullptr);

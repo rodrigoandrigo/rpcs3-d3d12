@@ -57,7 +57,7 @@ namespace d3d12
 		void flush();
 
 		// Stop background work and release device references at teardown.
-		void shutdown() noexcept;
+		void shutdown(bool save = true) noexcept;
 
 		// 16-hex wide name under which a desc is stored in the library.
 		std::wstring library_name(u64 key);

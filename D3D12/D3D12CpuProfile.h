@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include "Emu/RSX/Core/RSXFrameProfile.h"
 #include <windows.h>
 #include <chrono>
 #include <cstdlib>
@@ -14,12 +15,52 @@ struct counter{unsigned long long ns=0,calls=0;};
 inline thread_local std::array<counter,stage_count> counters{};
 inline thread_local unsigned long long vertex_bytes=0,vertex_avoided=0,vertex_compacted=0;
 inline void vertex_upload_stats(uint64_t bytes,uint64_t avoided,bool compacted){vertex_bytes+=bytes;vertex_avoided+=avoided;vertex_compacted+=compacted;}
+inline rsx::frame_profile::metric common_metric(stage id)
+{
+ using metric = rsx::frame_profile::metric;
+ switch (id)
+ {
+ case draw: return metric::d3d12_draw_path;
+ case texture_bank: return metric::d3d12_texture_bank_path;
+ case texture_upload: return metric::d3d12_texture_upload_path;
+ case vertex_upload: return metric::d3d12_vertex_upload_path;
+ case coherence: return metric::d3d12_coherence_path;
+ case close: return metric::d3d12_list_close_path;
+ case surface_download: return metric::d3d12_surface_download_path;
+ case depth_pack: return metric::d3d12_depth_pack_path;
+ default: return metric::count; // The original profiler still covers this scope.
+ }
+}
+
 class scope
 {
- stage id;bool active;std::chrono::steady_clock::time_point start;
+ stage m_id;
+ bool m_legacy;
+ rsx::frame_profile::metric m_metric;
+ rsx::frame_profile::mode m_mode;
+ std::chrono::steady_clock::time_point m_start{};
 public:
- explicit scope(stage value):id(value),active(enabled()){if(active)start=std::chrono::steady_clock::now();}
- ~scope(){if(active){auto& c=counters[id];c.ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();++c.calls;}}
+ explicit scope(stage id)
+  : m_id(id), m_legacy(enabled()), m_metric(common_metric(id)), m_mode(rsx::frame_profile::settings().collection)
+ {
+  if (m_legacy || (m_mode == rsx::frame_profile::mode::timed && m_metric != rsx::frame_profile::metric::count))
+   m_start = std::chrono::steady_clock::now();
+ }
+ ~scope()
+ {
+  const bool common = m_mode != rsx::frame_profile::mode::off && m_metric != rsx::frame_profile::metric::count;
+  if (!m_legacy && !common) return;
+  const auto elapsed = m_legacy || m_mode == rsx::frame_profile::mode::timed
+   ? std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - m_start).count() : 0;
+  if (m_legacy)
+  {
+   auto& c = counters[m_id];
+   c.ns += elapsed;
+   ++c.calls;
+  }
+  if (common)
+   rsx::frame_profile::observe(m_metric, 1, static_cast<u64>(elapsed));
+ }
 };
 inline void download(unsigned address,unsigned length,unsigned format,unsigned width,unsigned height,bool depth)
 {

@@ -5,10 +5,14 @@
 #include "D3D12VolumeAlias.h"
 #include "D3D12SamplerBank.h"
 #include "D3D12TextureUpload.h"
+#include "D3D12TileTransfer.h"
 #include "D3D12TextureConversion.h"
 #include "D3D12ResourceStates.h"
 #include "stdafx_d3d12.h"
 #include "D3D12GSRender.h"
+#include "D3D12FormatContract.h"
+#include "Emu/RSX/Core/RSXFrameProfile.h"
+#include "Emu/RSX/Core/RSXReservationLock.hpp"
 #include "D3D12TextureRemap.h"
 #include "D3D12Readback.h"
 #include "D3D12SamplerLod.h"
@@ -18,6 +22,9 @@
 #include "D3D12Formats.h"
 #include "D3D12MSAA.h"
 #include "../rsx_methods.h"
+
+#include <cstdlib>
+#include <string_view>
 
 bool is_dxtc_format(u32 texture_format)
 {
@@ -119,7 +126,181 @@ CD3DX12_RESOURCE_DESC get_texture_description(const Texture &texture)
 	}
 }
 
+
 namespace {
+	std::vector<std::byte> capture_adjacent_tile_texture(const rsx::thread& fw, u32 io_offset, u32 address,
+		rsx::surface_row_span grid, u32 word, d3d12::guest_pages& pages, d3d12::cpu_access_queue& cpu_access,
+		bool allow_noncontiguous_ea)
+	{
+		constexpr u64 max_bytes = 32ull * 1024 * 1024;
+		if (!grid.valid() || grid.rows < 2 || grid.packed_bytes() > max_bytes ||
+			grid.occupied_bytes() > max_bytes || !cpu_access.can_read_protected_guest_baseline())
+			return {};
+		ensure(fw.is_current_thread());
+
+		const auto batch = d3d12::plan_adjacent_tile_transfer(fw, io_offset, address, grid, word, allow_noncontiguous_ea);
+		if (!batch)
+			return {};
+		const auto& [plans, count, base, envelope_size, contiguous_ea] = *batch;
+		constexpr auto max_tiles = d3d12::adjacent_tile_transfer_plan::max_tiles;
+		if (contiguous_ea)
+		{
+			if (!pages.surface_hits(base, static_cast<u32>(envelope_size)).empty())
+				return {};
+		}
+		else
+		{
+			// Never acquire the watch mutex while holding a VM pin.
+			for (usz i = 0; i < count; ++i)
+			{
+				const auto& tile = plans[i]->tile;
+				if (!pages.surface_hits(tile.base_address, tile.descriptor.size).empty())
+					return {};
+			}
+		}
+		std::vector<std::byte> packed(grid.packed_bytes());
+		std::optional<rsx::exact_main_reservation> reserve;
+		if (g_cfg.core.rsx_accurate_res_access)
+		{
+			rsx::main_reservation_spans ranges{};
+			for (usz i = 0; i < count; ++i)
+			{
+				const auto region = d3d12::tile_transfer_pin_range(*plans[i]);
+				if (!region)
+					return {};
+				ranges[i] = utils::address_range32::start_length(region->address, static_cast<u32>(region->size));
+			}
+			const auto spans = rsx::plan_main_reservation_spans(ranges, static_cast<u32>(max_bytes));
+			if (!spans)
+				return {};
+			reserve.emplace(*spans);
+		}
+		std::array<std::optional<vm::mapped_range_pin>, max_tiles> pins{};
+		if (contiguous_ea)
+		{
+			const u32 length = static_cast<u32>(envelope_size);
+			pins[0].emplace(base, length, false);
+			if (!d3d12::pinned_private_guest_backing(*pins[0], {base, length}))
+				return {};
+		}
+		else
+		{
+			for (usz i = 0; i < count; ++i)
+			{
+				const auto& tile = plans[i]->tile;
+				pins[i].emplace(tile.base_address, tile.descriptor.size, false);
+				if (!d3d12::pinned_private_guest_backing(*pins[i], {tile.base_address, tile.descriptor.size}))
+					return {};
+			}
+		}
+		const auto pin_for = [&](usz i) -> const vm::mapped_range_pin&
+		{
+			return *pins[contiguous_ea ? 0 : i];
+		};
+
+		const auto mapping = fw.read_tile_mapping();
+		if (!d3d12::gather_adjacent_tile_transfer(mapping, *batch, pin_for, packed))
+			return {};
+		return packed;
+	}
+
+	template <typename Texture>
+	std::vector<std::byte> capture_tiled_texture_snapshot(const rsx::thread& fw, const Texture& texture,
+		u32 address, u32 word, d3d12::guest_pages& pages, d3d12::cpu_access_queue& cpu_access,
+		bool private_only = false, bool split_float4 = false)
+	{
+		if (texture.location() != CELL_GCM_LOCATION_MAIN ||
+			texture.get_extended_texture_dimension() != rsx::texture_dimension_extended::texture_dimension_2d ||
+			texture.cubemap() || !texture.border_type() || texture.depth() != 1 ||
+			texture.get_exact_mipmap_count() != 1 || !(texture.format() & CELL_GCM_TEXTURE_LN) ||
+			(word != 2 && word != 4 && !(private_only && split_float4 && word == 16)))
+			return {};
+
+		// Keep each packed row at the actual guest texel width. For an
+		// uncompressed float4 the permutation can transport the four
+		// component words independently; upload still sees float4 texels.
+		const u32 transfer_word = word == 16 ? 4 : word;
+		const rsx::surface_row_span grid{texture.pitch(), u32(texture.width()) * word, texture.height()};
+		const auto span_bytes = grid.occupied_bytes();
+		if (!grid.valid() || span_bytes > UINT32_MAX || u64(address) + span_bytes > (1ull << 32) ||
+			u64(texture.offset()) + span_bytes > (1ull << 32))
+			return {};
+		const auto span = static_cast<u32>(span_bytes);
+		if (!fw.overlaps_main_io_tile(utils::address_range32::start_length(texture.offset(), span)) &&
+			!fw.overlaps_main_memory_tile(utils::address_range32::start_length(address, span)))
+			return {};
+
+		if (private_only && ((address % word) || (texture.offset() % word) || (grid.pitch % word)))
+			fmt::throw_exception("D3D12 tiled texture 0x%08x has unaligned guest words", address);
+		static const bool reference_c32_2x1 = []
+		{
+			const auto* value = std::getenv("RSX_D3D12_TILED_C32_2X1_TEXTURE_READ");
+			return value && value[0] == '1' && !value[1];
+		}();
+		const u32 format = texture.format() & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN);
+		const auto intent = private_only && reference_c32_2x1 && format == CELL_GCM_TEXTURE_A8R8G8B8
+			? d3d12::tile_transfer_intent::reference_c32_2x1_texture_read : d3d12::tile_transfer_intent::ordinary;
+		const auto plan = d3d12::plan_tile_transfer(fw, texture.offset(), address, grid, transfer_word, intent);
+		if (!plan)
+		{
+			static const bool adjacent_tiles = []
+			{
+				const auto* value = std::getenv("RSX_D3D12_TILED_ADJACENT_TEXTURE_READ");
+				return value && value[0] == '1' && !value[1];
+			}();
+			if (private_only && adjacent_tiles)
+			{
+				static const bool noncontiguous_ea = []
+				{
+					const auto* value = std::getenv("RSX_D3D12_TILED_DISJOINT_EA_TEXTURE_READ");
+					return value && value[0] == '1' && !value[1];
+				}();
+				auto packed = capture_adjacent_tile_texture(fw, texture.offset(), address, grid, transfer_word, pages, cpu_access,
+					noncontiguous_ea);
+				if (!packed.empty())
+					return packed;
+			}
+			fmt::throw_exception("D3D12 tiled texture 0x%08x has an unsupported or aliased mapping", address);
+		}
+
+		// Refuse every overlapping surface, not just an exact-base hit.
+		// Do not materialize GPU bytes or read through an active CPU lease.
+		ensure(fw.is_current_thread());
+		const auto pin_range = d3d12::tile_transfer_pin_range(*plan);
+		if (!pin_range || !cpu_access.can_read_protected_guest_baseline() ||
+			!pages.surface_hits(plan->tile.base_address, plan->tile.descriptor.size).empty())
+			fmt::throw_exception("D3D12 tiled texture 0x%08x requires an unowned guest snapshot", address);
+
+		std::vector<std::byte> packed(plan->packed_bytes);
+		const bool captured = [&]
+		{
+			std::optional<rsx::exact_main_reservation> reserve;
+			if (private_only && g_cfg.core.rsx_accurate_res_access)
+			{
+				const auto range = utils::address_range32::start_length(pin_range->address, static_cast<u32>(pin_range->size));
+				const auto spans = rsx::plan_main_reservation_spans(range, {}, 32u * 1024 * 1024);
+				if (!spans)
+					return false;
+				reserve.emplace(*spans);
+			}
+			const vm::mapped_range_pin pin(pin_range->address, static_cast<u32>(pin_range->size), false);
+			if (!pin)
+				return false;
+			if (private_only && !d3d12::pinned_private_guest_backing(pin, *pin_range))
+				return false;
+			const auto mapping = fw.read_tile_mapping();
+			// A permuted texel need not lie inside the logical row span.
+			// Prove unique ownership of the entire descriptor envelope
+			// and its reverse IO mapping before reading any physical run.
+			if (!d3d12::unique_tile_transfer_envelope(mapping, *plan))
+				return false;
+			return d3d12::gather_tile_transfer(pin, mapping, *plan, packed);
+		}();
+		if (!captured)
+			fmt::throw_exception("D3D12 tiled texture 0x%08x could not pin the expected guest mapping", address);
+		return packed;
+	}
+
 	/**
 	 * Allocate buffer in texture_buffer_heap big enough and upload data into existing_texture which should be in COPY_DEST state
 	 */
@@ -128,11 +309,27 @@ size_t update_existing_texture(const rsx::context* ctx,
 		const Texture &texture,
 		ID3D12GraphicsCommandList *command_list,
 		d3d12_data_heap &texture_buffer_heap,
-		ID3D12Resource *existing_texture, resource_storage& storage, d3d12::alias_pipelines& aliases)
+		ID3D12Resource *existing_texture, resource_storage& storage, d3d12::alias_pipelines& aliases,
+		std::span<const std::byte> packed_tile = {})
 	{
         d3d12::profile::scope profiling(d3d12::profile::texture_upload);
 		const u8 format = texture.format() & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN);
-        const auto input_layouts=rsx::get_subresources_layout(ctx,texture);
+        std::array<rsx::subresource_layout, 1> tile_layout{};
+        std::vector<rsx::subresource_layout> guest_layouts;
+        if (packed_tile.empty())
+            guest_layouts = rsx::get_subresources_layout(ctx, texture);
+        else
+        {
+            auto& tile = tile_layout.front();
+            tile.data = rsx::io_buffer(packed_tile);
+            tile.width_in_texel = tile.width_in_block = texture.width();
+            tile.height_in_texel = tile.height_in_block = texture.height();
+            tile.depth = 1;
+            tile.pitch_in_block = texture.width(); // gathered rows are dense
+        }
+        const auto input_layouts = packed_tile.empty()
+            ? std::span<const rsx::subresource_layout>(guest_layouts)
+            : std::span<const rsx::subresource_layout>(tile_layout);
         const auto desc=existing_texture->GetDesc();
         ComPtr<ID3D12Device> device;CHECK_HRESULT(existing_texture->GetDevice(IID_PPV_ARGS(&device)));
         const auto plan=d3d12::plan_texture_upload(device.Get(),desc,static_cast<UINT>(input_layouts.size()));
@@ -164,6 +361,7 @@ size_t update_existing_texture(const rsx::context* ctx,
             }else placed.Offset+=heap_offset;
             command_list->CopyTextureRegion(d3d12::address_of(CD3DX12_TEXTURE_COPY_LOCATION(existing_texture,static_cast<UINT>(level))),0,0,0,
                 d3d12::address_of(CD3DX12_TEXTURE_COPY_LOCATION(copy_source,placed)),nullptr);
+            rsx::frame_profile::count(rsx::frame_profile::metric::d3d12_tex_upload_row_span_bytes, span_size);
             if(upload.require_swap)d3d12::alias_transition(command_list,copy_source,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 		texture_buffer_heap.unmap(CD3DX12_RANGE(heap_offset, heap_offset + buffer_size));
@@ -184,13 +382,10 @@ ComPtr<ID3D12Resource> create_texture(
 	ID3D12Device *device)
 {
     const auto description=get_texture_description(texture);
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{description.Format};
-    const UINT dimension=description.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D?D3D12_FORMAT_SUPPORT1_TEXTURE1D:
-        description.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D?D3D12_FORMAT_SUPPORT1_TEXTURE3D:D3D12_FORMAT_SUPPORT1_TEXTURE2D;
-    const UINT required=dimension|D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
-    if(FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,&support,sizeof(support)))||(support.Support1&required)!=required)
-        fmt::throw_exception("D3D12 unsupported sampled texture: guest=0x%x host=%u dimension=%u support1=0x%x required=0x%x",
-            u32(texture.format()&~(CELL_GCM_TEXTURE_LN|CELL_GCM_TEXTURE_UN)),u32(description.Format),u32(description.Dimension),u32(support.Support1),required);
+    const auto support = d3d12::format_contract::query(device, description.Format);
+    if (!d3d12::format_contract::native_view(support, description.Dimension, d3d12::format_contract::view_role::shader_sample))
+        fmt::throw_exception("D3D12 unsupported sampled texture: guest=0x%x host=%u dimension=%u support1=0x%x hr=0x%x",
+            u32(texture.format()&~(CELL_GCM_TEXTURE_LN|CELL_GCM_TEXTURE_UN)),u32(description.Format),u32(description.Dimension),support.support1, static_cast<u32>(support.status));
 	ComPtr<ID3D12Resource> result;
 	CHECK_HRESULT(device->CreateCommittedResource(
 		d3d12::address_of(CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT)),
@@ -232,6 +427,17 @@ D3D12_SHADER_RESOURCE_VIEW_DESC get_srv_descriptor_with_dimensions(const Texture
 }
 }
 
+bool D3D12GSRender::tiled_texture_snapshots_enabled()
+{
+	// Read-only, per-draw guest snapshot; never acquires cache authority.
+	static const bool enabled = []
+	{
+		const auto* value = std::getenv("RSX_D3D12_TILED_TEXTURE_SNAPSHOT");
+		return value && std::string_view(value) == "1";
+	}();
+	return enabled;
+}
+
 void D3D12GSRender::write_texture_binding(u32 slot, ID3D12Resource* resource,
 	const D3D12_SHADER_RESOURCE_VIEW_DESC& view, const D3D12_SAMPLER_DESC& sampler,
 	D3D12_CPU_DESCRIPTOR_HANDLE view_handle, D3D12_CPU_DESCRIPTOR_HANDLE sampler_handle)
@@ -259,7 +465,8 @@ void D3D12GSRender::write_texture_binding(u32 slot, ID3D12Resource* resource,
 
 template <typename Texture>
 void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list, size_t texture_count,
-	Texture* textures, ID3D12DescriptorHeap* texture_descriptors, ID3D12DescriptorHeap* sampler_descriptors)
+	Texture* textures, ID3D12DescriptorHeap* texture_descriptors, ID3D12DescriptorHeap* sampler_descriptors, u32 guest_snapshots,
+	std::span<const std::vector<std::byte>> tiled_draw_snapshots)
 {
     d3d12::profile::scope bank_profile(d3d12::profile::texture_bank);
 	const u32 referenced = [&]
@@ -353,15 +560,41 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			(u64(static_cast<u8>(textures[i].get_extended_texture_dimension())) << 1) | !is_swizzled;
 
 		ID3D12Resource *vram_texture;
-		auto cached_texture = m_texture_cache.find_data_if_available(texaddr);
+		auto cached_texture = texture_cache().find_data_if_available(texaddr);
 		bool is_render_target = false, is_depth_stencil_texture = false;
 
-		const bool direct_surface = textures[i].get_extended_texture_dimension() == rsx::texture_dimension_extended::texture_dimension_2d;
+		const bool has_staged_texture = i < tiled_draw_snapshots.size() && !tiled_draw_snapshots[i].empty();
+		const auto ordinary_tile = !has_tiled_attachment() && !has_staged_texture && tiled_texture_snapshots_enabled() &&
+			format == CELL_GCM_TEXTURE_A8R8G8B8
+			? capture_tiled_texture_snapshot(*m_ctx->rsxthr, textures[i], texaddr, 4, m_guest_pages, m_cpu_access_queue)
+			: std::vector<std::byte>{};
+		std::span<const std::byte> packed_tile(ordinary_tile);
+		if (has_tiled_attachment() || has_staged_texture)
+		{
+			const u32 word = tiled_draw_texture_word(textures[i].format(), std::is_same_v<Texture, rsx::vertex_texture>);
+			if (!word || !has_staged_texture || tiled_draw_snapshots[i].size() != w * h * word)
+				fmt::throw_exception("D3D12 draw is missing a verified tiled texture snapshot");
+			packed_tile = std::span<const std::byte>(tiled_draw_snapshots[i]);
+		}
+		const bool guest_snapshot = (guest_snapshots & (1u << i)) != 0;
+		const bool direct_surface = packed_tile.empty() && !guest_snapshot &&
+			textures[i].get_extended_texture_dimension() == rsx::texture_dimension_extended::texture_dimension_2d;
         ID3D12Resource* volume_source=nullptr;
-        if(textures[i].get_extended_texture_dimension()==rsx::texture_dimension_extended::texture_dimension_3d &&
+        if(packed_tile.empty() && !guest_snapshot && textures[i].get_extended_texture_dimension()==rsx::texture_dimension_extended::texture_dimension_3d &&
             !is_swizzled && textures[i].border_type() && format==CELL_GCM_TEXTURE_A8R8G8B8 && textures[i].get_exact_mipmap_count()==1)
             volume_source=volume_alias_source(texaddr,static_cast<u32>(w),static_cast<u32>(h),textures[i].depth(),textures[i].pitch());
-        if(volume_source)
+        if (guest_snapshot || !packed_tile.empty())
+        {
+            // A per-draw copy has no cache authority and must survive until
+            // this recorded batch completes, even after the next merge.
+            auto texture = create_texture(textures[i], m_device.Get());
+            vram_texture = texture.Get();
+            auto& storage = get_current_resource_storage();
+            storage.recorded_objects.hold(m_device.Get(), vram_texture);
+            m_timers.texture_upload_bytes += update_existing_texture(m_ctx, textures[i], command_list,
+                m_buffer_data, vram_texture, storage, m_alias_pipelines, packed_tile);
+        }
+        else if(volume_source)
         {
             vram_texture=m_volume_aliases.find(volume_source);
             if(vram_texture)
@@ -372,7 +605,7 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
             }
             if(!vram_texture)
             {
-                bool bound=false;for(const auto& target:m_rtts.m_bound_render_targets)bound|=target.second==volume_source;
+                bool bound=false;for(const auto& target:surface_cache().m_bound_render_targets)bound|=target.second==volume_source;
                 auto converted=d3d12::make_volume_alias(m_device.Get(),command_list,volume_source,
                     bound?D3D12_RESOURCE_STATE_RENDER_TARGET:D3D12_RESOURCE_STATE_GENERIC_READ,
                     static_cast<UINT>(w),static_cast<UINT>(h),textures[i].depth());
@@ -381,15 +614,17 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
                 storage.recorded_objects.hold(m_device.Get(),converted->planes.Get());storage.temporary_passes.push_back(std::move(converted));
             }
         }
-        else 		if (direct_surface && (vram_texture = m_rtts.get_texture_from_render_target_if_applicable(texaddr)))
+        else 		if (direct_surface && (vram_texture = surface_cache().get_texture_from_render_target_if_applicable(texaddr)))
 		{
+			ensure(!native_view_is_stale(vram_texture));
 			is_render_target = true;
             if constexpr (!std::is_same_v<Texture, rsx::vertex_texture>)
                 m_scene_capture.sample(m_device.Get(),static_cast<unsigned>(i),vram_texture);
 
 		}
-		else if (direct_surface && (vram_texture = m_rtts.get_texture_from_depth_stencil_if_applicable(texaddr)))
+		else if (direct_surface && (vram_texture = surface_cache().get_texture_from_depth_stencil_if_applicable(texaddr)))
 		{
+			ensure(!native_view_is_stale(vram_texture));
 			is_depth_stencil_texture = true;
 		}
 		else if (cached_texture && (cached_texture->first == texture_entry(format, w, h, textures[i].depth(), textures[i].get_exact_mipmap_count(), texture_layout)))
@@ -397,23 +632,27 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			if (cached_texture->first.m_is_dirty)
 			{
 				d3d12::barriers::record(command_list,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(cached_texture->second.Get(), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_DEST)));
-				m_texture_cache.protect_data(texaddr, texaddr, get_texture_size(textures[i]));
+				texture_cache().protect_data(texaddr, texaddr, get_texture_size(textures[i]));
 				m_timers.texture_upload_bytes += update_existing_texture(m_ctx, textures[i], command_list, m_buffer_data, cached_texture->second.Get(),get_current_resource_storage(),m_alias_pipelines);
+				rsx::frame_profile::count(rsx::frame_profile::metric::d3d12_texture_cache_dirty, 1);
 			}
+			else
+				rsx::frame_profile::count(rsx::frame_profile::metric::d3d12_texture_cache_clean, 1);
 			vram_texture = cached_texture->second.Get();
 		}
 		else
 		{
 			if (cached_texture)
-				get_current_resource_storage().dirty_textures.push_back(m_texture_cache.remove_from_cache(texaddr));
+				get_current_resource_storage().dirty_textures.push_back(texture_cache().remove_from_cache(texaddr));
 			ComPtr<ID3D12Resource> tex = create_texture(textures[i], m_device.Get());
 			std::wstring name = L"texture_@" + std::to_wstring(texaddr);
 			tex->SetName(name.c_str());
 			vram_texture = tex.Get();
-			m_texture_cache.store_and_protect_data(texaddr, texaddr, get_texture_size(textures[i]), format, w, h, textures[i].depth(), textures[i].get_exact_mipmap_count(), tex, texture_layout);
+			texture_cache().store_and_protect_data(texaddr, texaddr, get_texture_size(textures[i]), format, w, h, textures[i].depth(), textures[i].get_exact_mipmap_count(), tex, texture_layout);
 			// Protect before reading guest bytes, not after the upload. A CPU
 			// write racing the copy must leave this entry dirty for the next draw.
 			m_timers.texture_upload_bytes += update_existing_texture(m_ctx, textures[i], command_list, m_buffer_data, tex.Get(),get_current_resource_storage(),m_alias_pipelines);
+			rsx::frame_profile::count(rsx::frame_profile::metric::d3d12_texture_cache_new, 1);
 		}
 
         mark(d3d12::profile::texture_lookup);
@@ -440,8 +679,8 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
         };
 		if (is_render_target || is_depth_stencil_texture)
 		{
-			bool bound = is_depth_stencil_texture && m_rtts.m_bound_depth_stencil.second == vram_texture;
-			for (const auto& target : m_rtts.m_bound_render_targets)
+			bool bound = is_depth_stencil_texture && surface_cache().m_bound_depth_stencil.second == vram_texture;
+			for (const auto& target : surface_cache().m_bound_render_targets)
 				bound |= target.second && target.second == vram_texture;
             if (is_depth_stencil_texture && (format == CELL_GCM_TEXTURE_A8R8G8B8 || format == CELL_GCM_TEXTURE_D8R8G8B8) &&
 				(vram_texture->GetDesc().Format == DXGI_FORMAT_R24G8_TYPELESS ||
@@ -796,15 +1035,90 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
         mark(d3d12::profile::texture_binding);
 	}
 }
-void D3D12GSRender::upload_textures(ID3D12GraphicsCommandList* command_list, size_t texture_count)
+std::vector<std::byte> D3D12GSRender::snapshot_ordinary_main_tile_texture(const rsx::fragment_texture& texture, u32 address)
 {
-	upload_texture_bank(command_list, texture_count, m_ctx->register_state->fragment_textures.data(),
-		m_current_texture_descriptors.Get(), m_current_sampler_descriptors.Get());
+	const u32 word = tiled_draw_texture_word(texture.format(), false);
+	return capture_tiled_texture_snapshot(*m_ctx->rsxthr, texture, address, word, m_guest_pages, m_cpu_access_queue, true);
 }
 
-void D3D12GSRender::upload_vertex_textures(ID3D12GraphicsCommandList* command_list)
+template <typename Texture>
+std::vector<std::byte> D3D12GSRender::snapshot_tiled_draw_main_texture_impl(const Texture& texture, u32 address)
+{
+	constexpr bool vertex = std::is_same_v<Texture, rsx::vertex_texture>;
+	const u32 word = tiled_draw_texture_word(texture.format(), vertex);
+	const bool tiled_word = word == 2 || word == 4;
+	if ((!tiled_word && !(vertex && word == 16)) || texture.location() != CELL_GCM_LOCATION_MAIN ||
+		!tiled_draw_texture_gate(true))
+		fmt::throw_exception("D3D12 tiled draw requires a supported MAIN texture");
+	static const bool float4_tiles = []
+	{
+		const auto* value = std::getenv("RSX_D3D12_TILED_VERTEX_MAIN_FLOAT4_TEXTURE");
+		return value && value[0] == '1' && !value[1];
+	}();
+	const bool split_float4 = vertex && word == 16 && float4_tiles;
+	auto packed = (tiled_word || split_float4) ? capture_tiled_texture_snapshot(*m_ctx->rsxthr, texture, address,
+		word, m_guest_pages, m_cpu_access_queue, true, split_float4) : std::vector<std::byte>{};
+	if (!packed.empty())
+		return packed;
+
+	// A non-tiled MAIN source has no transfer plan. Re-prove that
+	// classification and every forward/reverse IO page while copying.
+	// A failed tiled gather throws above; it never falls back to linear.
+	const rsx::surface_row_span rows{texture.pitch(), u32(texture.width()) * word, texture.height()};
+	const u64 bytes = rows.occupied_bytes();
+	constexpr u64 max_span = 32ull * 1024 * 1024;
+	const auto& fw = *m_ctx->rsxthr;
+	if (!bytes || bytes > max_span || (address % word) || (texture.offset() % word) || (rows.pitch % word) ||
+		u64(address) + bytes > rsx::constants::local_mem_base || u64(texture.offset()) + bytes > (1ull << 32) ||
+		!m_cpu_access_queue.can_read_protected_guest_baseline() ||
+		!m_guest_pages.surface_hits(address, static_cast<u32>(bytes)).empty())
+		fmt::throw_exception("D3D12 tiled draw requires an exact unowned MAIN texture");
+
+	const auto size = static_cast<u32>(bytes);
+	packed.resize(rows.packed_bytes());
+	ensure(fw.is_current_thread());
+	const auto range = utils::address_range32::start_length(address, size);
+	std::optional<rsx::exact_main_reservation> reserve;
+	if (g_cfg.core.rsx_accurate_res_access)
+	{
+		const auto spans = rsx::plan_main_reservation_spans(range, {}, static_cast<u32>(max_span));
+		if (!spans)
+			fmt::throw_exception("D3D12 tiled draw MAIN texture reservation exceeds the allowed span");
+		reserve.emplace(*spans);
+	}
+	const vm::mapped_range_pin pin(address, size, false);
+	if (!d3d12::pinned_private_guest_backing(pin, {address, size}))
+		fmt::throw_exception("D3D12 tiled draw cannot pin private MAIN texture backing");
+	const auto mapping = fw.read_tile_mapping();
+	if (!mapping.matches_unaliased_linear_main_range(texture.offset(), range))
+		fmt::throw_exception("D3D12 tiled draw found a tiled or aliased MAIN linear texture range");
+	const auto* data = vm::get_super_ptr<const std::byte>(address);
+	for (u32 row = 0; row < rows.rows; ++row)
+		std::memcpy(packed.data() + usz(row) * rows.row_bytes, data + usz(row) * rows.pitch, rows.row_bytes);
+	return packed;
+}
+
+std::vector<std::byte> D3D12GSRender::snapshot_tiled_draw_main_texture(const rsx::fragment_texture& texture, u32 address)
+{
+	return snapshot_tiled_draw_main_texture_impl(texture, address);
+}
+
+std::vector<std::byte> D3D12GSRender::snapshot_tiled_draw_main_texture(const rsx::vertex_texture& texture, u32 address)
+{
+	return snapshot_tiled_draw_main_texture_impl(texture, address);
+}
+
+void D3D12GSRender::upload_textures(ID3D12GraphicsCommandList* command_list, size_t texture_count, u32 guest_snapshots,
+	std::span<const std::vector<std::byte>> tiled_draw_snapshots)
+{
+	upload_texture_bank(command_list, texture_count, m_ctx->register_state->fragment_textures.data(),
+		m_current_texture_descriptors.Get(), m_current_sampler_descriptors.Get(), guest_snapshots, tiled_draw_snapshots);
+}
+
+void D3D12GSRender::upload_vertex_textures(ID3D12GraphicsCommandList* command_list, u32 guest_snapshots,
+	std::span<const std::vector<std::byte>> tiled_draw_snapshots)
 {
 	upload_texture_bank(command_list, 4, m_ctx->register_state->vertex_textures.data(),
-		m_current_vertex_texture_descriptors.Get(), m_current_vertex_sampler_descriptors.Get());
+		m_current_vertex_texture_descriptors.Get(), m_current_vertex_sampler_descriptors.Get(), guest_snapshots, tiled_draw_snapshots);
 }
 #endif

@@ -23,6 +23,10 @@ public:
     std::size_t draw_count() const { return draws_.size(); }
     std::size_t resource_count() const { return pins_.size(); }
     void invalidate() { if(enabled_) incomplete_ = true; }
+    void invalidate_if_pinned(ID3D12Resource* image)
+    {
+        if (pins_.contains(image)) invalidate();
+    }
     void reset() { draws_.clear(); pins_.clear(); bytes_ = 0; pending_ = {}; incomplete_ = false; }
     void begin_draw() { if (!active()) return; pending_ = {}; if (draws_.size() >= max_draws) invalidate(); }
     std::uint64_t identify(ID3D12Device* device, ID3D12Resource* resource)

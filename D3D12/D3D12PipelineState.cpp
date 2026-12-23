@@ -124,8 +124,8 @@ bool D3D12GSRender::resolve_sampler_state(rsx::flags32_t& invalidated_programs)
 			texture.get_extended_texture_dimension() == rsx::texture_dimension_extended::texture_dimension_2d)
 		{
 			const auto address = rsx::get_address(m_ctx, texture.offset(), texture.location());
-			target = m_rtts.get_texture_from_render_target_if_applicable(address);
-			if (!target) target = m_rtts.get_texture_from_depth_stencil_if_applicable(address);
+			target = surface_cache().get_texture_from_render_target_if_applicable(address);
+			if (!target) target = surface_cache().get_texture_from_depth_stencil_if_applicable(address);
 			if (target)
 			{
 				const auto guest = d3d12::guest_size(target);
@@ -383,7 +383,14 @@ void D3D12GSRender::load_program()
 	unsigned masks = 0, enables = 0, slot = 0;
 	for (unsigned guest = 0; guest < 4; ++guest)
 	{
-		if (!m_rtts.m_bound_render_targets[guest].second) continue;
+		if (!surface_cache().has_native_color_slot(static_cast<u8>(guest))) continue;
+		if (!surface_cache().m_bound_render_targets[guest].second)
+		{
+			// The dormant alias occupies a null descriptor, never a
+			// blend/read or write target with guest backing.
+			++slot;
+			continue;
+		}
 		unsigned mask = 0;
 		mask |= m_ctx->register_state->color_mask_r(guest) ? D3D12_COLOR_WRITE_ENABLE_RED : 0;
 		mask |= m_ctx->register_state->color_mask_g(guest) ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0;
@@ -412,13 +419,13 @@ void D3D12GSRender::load_program()
 	// Indexed restart is lowered in software; no value is a hardware cut.
 	prop.CutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
 
-	prop.numMRT = m_rtts.m_bound_render_targets_config.second;
+	prop.numMRT = surface_cache().m_bound_render_targets_config.second;
 	prop.SampleCount = rsx::d3d12_sample_count(m_ctx->register_state->surface_antialias());
 	prop.SampleMask = prop.SampleCount > 1 && m_ctx->register_state->msaa_enabled()
 		? m_ctx->register_state->msaa_sample_mask() : UINT_MAX;
 	prop.Blend.AlphaToCoverageEnable = prop.SampleCount > 1 && m_ctx->register_state->msaa_alpha_to_coverage_enabled();
 	prop.Rasterization.MultisampleEnable = prop.SampleCount > 1;
-	if (!m_rtts.m_bound_depth_stencil.second)
+	if (!surface_cache().m_bound_depth_stencil.second)
 	{
 		prop.DepthStencilFormat = DXGI_FORMAT_UNKNOWN;
 		prop.DepthStencil.DepthEnable = FALSE;
@@ -426,6 +433,111 @@ void D3D12GSRender::load_program()
 	}
 	else if (m_ctx->register_state->surface_depth_fmt() == rsx::surface_depth_format::z16)
 		prop.DepthStencil.StencilEnable = FALSE;
+	if (const u64 depth_key = m_tiled_attachment_keys[1])
+	{
+		const auto& ds = prop.DepthStencil;
+		const auto& regs = *m_ctx->register_state;
+		const auto& depth_watch = m_watched_surfaces.at(depth_key);
+		const auto depth = depth_watch.depth;
+		const auto sample_desc = depth_watch.resource->GetDesc().SampleDesc;
+		const auto samples = sample_desc.Count;
+		const bool d24 = depth == rsx::surface_depth_format2::z24s8_uint;
+		const auto face_matches = [](const D3D12_DEPTH_STENCILOP_DESC& face, rsx::comparison_function compare,
+			rsx::stencil_op fail, rsx::stencil_op pass, rsx::stencil_op depth_fail)
+		{
+			return face.StencilFunc == get_compare_func(compare) &&
+				face.StencilFailOp == get_stencil_op(fail) &&
+				face.StencilPassOp == get_stencil_op(pass) &&
+				face.StencilDepthFailOp == get_stencil_op(depth_fail);
+		};
+		const bool two_sided = regs.two_sided_stencil_test_enabled();
+		const bool z_test = regs.depth_test_enabled();
+		const bool z_write = z_test && regs.depth_write_enabled();
+		const bool z_match = bool(ds.DepthEnable) == z_test &&
+			ds.DepthWriteMask == (z_write ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO) &&
+			(!z_test || ds.DepthFunc == get_compare_func(regs.depth_func()));
+		const auto keeps_stencil = [](const D3D12_DEPTH_STENCILOP_DESC& face)
+		{
+			return face.StencilFailOp == D3D12_STENCIL_OP_KEEP &&
+				face.StencilDepthFailOp == D3D12_STENCIL_OP_KEEP && face.StencilPassOp == D3D12_STENCIL_OP_KEEP;
+		};
+		const bool read_only_local_stencil = d24 && m_tiled_attachment_keys[0] && depth_watch.tiled->local_seed() &&
+			!ds.DepthEnable && ds.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO && !two_sided &&
+			keeps_stencil(ds.FrontFace) && keeps_stencil(ds.BackFace);
+		// The existing watch derives write authority from the verified
+		// native state: Z writes and the S bit mask are independent.
+		const bool planes_match = z_match && (regs.stencil_test_enabled()
+			? d24 && ds.StencilEnable &&
+				ds.StencilReadMask == regs.stencil_func_mask() &&
+				(ds.StencilWriteMask || read_only_local_stencil) && ds.StencilWriteMask == regs.stencil_mask() &&
+				face_matches(ds.FrontFace, regs.stencil_func(), regs.stencil_op_fail(),
+					regs.stencil_op_zpass(), regs.stencil_op_zfail()) &&
+				(two_sided ? ds.StencilReadMask == regs.back_stencil_func_mask() &&
+					ds.StencilWriteMask == regs.back_stencil_mask() && regs.stencil_func_ref() == regs.back_stencil_func_ref() &&
+					face_matches(ds.BackFace, regs.back_stencil_func(), regs.back_stencil_op_fail(),
+						regs.back_stencil_op_zpass(), regs.back_stencil_op_zfail())
+				: face_matches(ds.BackFace, regs.stencil_func(), regs.stencil_op_fail(),
+					regs.stencil_op_zpass(), regs.stencil_op_zfail()))
+			: z_write && !ds.StencilEnable);
+		const u64 color_key = m_tiled_attachment_keys[0];
+		const bool color_matches = [&]
+		{
+			if (!color_key)
+				return prop.numMRT == 0;
+			const auto& color = m_watched_surfaces.at(color_key);
+			const auto color_samples = color.resource->GetDesc().SampleDesc;
+			const auto& target = prop.Blend.RenderTarget[0];
+			const u8 slot = surface_cache().m_bound_render_targets_config.first;
+			const bool blend = (blend_enables & (1u << slot)) != 0;
+			const bool blend_matches = bool(target.BlendEnable) == blend && (!blend ||
+				(color.color == rsx::surface_color_format::a8r8g8b8 &&
+					target.SrcBlend == get_blend_factor(regs.blend_func_sfactor_rgb()) &&
+					target.DestBlend == get_blend_factor(regs.blend_func_dfactor_rgb()) &&
+					target.SrcBlendAlpha == get_blend_factor_alpha(regs.blend_func_sfactor_a()) &&
+					target.DestBlendAlpha == get_blend_factor_alpha(regs.blend_func_dfactor_a()) &&
+					target.BlendOp == get_blend_op(regs.blend_equation_rgb()) &&
+					target.BlendOpAlpha == get_blend_op(regs.blend_equation_a())));
+			const bool paired_samples = color_samples.Count == samples && color_samples.Quality == sample_desc.Quality &&
+				color.pattern == depth_watch.pattern && (samples == 1 ||
+					color.color == rsx::surface_color_format::a8r8g8b8);
+			return paired_samples && !color.is_depth && (color.color == rsx::surface_color_format::a8r8g8b8 ||
+				color.color == rsx::surface_color_format::r5g6b5) &&
+				prop.numMRT == 1 && prop.RenderTargetsFormat == get_color_surface_format(color.color) &&
+				target.RenderTargetWriteMask && blend_matches && !target.LogicOpEnable;
+		}();
+		const bool stencil_only_msaa = d24 && !ds.DepthEnable &&
+			ds.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO && ds.StencilEnable &&
+			(ds.StencilWriteMask != 0 || read_only_local_stencil);
+		const bool samples_match = sample_desc.Quality == 0 && prop.SampleCount == samples && (samples == 1 ||
+			((!d24 || stencil_only_msaa) && (samples == 2 || samples == 4) &&
+				prop.SampleMask == regs.msaa_sample_mask() && prop.Rasterization.MultisampleEnable &&
+				!prop.Blend.AlphaToCoverageEnable && depth_watch.common->depth_pattern_matches(m_active_sample_pattern)));
+		if ((!d24 && depth != rsx::surface_depth_format2::z16_uint) ||
+			!color_matches || !samples_match || prop.DepthStencilFormat != get_depth_stencil_surface_format(depth) ||
+			!planes_match)
+			fmt::throw_exception("D3D12 tiled integer depth draw has incompatible native pipeline state");
+	}
+	else if (m_tiled_attachment_keys[0] && (prop.SampleCount != 1 ||
+		m_watched_surfaces.at(m_tiled_attachment_keys[0]).resource->GetDesc().SampleDesc.Count != 1))
+	{
+		const auto& color = m_watched_surfaces.at(m_tiled_attachment_keys[0]);
+		const auto samples = color.resource->GetDesc().SampleDesc.Count;
+		const auto& target = prop.Blend.RenderTarget[0];
+		if ((samples != 2 && samples != 4) || prop.SampleCount != samples ||
+			prop.SampleMask != m_ctx->register_state->msaa_sample_mask() ||
+			prop.numMRT != 1 || color.color != rsx::surface_color_format::a8r8g8b8 ||
+			prop.RenderTargetsFormat != get_color_surface_format(color.color) ||
+			prop.DepthStencilFormat != DXGI_FORMAT_UNKNOWN || target.BlendEnable || target.LogicOpEnable ||
+			!target.RenderTargetWriteMask || prop.Blend.AlphaToCoverageEnable || !prop.Rasterization.MultisampleEnable)
+			fmt::throw_exception("D3D12 tiled MSAA color draw has incompatible native pipeline state");
+	}
+	else if (m_tiled_attachment_keys[0] && m_framebuffer_layout.color_format == rsx::surface_color_format::r5g6b5)
+	{
+		const auto& target = prop.Blend.RenderTarget[0];
+		if (prop.numMRT != 1 || prop.SampleCount != 1 || prop.RenderTargetsFormat != DXGI_FORMAT_B5G6R5_UNORM ||
+			prop.DepthStencilFormat != DXGI_FORMAT_UNKNOWN || target.BlendEnable || target.LogicOpEnable)
+			fmt::throw_exception("D3D12 tiled RGB565 draw has incompatible native pipeline state");
+	}
     const auto previous_pipelines=d3d12::runtime::operations[1].started.load();
 	auto [pipeline, vertex_shader, fragment_shader] = m_pso_cache.get_graphics_pipeline(nullptr, m_ctx->program.vertex_program, m_ctx->program.fragment_program, prop, false, false, m_device.Get(), m_shared_root_signature.Get());
     if (g_cfg.misc.show_shader_compilation_hint && m_ctx->rsxthr->overlay_manager() && d3d12::runtime::operations[1].started.load()!=previous_pipelines)
@@ -444,7 +556,23 @@ std::pair<std::string, std::string> D3D12GSRender::get_programs() const
 	return std::make_pair(m_current_vertex_shader ? m_current_vertex_shader->content : std::string{}, m_current_fragment_shader ? m_current_fragment_shader->content : std::string{});
 }
 
-void D3D12GSRender::notify_tile_unbound(u32 tile)
+void D3D12GSRender::notify_tile_unbound(u32 /*tile*/, std::span<const utils::address_range32> ranges)
 {
+	queue_tile_texture_invalidation(ranges);
+}
+
+void D3D12GSRender::notify_tile_bound(u32 /*tile*/, std::span<const utils::address_range32> ranges)
+{
+	queue_tile_texture_invalidation(ranges);
+}
+
+void D3D12GSRender::queue_tile_texture_invalidation(std::span<const utils::address_range32> ranges)
+{
+	// Firmware captured the old/new physical ranges as part of publication.
+	// Leave cache and GPU work to the renderer safe point.
+	if (ranges.empty())
+		return;
+	std::lock_guard lock(m_surface_invalidation_mutex);
+	m_tile_texture_invalidations.insert(m_tile_texture_invalidations.end(), ranges.begin(), ranges.end());
 }
 #endif

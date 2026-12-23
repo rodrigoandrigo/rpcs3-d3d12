@@ -1,6 +1,8 @@
 #include "D3D12FeedbackCache.h"
 #pragma once
 
+#include <variant>
+
 #include "D3D12Utils.h"
 #include "D3D12SamplerBank.h"
 #include "D3D12NativeUI.h"
@@ -9,13 +11,16 @@
 #include "Emu/Memory/vm.h"
 #include "Emu/System.h"
 #include "Emu/RSX/Core/RSXRenderBackend.h"
+#include "Emu/RSX/Common/ranged_map.hpp"
 #include "Emu/RSX/Core/RSXContext.h"
 #include "Emu/RSX/RSXThread.h"
 
 #include "D3D12RenderTargetSets.h"
+#include "D3D12CommonSurface.h"
 #include "D3D12PipelineState.h"
 #include "d3dx12.h"
 #include "D3D12MemoryHelpers.h"
+#include "D3D12QueueSplitAudit.h"
 #include "D3D12MSAA.h"
 #include "D3D12FormatAlias.h"
 #include "D3D12PostProcess.h"
@@ -37,8 +42,10 @@
 #include "D3D12TemporalJitter.h"
 #include "D3D12TemporalJitterUpload.h"
 #include <future>
+#include <optional>
 #include <deque>
 #include <unordered_set>
+#include <shared_mutex>
 #include "D3D12CpuAccess.h"
 #include "util/uwp_performance_policy.h"
 
@@ -55,7 +62,28 @@ struct D3D12DLLManagement
 	~D3D12DLLManagement();
 };
 
-namespace d3d12 {struct masked_clear_cache;}
+namespace d3d12
+{
+	struct masked_clear_cache;
+
+	struct vertex_context
+	{
+		ComPtr<ID3D12Resource> scratch; // DEFAULT copy path, owned by this RSX context
+		ComPtr<ID3D12Resource> bound; // snapshot of scratch or one upload-ring generation
+		std::array<s32, 32> layout{};
+		u32 index_offset = 0;
+		u32 range_base = 0;
+		D3D12_INDEX_BUFFER_VIEW index_view{};
+		D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+	};
+
+	struct context_resources final : rsx::context_resources
+	{
+		vertex_context vertex;
+		data_cache textures;
+		rsx::render_targets surfaces;
+	};
+}
 class D3D12GSRender : public rsx::render_backend, public rsx::reports::occlusion_query_provider
 {
     std::shared_ptr<d3d12::ui::session> m_native_ui = d3d12::ui::create();
@@ -76,31 +104,278 @@ private:
 
 	// TODO: Use a tree structure to parse more efficiently
 	d3d12::guest_pages m_guest_pages;
-	data_cache m_texture_cache;
+	std::shared_mutex m_context_cache_mutex;
+	std::unordered_map<rsx::context*, d3d12::context_resources*> m_context_caches;
+	u32 m_next_texture_namespace = 0;
+	bool invalidate_context_textures(u32 address, u32 length);
+	void invalidate_context_surfaces(u32 address, u32 length);
+	void collect_retired_surfaces(resource_storage& retiring_slot);
+	void trim_context_textures(bool all_contexts);
+	u64 texture_cache_owned_bytes();
 	d3d12::sample_pipeline_cache m_sample_pipeline_cache;
 	std::shared_ptr<d3d12::masked_clear_cache> m_masked_clear_cache;
 	d3d12::sample_pattern m_active_sample_pattern = d3d12::sample_pattern::center;
 	bool invalidate_address(u32 addr);
 	std::mutex m_surface_invalidation_mutex;
 	std::vector<std::pair<u32, u32>> m_surface_invalidations;
+	std::vector<utils::address_range32> m_tile_texture_invalidations;
+	static bool guard_linear_local_framebuffers();
 	void apply_surface_invalidations();
+	void retire_clean_tile_surface_views(std::span<const utils::address_range32> ranges);
+	void queue_tile_texture_invalidation(std::span<const utils::address_range32> ranges);
+	using exclusive_attachment_seed = std::variant<d3d12::common_surface_traits::tiled_owner_seed,
+		d3d12::common_surface_traits::local_depth_owner_seed>;
+	struct tiled_surface_watch
+	{
+		exclusive_attachment_seed seed;
+		const auto* main_seed() const { return std::get_if<0>(&seed); }
+		const auto* local_seed() const { return std::get_if<1>(&seed); }
+		const std::vector<d3d12::guest_pages::range>& physical_pages() const
+		{
+			return std::visit([](const auto& entry) -> const std::vector<d3d12::guest_pages::range>&
+			{
+				return entry.physical_pages;
+			}, seed);
+		}
+		bool retire_after_vm_unmap = false;
+		std::optional<rsx::surface_grid_rect> write_rect{};
+		std::optional<d3d12::tiled_sample_writes> sample_writes{};
+	};
 	struct watched_surface
 	{
 		ComPtr<ID3D12Resource> resource;
+		rsx::context* owner;
+		d3d12::sample_pattern pattern;
 		u32 address, pitch;
 		rsx::surface_color_format color;
 		rsx::surface_depth_format2 depth;
-		bool is_depth, dirty;
+		bool is_depth, legacy_needs_writeback;
+		std::shared_ptr<d3d12::common_surface> common;
+		d3d12::guest_z24s8_writes pending_z24s8{true, 0xff}; // unknown provenance: both
+		u8 pending_color = 0xf;
+		bool merged_color_view = false;
+		bool shared_writeback_pending = false;
+		d3d12::guest_color_overlay pending_blit{}; // additional full-color authority, limited to this rectangle
+		bool blit_view_stale = false; // a different GPU owner may supersede this native copy
+		bool alias_stencil_reload_pending = false; // only the stencil subresource needs recovery
+		std::shared_ptr<tiled_surface_watch> tiled;
+
+
+		bool needs_writeback() const
+		{
+			return common ? common->guest_needs_writeback() : legacy_needs_writeback;
+		}
+
+		void mark_gpu_write(d3d12::guest_z24s8_writes aspects, u8 color_mask)
+		{
+			if (!needs_writeback())
+			{
+				pending_z24s8 = aspects;
+				pending_color = color_mask;
+				if (common)
+					common->record_gpu_use();
+				else
+					legacy_needs_writeback = true;
+			}
+			else
+			{
+				pending_color |= color_mask;
+				pending_z24s8.depth |= aspects.depth;
+				pending_z24s8.stencil_mask |= aspects.stencil_mask;
+			}
+		}
+
+		// Blits advance the common tag even if already dirty. Without a
+		// proved unscaled rectangle, keep the existing whole-view fallback.
+		void mark_blit_write(d3d12::guest_color_overlay clip)
+		{
+			ensure(!pending_blit);
+			if (!clip)
+				pending_color = 0xf;
+			else if (!needs_writeback())
+				pending_color = 0;
+			pending_blit = clip;
+			if (common)
+				common->record_gpu_use();
+			else
+				legacy_needs_writeback = true;
+		}
+
+		void mark_guest_current()
+		{
+			pending_blit = {};
+			if (common)
+				common->record_guest_visibility();
+			else
+				legacy_needs_writeback = false;
+		}
 	};
+	struct surface_writeback_plan
+	{
+		d3d12::guest_draw_rows range{};
+		rsx::surface_byte_authority mask{};
+		d3d12::guest_draw_rows extra_blit{};
+		bool clipped_blit = false;
+		bool exact_z16 = false;
+		bool exact_z24s8 = false;
+		bool masked_msaa_z24 = false;
+		bool exact_z24f_depth = false;
+		bool exact_color = false;
+
+		bool conflicts(const d3d12::guest_draw_rows& other, const rsx::surface_byte_authority& other_mask) const
+		{
+			return range.rows.conflicts_masked_bits(range.address, mask, other.rows, other.address, other_mask) ||
+				(extra_blit.rows.valid() && extra_blit.rows.conflicts_masked_bits(extra_blit.address,
+					d3d12::guest_lane_authority(1, 1), other.rows, other.address, other_mask));
+		}
+
+		bool conflicts(const surface_writeback_plan& other) const
+		{
+			return conflicts(other.range, other.mask) ||
+				(other.extra_blit.rows.valid() && conflicts(other.extra_blit, d3d12::guest_lane_authority(1, 1)));
+		}
+	};
+	surface_writeback_plan describe_surface_writeback(const watched_surface&) const;
+	static bool can_publish_exact_single_sample(const watched_surface&, const surface_writeback_plan&);
+	static auto writeback_bit_mask(const watched_surface& record, const surface_writeback_plan& plan, bool full_grid);
+	static bool preserves_bound_writeback_view(const watched_surface& owner, const surface_writeback_plan& own,
+		const watched_surface& incoming, const surface_writeback_plan& write);
+	enum class exact_batch_scope { single_sample, retire_or_cpu, label_msaa_stencil };
+	enum class float_zeta_reload_scope { staged_only, queued_cpu_baseline };
+	static bool can_publish_in_exact_batch(const watched_surface&, const surface_writeback_plan&, exact_batch_scope);
+	static bool can_compare_exact_writebacks(const watched_surface& first, const surface_writeback_plan& a,
+		const watched_surface& second, const surface_writeback_plan& b, exact_batch_scope scope = exact_batch_scope::single_sample);
+	void preflight_surface_retirement(std::span<const std::pair<u64, u32>> retiring, bool compare_staged_bits = false,
+		exact_batch_scope scope = exact_batch_scope::single_sample) const;
+	bool can_stage_exact_surface_batch(std::span<const std::pair<u64, u32>> publish,
+		exact_batch_scope scope = exact_batch_scope::single_sample) const;
+	struct exact_surface_disagreement
+	{
+		rsx::surface_bit_disagreement bits;
+		u32 first_base = 0, second_base = 0;
+	};
+	bool publish_exact_surface_batch(std::span<const std::pair<u64, u32>> publish, std::span<watched_surface* const> reload = {},
+		bool compare_staged_bits = false, std::span<const u64> stale_views = {}, exact_surface_disagreement* disagreement = nullptr,
+		exact_batch_scope scope = exact_batch_scope::single_sample, const watched_surface* full_float_zeta = nullptr,
+		float_zeta_reload_scope float_scope = float_zeta_reload_scope::staged_only);
+	void require_exact_surface_batch(std::span<const std::pair<u64, u32>> publish,
+		std::span<const u64> stale_views, const char* operation, exact_batch_scope scope = exact_batch_scope::single_sample,
+		std::span<watched_surface* const> reload = {}, const watched_surface* full_float_zeta = nullptr,
+		float_zeta_reload_scope float_scope = float_zeta_reload_scope::staged_only);
+	void finish_guest_writeback(watched_surface& record, u32 rows, u64 downloaded, u64 copied);
+	std::optional<std::vector<u64>> collect_stale_shared_views(std::span<const u64> group, std::span<const surface_writeback_plan> writes);
+	void retire_stale_shared_views(std::span<const u64> keys);
+	// Keep at most one DMA block for direct byte-compatible writeback.
+	std::unique_ptr<d3d12::surface_dma_map> m_surface_dma;
+	u32 m_surface_dma_base = UINT32_MAX;
+	bool writeback_color_through_dma(const watched_surface&, D3D12_RESOURCE_STATES, u64& copied_bytes);
 	std::unordered_map<u64, watched_surface> m_watched_surfaces;
+	// Indexed under the same RSX exclusion as the ownership map. The
+	// common range structure only narrows the candidates, it owns no GPU refs.
+	rsx::ranged_map<u64, 0x400000> m_watched_surface_ranges;
+	std::array<u64, 2> m_tiled_attachment_keys{}; // color, depth
+	bool has_tiled_attachment() const { return m_tiled_attachment_keys[0] || m_tiled_attachment_keys[1]; }
+	bool is_tiled_attachment_key(u64 key) const
+	{
+		return key && (key == m_tiled_attachment_keys[0] || key == m_tiled_attachment_keys[1]);
+	}
+	bool m_tiled_flush_inhibited = false;
+	std::array<ID3D12Resource*, 2> tiled_attachment_images() const;
+	struct tiled_attachment_request
+	{
+		ID3D12Resource* image;
+		exclusive_attachment_seed seed;
+		std::optional<rsx::surface_color_format> color;
+	};
+	bool arm_tiled_attachment_group(std::span<tiled_attachment_request> requests);
+	bool arm_tiled_color_watch(ID3D12Resource* image, d3d12::common_surface_traits::tiled_color_owner_seed seed);
+	bool arm_tiled_attachment_watch(ID3D12Resource* image,
+		exclusive_attachment_seed seed, std::optional<rsx::surface_color_format> color);
+
+	static u32 tiled_draw_texture_word(u8 raw_format, bool vertex = false);
+	static bool tiled_texture_snapshots_enabled();
+	std::vector<std::byte> snapshot_ordinary_main_tile_texture(const rsx::fragment_texture& texture, u32 address);
+	bool tiled_draw_texture_gate(bool metadata_ready, bool mixed_local_depth = false) const;
+	std::vector<std::byte> snapshot_tiled_draw_main_texture(const rsx::fragment_texture& texture, u32 address);
+	std::vector<std::byte> snapshot_tiled_draw_main_texture(const rsx::vertex_texture& texture, u32 address);
+	template <typename Texture>
+	std::vector<std::byte> snapshot_tiled_draw_main_texture_impl(const Texture& texture, u32 address);
+	template <typename Texture>
+	std::vector<std::byte> snapshot_tiled_draw_local_texture(const Texture& texture, u32 address, bool mixed_local_depth);
+	bool should_defer_tiled_draw() const;
+	std::optional<u8> eligible_tiled_color_slot(const rsx::surface_scaling_config_t& policy,
+		rsx::framebuffer_creation_context operation) const;
+	bool can_replace_cached_attachment_with_tiled(u32 address, ID3D12Resource* image, bool depth);
+	bool prepare_tiled_color_target(u8 slot, const rsx::surface_scaling_config_t& policy);
+	std::optional<u8> eligible_tiled_paired_msaa_guest_clear() const;
+	bool try_clear_tiled_paired_msaa_guest(const D3D12_RECT& scissor);
+	bool eligible_tiled_integer_msaa_guest_clear(u32 arg);
+	bool try_clear_tiled_integer_msaa_guest(u32 arg, const D3D12_RECT& scissor);
+	bool eligible_tiled_integer_depth(const rsx::surface_scaling_config_t& policy,
+		rsx::framebuffer_creation_context operation) const;
+	bool prepare_tiled_integer_depth_target(const rsx::surface_scaling_config_t& policy);
+	std::optional<u8> eligible_tiled_color_depth_pair(const rsx::surface_scaling_config_t& policy,
+		rsx::framebuffer_creation_context operation) const;
+	bool prepare_tiled_color_depth_targets(u8 slot, const rsx::surface_scaling_config_t& policy);
+	bool set_tiled_attachment_write_rect(D3D12_RECT& rect);
+	bool flush_and_retire_tiled_attachment();
+	bool retire_tiled_attachment(u64 key);
+	bool has_pending_tiled_vm_unmap() const;
+	bool invalidate_watched_attachment(const watched_surface&);
+	void remove_watched_surface(u64 key);
+	void retire_transient_color_views(rsx::render_targets&);
+	bool m_lazy_context_surfaces = true;
+	bool m_has_detached_dirty_surfaces = false; // only change this hint on the RSX thread
 	d3d12::cpu_access_queue m_cpu_access_queue;
-	void watch_bound_surfaces(bool dirty = true, bool force_dirty = false);
-	void restore_bound_surfaces(std::span<const u64> preserved);
+	struct clear_surface_writes { u8 color; d3d12::guest_z24s8_writes depth_stencil; };
+	void watch_bound_surfaces(bool dirty = true, std::optional<clear_surface_writes> clear = {});
+	void restore_bound_surfaces(std::span<const u64> preserved, u64 zeta_key = 0,
+		d3d12::zeta_restore_planes planes = d3d12::zeta_restore_planes::all, u64 exact_integer_zeta_key = 0);
+	void merge_byte_disjoint_color_aliases(const D3D12_RECT& scissor);
+	void refresh_merged_guest_views(std::span<const u64>, u64 zeta_key = 0,
+		d3d12::zeta_restore_planes planes = d3d12::zeta_restore_planes::all);
+	void clear_shared_guest_color(const D3D12_RECT&);
 	void process_surface_requests();
-	void synchronize_surface_memory(u32 address, u32 length, bool write);
+	void synchronize_surface_memory(u32 address, u32 length, bool write, u64 only_key = 0, bool queued_cpu = false);
+	void retire_context_surfaces(const rsx::context* owner);
+	void synchronize_surface_reads(u32 address, u32 length);
 	bool request_surface_memory(u32 address, u32 length, bool write, bool lease = false);
 
-    bool can_blit_cached(const rsx::blit_src_info&,const rsx::blit_dst_info&,bool) const;
+    struct cached_blit_view
+    {
+        ID3D12Resource* image = nullptr;
+        u32 x = 0, y = 0;
+        bool publish_clip_now = false;
+        bool stale_outside_read = false;
+        std::vector<u64> stale_views;
+    };
+    cached_blit_view resolve_cached_blit_view(u32 address, u32 pitch, u8 bpp, u32 x, u32 y,
+        u32 width, u32 height, bool subregion, bool read_only, bool allow_partial_aliases = false,
+        ID3D12Resource* allowed_self_destination = nullptr) const;
+    std::array<cached_blit_view, 2> resolve_cached_blit(const rsx::blit_src_info&, const rsx::blit_dst_info&,
+        u64* stale_source = nullptr);
+    bool native_view_is_stale(ID3D12Resource* image) const;
+    void note_blit_view_stale(u64 key);
+	struct prepared_bound_alias_reload
+	{
+		d3d12::prepared_color_reload color;
+		ComPtr<ID3D12Resource> zeta_destination, zeta_upload;
+		d3d12::zeta_restore_planes zeta_planes = d3d12::zeta_restore_planes::all;
+		explicit operator bool() const { return color.upload.Get() || zeta_upload.Get(); }
+	};
+	d3d12::raw_zeta_restore_plan plan_bound_zeta_reload(const watched_surface& record) const;
+	prepared_bound_alias_reload reserve_bound_alias_reload(const watched_surface& record, UINT64& budget,
+		bool full_float_zeta = false);
+	void reload_bound_alias_view(watched_surface& record, const prepared_bound_alias_reload& prepared);
+    void reconcile_unbound_stale_blit_view(u64 key, bool sampled_conflict = false);
+    std::vector<u64> sampled_2d_reconciliation_candidates();
+    static rsx::surface_row_span watched_grid(const watched_surface& surface);
+	bool can_reload_bound_color_view(const watched_surface& record) const;
+    static bool matching_linear_texture_format(const watched_surface& surface, u32 texture_format);
+    bool native_texture_read_conflicts(u64 source_key, u32 address, rsx::surface_row_span rows);
+    template <typename Texture> static u32 linear_2d_guest_span(const Texture& texture, u32 address, bool allow_depth_words = false,
+		bool allow_main_cross_page = false);
+    template <typename Texture> bool verify_linear_2d_guest_layout(const Texture& texture, u32 address, u32 bytes, bool defer_local_tile_check = false);
     d3d12::blit_pipelines m_blit_pipelines;
     d3d12::query_pool m_query_pool;
     struct query_group { std::vector<d3d12::query_pool::ticket> samples; bool complete=false; u32 result=0; };
@@ -112,12 +387,17 @@ private:
 	D3D12PipelineProperties m_current_pipeline_properties{};
 	const Shader* m_current_vertex_shader = nullptr;
 	const Shader* m_current_fragment_shader = nullptr;
-	std::array<s32, 32> m_vertex_layout_state{};
-	u32 m_vertex_index_offset = 0;
-    u32 m_vertex_range_base = 0;
-	D3D12_INDEX_BUFFER_VIEW m_current_index_view{};
+
 	std::array<float,4> m_current_blend_factor{1,1,1,1};
-	D3D12_PRIMITIVE_TOPOLOGY m_draw_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+
+	d3d12::context_resources& context_state() const
+	{
+		ensure(m_ctx && m_ctx->resources);
+		return static_cast<d3d12::context_resources&>(*m_ctx->resources);
+	}
+	d3d12::vertex_context& vertex_state() const { return context_state().vertex; }
+	data_cache& texture_cache() const { return context_state().textures; }
+	rsx::render_targets& surface_cache() const { return context_state().surfaces; }
 	void emit_draw();
 	void dump_diagnostic_targets();
 	void reclaim_batch_capacity();
@@ -159,6 +439,7 @@ private:
 
 	std::uint64_t m_submission_epoch = 0;
     std::uint64_t m_label_completed_epoch = 0;
+	std::unique_ptr<d3d12::barriers::queue_split_audit> m_split_audit;
 	resource_storage m_per_frame_storage[2];
 	resource_storage &get_current_resource_storage();
 	resource_storage &get_non_current_resource_storage();
@@ -166,7 +447,7 @@ private:
 	// Textures, constants, index and vertex buffers storage
 	d3d12_data_heap m_buffer_data;
 	d3d12_data_heap m_readback_resources;
-	ComPtr<ID3D12Resource> m_vertex_buffer_data;
+
     bool m_direct_vertex_upload=false;
     bool m_alpha_blend_factor_supported=false;
     bool m_mixed_blend_warning_reported=false;
@@ -243,7 +524,6 @@ private:
     void capture_temporal_boundary(bool indexed);
 	bool m_scene_capture_enabled = false;
 	void finish_scene_capture(ID3D12Resource* display, u32 width, u32 height);
-	rsx::render_targets m_rtts;
 
 	INT m_descriptor_stride_srv_cbv_uav;
 	INT m_descriptor_stride_dsv;
@@ -251,7 +531,7 @@ private:
 	INT m_descriptor_stride_samplers;
 
 	// Used to fill unused texture slot
-	ID3D12Resource *m_dummy_texture;
+	ID3D12Resource *m_dummy_texture = nullptr;
 
 	// Currently used shader resources / samplers descriptor
 	u32 m_current_transform_constants_buffer_descriptor_id;
@@ -280,12 +560,13 @@ private:
 public:
 	
 	D3D12GSRender(rsx::context* ctx, rsx::display_output* display);
-	std::unique_ptr<rsx::context_resources> create_context_resources(rsx::context*) override { return std::make_unique<rsx::context_resources>(); }
+	std::unique_ptr<rsx::context_resources> create_context_resources(rsx::context*) override;
 	bool on_framebuffer_bound(const rsx::framebuffer_layout& layout) override;
 	bool is_framebuffer_bound() const override { return m_targets_bound; }
 	std::string logical_id() const override { return "D3D12"; }
 	std::string configured_logical_id() const override { return "D3D12"; }
-    bool can_accelerate_scaled_image(const rsx::blit_src_info&,const rsx::blit_dst_info&,bool) override;
+	bool try_tiled_image_copy(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst) override;
+    rsx::scaled_image_preflight preflight_scaled_image(const rsx::blit_src_info&, const rsx::blit_dst_info&, bool) override;
     bool scaled_image_from_memory(const rsx::blit_src_info&,const rsx::blit_dst_info&,bool) override;
     rsx::reports::occlusion_query_provider* occlusion_queries() override { return this; }
     void begin_occlusion_query(rsx::reports::occlusion_query_info*) override;
@@ -302,11 +583,13 @@ public:
     rsx::surface_scaling_config_t m_resolution_policy{};
     ID3D12Resource* active_framebuffer() const
     {
-        for(const auto& target:m_rtts.m_bound_render_targets)if(target.second)return target.second;
-        return m_rtts.m_bound_depth_stencil.second;
+        if (!m_ctx || !m_ctx->resources) return nullptr;
+        for(const auto& target:surface_cache().m_bound_render_targets)if(target.second)return target.second;
+        return surface_cache().m_bound_depth_stencil.second;
     }
 	rsx::framebuffer_layout m_framebuffer_layout{};
 	virtual ~D3D12GSRender();
+	rsx::device_status check_device_status() const override;
 
 private:
 	void init_d2d_structures();
@@ -323,7 +606,7 @@ private:
 	*/
 	std::tuple<bool, size_t, std::vector<D3D12_SHADER_RESOURCE_VIEW_DESC> > upload_and_set_vertex_index_data(ID3D12GraphicsCommandList *command_list);
 
-	void upload_and_bind_scale_offset_matrix(size_t descriptor_index);
+	void upload_and_bind_scale_offset_matrix(size_t descriptor_index, u32 vertex_guest_snapshots);
 	void upload_and_bind_vertex_shader_constants(size_t descriptor_index);
 	D3D12_CONSTANT_BUFFER_VIEW_DESC upload_fragment_shader_constants();
 	/**
@@ -332,18 +615,23 @@ private:
 	 * Create necessary resource view/sampler descriptors in the per frame storage struct.
 	 * If the count of enabled texture is below texture_count, fills with dummy texture and sampler.
 	 */
-	void upload_textures(ID3D12GraphicsCommandList *command_list, size_t texture_count);
-	void upload_vertex_textures(ID3D12GraphicsCommandList* command_list);
+	void upload_textures(ID3D12GraphicsCommandList *command_list, size_t texture_count, u32 guest_snapshots,
+		std::span<const std::vector<std::byte>> tiled_draw_snapshots = {});
+	void upload_vertex_textures(ID3D12GraphicsCommandList* command_list, u32 guest_snapshots,
+		std::span<const std::vector<std::byte>> tiled_draw_snapshots = {});
 	template <typename Texture>
 	void upload_texture_bank(ID3D12GraphicsCommandList* command_list, size_t texture_count,
-		Texture* textures, ID3D12DescriptorHeap* texture_descriptors, ID3D12DescriptorHeap* sampler_descriptors);
+		Texture* textures, ID3D12DescriptorHeap* texture_descriptors, ID3D12DescriptorHeap* sampler_descriptors, u32 guest_snapshots,
+		std::span<const std::vector<std::byte>> tiled_draw_snapshots = {});
 
 	/**
 	 * Creates render target if necessary.
 	 * Populate cmdlist with render target state change (from RTT to generic read for previous rtt,
 	 * from generic to rtt for rtt in cache).
 	 */
-	void prepare_render_targets(ID3D12GraphicsCommandList *command_list);
+	// True if target preparation changed native views since sampler decode.
+	bool prepare_render_targets(ID3D12GraphicsCommandList *copycmdlist, bool reconcile_sampled = false,
+		std::optional<rsx::framebuffer_creation_context> tiled_operation = {});
 
 	/**
 	 * Render D2D overlay if enabled on top of the backbuffer.
@@ -375,8 +663,7 @@ protected:
 
 	bool on_access_violation(rsx::context* ctx, u32 address, bool is_writing) override;
 
-	std::array<std::vector<std::byte>, 4> copy_render_targets_to_memory();
-	std::array<std::vector<std::byte>, 2> copy_depth_stencil_buffer_to_memory();
 	virtual std::pair<std::string, std::string> get_programs() const override;
-	virtual void notify_tile_unbound(u32 tile) override;
+	virtual void notify_tile_unbound(u32 tile, std::span<const utils::address_range32> ranges) override;
+	virtual void notify_tile_bound(u32 tile, std::span<const utils::address_range32> ranges) override;
 };
