@@ -1,5 +1,9 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <optional>
+#include <utility>
 #include <util/types.hpp>
 #include "../RSXThread.h"
 #include "Emu/system_config.h"
@@ -120,4 +124,71 @@ namespace rsx
 			unlock(true);
 		}
 	};
+
+	// Bounded MAIN reservation. Normalize to the same 8 KiB blocks
+	// used by the map, merge only shared/adjacent blocks, and leave the
+	// remaining windows in ascending order for lock acquisition.
+	using main_reservation_spans = std::array<utils::address_range32, 4>;
+
+	inline std::optional<main_reservation_spans> plan_main_reservation_spans(
+		main_reservation_spans ranges, u32 max_locked_bytes)
+	{
+		constexpr u32 block = rsx_iomap_table::c_lock_stride;
+		usz count = 0;
+		for (auto& range : ranges)
+		{
+			if (!range.valid())
+			{
+				range = {};
+				continue;
+			}
+			range = utils::address_range32::start_end(range.start & ~(block - 1), range.end | (block - 1));
+			if (range.end >= constants::local_mem_base)
+				return {};
+			++count;
+		}
+		if (!count)
+			return {};
+		std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.start < b.start; });
+		main_reservation_spans result{};
+		usz used = 0;
+		for (usz i = 0; i < count; ++i)
+		{
+			if (used && u64(result[used - 1].end) + 1 >= ranges[i].start)
+				result[used - 1] = result[used - 1].get_min_max(ranges[i]);
+			else
+				result[used++] = ranges[i];
+		}
+
+		u64 bytes = 0;
+		for (usz i = 0; i < used; ++i)
+			bytes += result[i].length();
+		if (bytes > max_locked_bytes)
+			return {};
+		return result;
+	}
+
+	inline std::optional<main_reservation_spans> plan_main_reservation_spans(
+		utils::address_range32 a, utils::address_range32 b, u32 max_locked_bytes)
+	{
+		if (!a.valid())
+			return {};
+		return plan_main_reservation_spans(main_reservation_spans{a, b}, max_locked_bytes);
+	}
+
+	class exact_main_reservation
+	{
+		std::array<std::optional<reservation_lock<true, 1>>, std::tuple_size_v<main_reservation_spans>> m_locks{};
+
+	public:
+		explicit exact_main_reservation(const main_reservation_spans& spans)
+		{
+			for (usz i = 0; i < spans.size(); ++i)
+				if (spans[i].valid())
+					m_locks[i].emplace(spans[i].start, spans[i].length());
+		}
+		exact_main_reservation(const exact_main_reservation&) = delete;
+		exact_main_reservation& operator=(const exact_main_reservation&) = delete;
+	};
+
 }

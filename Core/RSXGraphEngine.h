@@ -18,9 +18,6 @@ namespace rsx
 	public:
 		void init(context* ctx) { m_ctx = ctx; }
 
-		std::array<u32, 4> get_color_surface_addresses() const;
-		u32 get_zeta_surface_address() const;
-
 		// Resolves the framebuffer for a draw or a clear and hands a changed layout to the backend.
 		// On return, rtt_config_valid tells whether the framebuffer can be rendered to.
 		void bind_framebuffer(rsx::framebuffer_creation_context context);

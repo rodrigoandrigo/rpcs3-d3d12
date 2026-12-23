@@ -3,6 +3,7 @@
 #include <util/types.hpp>
 #include <array>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,6 +52,13 @@ namespace rsx
 	{
 		ok,
 		lost,
+	};
+
+	enum class scaled_image_preflight
+	{
+		legacy_after_readback,
+		gpu_without_readback,
+		cpu_fallback,
 	};
 
 	// Host renderer interface. Translates common state into work for the host accelerator.
@@ -119,16 +127,23 @@ namespace rsx
 		virtual void on_invalidate_memory_range(context* /*ctx*/, const utils::address_range32& /*range*/, invalidation_cause /*cause*/) {}
 		virtual void on_unmap_memory_range(const utils::address_range32& /*range*/) {}
 
-		virtual void notify_tile_unbound(u32 /*tile*/) {}
+		virtual void notify_tile_unbound(u32 /*tile*/, std::span<const utils::address_range32> /*ranges*/) {}
+		virtual void notify_tile_bound(u32 /*tile*/, std::span<const utils::address_range32> /*ranges*/) {}
 		virtual void write_barrier(u32 /*memory_address*/, u32 /*memory_range*/) {}
+
+		// Optional exact tiled CPU copy before the common blit locks
+		// reservations. A handled copy must not enter the linear fallback.
+		virtual bool try_tiled_image_copy(const blit_src_info&, const blit_dst_info&) { return false; }
 
 		// Load an image from memory with optional scaling and rotation.
 		// Returns false to tell the HW decoder to perform the operation on the CPU as a fallback when the operation cannot be safely accelerated.
-        // Opt in only when recording is guaranteed for the decoded operation.
-        // The common blit decoder may then defer surface readback, while still
-        // honoring ZCULL report dependencies. Otherwise the CPU barrier runs
-        // before the reservation lock, exactly as for the fallback path.
-        virtual bool can_accelerate_scaled_image(const blit_src_info&, const blit_dst_info&, bool) { return false; }
+        // Decide before the reservation lock and guest readback. A backend
+        // that declines a cache copy must not retry it after readback has
+        // changed dirty flags but left the rejected native view unchanged.
+        virtual scaled_image_preflight preflight_scaled_image(const blit_src_info&, const blit_dst_info&, bool)
+        {
+            return scaled_image_preflight::legacy_after_readback;
+        }
 		virtual bool scaled_image_from_memory(const blit_src_info& /*src_info*/, const blit_dst_info& /*dst_info*/, bool /*interpolate*/) { return false; }
 
 		// Sync

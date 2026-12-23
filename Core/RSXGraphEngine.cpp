@@ -2,6 +2,7 @@
 #include "RSXGraphEngine.h"
 
 #include "Emu/RSX/Common/surface_store.h"
+#include "Emu/RSX/Common/surface_row_span.hpp"
 #include "Emu/RSX/Common/TextureUtils.h"
 #include "Emu/RSX/Program/ProgramStateCache.h"
 #include "Emu/RSX/Program/RSXFragmentProgram.h"
@@ -145,41 +146,15 @@ namespace rsx
 		return true;
 	}
 
-	std::array<u32, 4> graph_engine::get_color_surface_addresses() const
-	{
-		u32 offset_color[] =
-		{
-			REGS(m_ctx)->surface_offset(0),
-			REGS(m_ctx)->surface_offset(1),
-			REGS(m_ctx)->surface_offset(2),
-			REGS(m_ctx)->surface_offset(3),
-		};
-		u32 context_dma_color[] =
-		{
-			REGS(m_ctx)->surface_dma(0),
-			REGS(m_ctx)->surface_dma(1),
-			REGS(m_ctx)->surface_dma(2),
-			REGS(m_ctx)->surface_dma(3),
-		};
-		return
-		{
-			rsx::get_address(m_ctx, offset_color[0], context_dma_color[0]),
-			rsx::get_address(m_ctx, offset_color[1], context_dma_color[1]),
-			rsx::get_address(m_ctx, offset_color[2], context_dma_color[2]),
-			rsx::get_address(m_ctx, offset_color[3], context_dma_color[3]),
-		};
-	}
-
-	u32 graph_engine::get_zeta_surface_address() const
-	{
-		u32 m_context_dma_z = REGS(m_ctx)->surface_z_dma();
-		u32 offset_zeta = REGS(m_ctx)->surface_z_offset();
-		return rsx::get_address(m_ctx, offset_zeta, m_context_dma_z);
-	}
-
 	void graph_engine::get_framebuffer_layout(rsx::framebuffer_creation_context context, framebuffer_layout &layout)
 	{
+		const auto previous_aa = layout.aa_mode;
+		const auto previous_raster = layout.raster_type;
+		const auto previous_target = layout.target;
+		auto& memory = m_ctx->fb.memory_sources;
+		const auto previous_memory = memory;
 		layout = {};
+		memory = {};
 
 		layout.ignore_change = true;
 		layout.width = REGS(m_ctx)->surface_clip_width();
@@ -188,6 +163,7 @@ namespace rsx
 		// NOTE: rtt_config_no_attachments is intentionally not reset.
 		m_ctx->graphics_state.clear(rsx::rtt_config_contested | rsx::rtt_config_valid);
 		m_ctx->fb.current_context = context;
+		m_ctx->fb.masked_alias_suffix = false;
 
 		if (layout.width == 0 || layout.height == 0)
 		{
@@ -198,8 +174,18 @@ namespace rsx
 		//const u16 clip_x = REGS(m_ctx)->surface_clip_origin_x();
 		//const u16 clip_y = REGS(m_ctx)->surface_clip_origin_y();
 
-		layout.color_addresses = get_color_surface_addresses();
-		layout.zeta_address = get_zeta_surface_address();
+		for (u32 i = 0; i < layout.color_addresses.size(); ++i)
+		{
+			const u32 offset = REGS(m_ctx)->surface_offset(i);
+			const u32 dma = REGS(m_ctx)->surface_dma(i);
+			const u32 ea = rsx::get_address(m_ctx, offset, dma);
+			layout.color_addresses[i] = ea;
+			memory.color[i] = {offset, dma, ea};
+		}
+		const u32 zeta_offset = REGS(m_ctx)->surface_z_offset();
+		const u32 zeta_dma = REGS(m_ctx)->surface_z_dma();
+		layout.zeta_address = rsx::get_address(m_ctx, zeta_offset, zeta_dma);
+		memory.zeta = {zeta_offset, zeta_dma, layout.zeta_address};
 		layout.zeta_pitch = REGS(m_ctx)->surface_z_pitch();
 		layout.color_pitch =
 		{
@@ -545,19 +531,28 @@ namespace rsx
 			if (auto clip_type = REGS(m_ctx)->window_clip_type())
 				rsx_log.error("Unknown window clip type 0x%X", clip_type);
 
-			for (const auto &index : rsx::utility::get_rtt_indexes(layout.target))
+			const auto shift_source = [](u32& address, framebuffer_memory_source& source, u64 bytes)
 			{
-				if (layout.color_addresses[index])
+				if (!address)
+					return;
+				const u64 shifted_ea = u64(address) + bytes;
+				const u64 shifted_offset = u64(source.offset) + bytes;
+				address = static_cast<u32>(shifted_ea); // retain the legacy raster math
+				if (shifted_ea > UINT32_MAX || shifted_offset > UINT32_MAX)
+					source = {}; // wrapped addresses cannot prove an IO origin
+				else
 				{
-					const u32 window_offset_bytes = (layout.actual_color_pitch[index] * window_offset_y) + (color_texel_size * window_offset_x);
-					layout.color_addresses[index] += window_offset_bytes;
+					source.ea = address;
+					source.offset = static_cast<u32>(shifted_offset);
 				}
-			}
+			};
 
-			if (layout.zeta_address)
-			{
-				layout.zeta_address += (layout.actual_zeta_pitch * window_offset_y) + (depth_texel_size * window_offset_x);
-			}
+			for (const auto index : rsx::utility::get_rtt_indexes(layout.target))
+				shift_source(layout.color_addresses[index], memory.color[index],
+					u64(layout.actual_color_pitch[index]) * window_offset_y + u64(color_texel_size) * window_offset_x);
+
+			shift_source(layout.zeta_address, memory.zeta,
+				u64(layout.actual_zeta_pitch) * window_offset_y + u64(depth_texel_size) * window_offset_x);
 		}
 
 		if ((window_clip_width && window_clip_width < layout.width) ||
@@ -571,14 +566,54 @@ namespace rsx
 		layout.aa_factors[0] = aa_factor_u;
 		layout.aa_factors[1] = aa_factor_v;
 
+		// A masked-out trailing output does not need an attachment if
+		// its bytes alias another attachment. Never remove a middle MRT:
+		// packed host bindings must not shift an active fragment output.
+		// Clear has its own write masks and must keep its original layout.
+		if (context == rsx::framebuffer_creation_context::context_draw &&
+			layout.raster_type == rsx::surface_raster_type::linear)
+		{
+			const u32 rows = u32(layout.height) * aa_factor_v;
+			const u32 color_width = u32(layout.width) * color_texel_size;
+			const rsx::surface_row_span zeta{layout.actual_zeta_pitch,
+				u32(layout.width) * depth_texel_size, rows};
+			for (usz i = mrt_buffers.size(); i > 0; --i)
+			{
+				const auto slot = mrt_buffers[static_cast<u32>(i - 1)];
+				const auto address = layout.color_addresses[slot];
+				if (!address)
+					continue;
+				// Do not rely solely on the packed RSX mask index where
+				// native backends refer to the guest slot directly.
+				if (layout.color_write_enabled[slot] || REGS(m_ctx)->color_write_enabled(slot))
+					break;
+				const rsx::surface_row_span color{layout.actual_color_pitch[slot], color_width, rows};
+				bool aliases = layout.zeta_address && color.intersects(address, zeta, layout.zeta_address);
+				for (usz earlier = 0; earlier + 1 < i && !aliases; ++earlier)
+				{
+					const auto other_slot = mrt_buffers[static_cast<u32>(earlier)];
+					const auto other_address = layout.color_addresses[other_slot];
+					const rsx::surface_row_span other{layout.actual_color_pitch[other_slot], color_width, rows};
+					aliases = other_address && color.intersects(address, other, other_address);
+				}
+				if (!aliases)
+					break;
+				layout.color_addresses[slot] = 0;
+				m_ctx->fb.masked_alias_suffix = true;
+				m_ctx->graphics_state.set(rsx::rtt_config_contested);
+			}
+		}
+
 		// Log this to frame stats
 		if (layout.target != rsx::surface_target::none)
 		{
 			m_ctx->stats.framebuffer_stats.add(layout.width, layout.height, aa_mode);
 		}
 
-		// Check if anything has changed
-		bool really_changed = false;
+		// Sample count alone does not distinguish programmable patterns,
+		// and a raster or slot change can invalidate the same addresses.
+		bool really_changed = previous_aa != layout.aa_mode ||
+			previous_raster != layout.raster_type || previous_target != layout.target;
 
 		for (u8 i = 0; i < rsx::limits::color_buffers_count; ++i)
 		{
@@ -590,8 +625,10 @@ namespace rsx
 
 			if (layout.color_addresses[i])
 			{
-				if (m_ctx->fb.surface_info[i].width != layout.width ||
+				if (previous_memory.color[i] != memory.color[i] ||
+					m_ctx->fb.surface_info[i].width != layout.width ||
 					m_ctx->fb.surface_info[i].height != layout.height ||
+					m_ctx->fb.surface_info[i].pitch != layout.actual_color_pitch[i] ||
 					m_ctx->fb.surface_info[i].color_format != layout.color_format ||
 					m_ctx->fb.surface_info[i].samples != sample_count)
 				{
@@ -607,7 +644,10 @@ namespace rsx
 			if (layout.zeta_address == m_ctx->fb.depth_surface_info.address &&
 				layout.depth_format == m_ctx->fb.depth_surface_info.depth_format &&
 				sample_count == m_ctx->fb.depth_surface_info.samples &&
-				(!layout.zeta_address || (m_ctx->fb.depth_surface_info.width == layout.width && m_ctx->fb.depth_surface_info.height == layout.height)))
+				(!layout.zeta_address || (previous_memory.zeta == memory.zeta &&
+					m_ctx->fb.depth_surface_info.width == layout.width &&
+					m_ctx->fb.depth_surface_info.height == layout.height &&
+					m_ctx->fb.depth_surface_info.pitch == layout.actual_zeta_pitch)))
 			{
 				// Same target is reused
 				return;
@@ -770,9 +810,10 @@ namespace rsx
 				}
 
 				const auto new_state = evaluate_color_buffer_state();
-				if (!old_state && new_state)
+				if (m_ctx->fb.masked_alias_suffix || (!old_state && new_state))
 				{
-					// Color buffers now in use
+					// A per-slot enable can make an omitted alias live
+					// even while some other color buffer was already in use.
 					m_ctx->graphics_state.set(rsx::rtt_config_dirty);
 				}
 			}

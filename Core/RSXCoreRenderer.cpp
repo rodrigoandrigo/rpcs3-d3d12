@@ -264,7 +264,8 @@ namespace rsx
 		case rsx::surface_color_format::r5g6b5:
 		{
 			rsx::get_rgb565_clear_color(clear_r, clear_g, clear_b, clear_a);
-			full_mask = ((state.color_mask & RSX_GCM_CLEAR_COLOR_RGB_MASK) == RSX_GCM_CLEAR_COLOR_RGB_MASK);
+			state.color_mask &= RSX_GCM_CLEAR_COLOR_RGB_MASK;
+			full_mask = state.color_mask == RSX_GCM_CLEAR_COLOR_RGB_MASK;
 			break;
 		}
 		case rsx::surface_color_format::x1r5g5b5_o1r5g5b5:
@@ -495,6 +496,12 @@ namespace rsx
 		m_ctx->graphics_state.clear(rsx::pipeline_state::invalidate_pipeline_bits);
 	}
 
+	void core_renderer::resolve_draw_programs_after_rebind()
+	{
+		resolve_programs();
+		resolve_pipeline_state();
+	}
+
 	void core_renderer::refresh_program_state()
 	{
 		const auto renderer = RSX(m_ctx)->renderer();
@@ -681,6 +688,11 @@ namespace rsx
 		// Groups decoded here stay dirty until the next executed draw.
 		decode_draw_state();
 		decode_clear_state(regs, arg, m_ctx->draw_state.clear);
+		// A decoded color-only no-op cannot require a native framebuffer.
+		// In particular, don't try to bind overlapping color attachments
+		// when the selected format has no writable channel in this mask.
+		if (!m_ctx->draw_state.clear.color_mask && !(arg & RSX_GCM_CLEAR_DEPTH_STENCIL_MASK))
+			return;
 
 		u8 fb_context = rsx::framebuffer_creation_context::context_draw;
 		if (arg & RSX_GCM_CLEAR_COLOR_RGBA_MASK) fb_context |= rsx::framebuffer_creation_context::context_clear_color;

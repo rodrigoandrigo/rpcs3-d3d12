@@ -49,13 +49,47 @@ namespace rsx
 		bool ignore_change;
 	};
 
+	// Runtime sidecar: the original DMA target and offset that produced
+	// an effective address. Do not serialize it with framebuffer_layout;
+	// it is reconstructed from the registers on configuration.
+	struct framebuffer_memory_source
+	{
+		u32 offset = 0;
+		u32 dma = umax;
+		u32 ea = 0;
+
+		bool is_main_for(u32 address) const
+		{
+			return ea && ea == address &&
+				(dma == CELL_GCM_LOCATION_MAIN || dma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER);
+		}
+
+		bool is_local_for(u32 address) const
+		{
+			return ea && ea == address &&
+				(dma == CELL_GCM_LOCATION_LOCAL || dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
+		}
+
+		bool operator==(const framebuffer_memory_source&) const = default;
+	};
+
+	struct framebuffer_memory_sources
+	{
+		std::array<framebuffer_memory_source, 4> color{};
+		framebuffer_memory_source zeta{};
+	};
+
 	// Per-context framebuffer configuration as decoded from the surface registers
 	struct framebuffer_state
 	{
 		gcm_framebuffer_info surface_info[limits::color_buffers_count];
 		gcm_framebuffer_info depth_surface_info;
 		framebuffer_layout layout{};
+		framebuffer_memory_sources memory_sources{};
 		framebuffer_creation_context current_context = context_draw;
 		bool zcull_surface_active = false;
+		// A zero-write suffix was omitted because it aliases an active
+		// attachment. A per-target mask change must revisit the layout.
+		bool masked_alias_suffix = false;
 	};
 }

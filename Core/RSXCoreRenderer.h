@@ -36,6 +36,10 @@ namespace rsx
 		// Resolves the program state again from the new descriptors. The backend keeps the programs it has bound.
 		void refresh_program_state();
 
+		// The backend changed the framebuffer images after the ordinary
+		// draw decode. Resolve textures and programs before selecting its PSO.
+		void resolve_draw_programs_after_rebind();
+
 		// Renderer configuration has changed. Replace the backend.
 		void on_renderer_changed();
 
