@@ -1,6 +1,7 @@
 #pragma once
 #include "D3D12ResourceStates.h"
 #include "D3D12MSAA.h"
+#include "D3D12TransferCompute.h"
 #include <array>
 #include <span>
 #include <utility>
@@ -17,6 +18,7 @@ struct restored_surface
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
     std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, 8> stencil_planes{};
     UINT draw_count = 0;
+    std::array<std::shared_ptr<gpu_transfer>,2> converted{};
 };
 
 enum class zeta_restore_planes { all, depth_only, stencil_only };
@@ -132,27 +134,34 @@ inline UINT64 raw_zeta_upload_bytes(const raw_zeta_restore_plan& plan, zeta_rest
 inline std::shared_ptr<restored_surface> restore_raw_zeta(ID3D12Device* device, ID3D12GraphicsCommandList* commands,
     ID3D12Resource* destination, const raw_zeta_restore_plan& plan, std::span<const std::byte> pixels,
     std::span<const std::byte> stencil, zeta_restore_planes selection = zeta_restore_planes::all,
-    ID3D12Resource* reserved_upload = nullptr)
+    ID3D12Resource* reserved_upload = nullptr, const guest_surface_source* encoded = nullptr)
 {
     const bool stencil_only = selection == zeta_restore_planes::stencil_only;
     const bool depth_only = selection == zeta_restore_planes::depth_only;
     const auto texels = std::size_t(plan.width) * plan.height;
-    if (!plan.bytes || !texels || pixels.size() != (stencil_only ? 0 : texels * plan.depth_word) ||
+    if (!plan.bytes || !texels || (!encoded && (pixels.size() != (stencil_only ? 0 : texels * plan.depth_word) ||
         stencil.size() != (!depth_only && plan.plane_count == 2 ? texels : 0) ||
-        (selection != zeta_restore_planes::all && plan.plane_count != 2))
+        (selection != zeta_restore_planes::all && plan.plane_count != 2))))
         throw std::invalid_argument("Invalid raw Z/S restore payload");
     auto result = std::make_shared<restored_surface>();
     const UINT64 base = stencil_only ? plan.planes[1].Offset : 0;
     const auto bytes = raw_zeta_upload_bytes(plan, selection);
-    ensure(bytes);
+    if(!bytes)throw std::invalid_argument("Invalid raw Z/S plane selection");
     if (reserved_upload)
     {
         const auto desc = reserved_upload->GetDesc();
-        ensure(desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc.Width == bytes);
+        if(desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||desc.Width!=bytes)throw std::invalid_argument("Invalid reserved Z/S upload");
         result->upload = reserved_upload;
     }
-    else
+    else if(!encoded)
         result->upload = allocate_surface_reload_upload(device, bytes);
+    if(encoded){
+        for(UINT plane=stencil_only?1u:0u;plane<(depth_only?1u:plan.plane_count);++plane)
+            result->converted[plane]=prepare_gpu_upload(device,*encoded,plane?transfer_codec::stencil4:encoded->codec,
+                plan.width,plan.height,plane?1:plan.depth_word,plan.planes[plane].Footprint.RowPitch,
+                    result->converted[0]?result->converted[0]->input.Get():reserved_upload&&reserved_upload->GetDesc().Width>=((encoded->bytes.size()+3)&~usz(3))?reserved_upload:nullptr);
+        for(auto& work:result->converted)if(work)record_gpu_transfer(commands,*work);
+    }else{
     void* data = nullptr;
     const D3D12_RANGE no_read{};
     readback_check(result->upload->Map(0, &no_read, &data));
@@ -173,6 +182,7 @@ inline std::shared_ptr<restored_surface> restore_raw_zeta(ID3D12Device* device, 
         }
     }
     result->upload->Unmap(0, nullptr);
+    }
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition = {destination, stencil_only ? 1u : depth_only ? 0u : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -182,10 +192,10 @@ inline std::shared_ptr<restored_surface> restore_raw_zeta(ID3D12Device* device, 
     for (UINT i = stencil_only ? 1u : 0u; i < (depth_only ? 1u : plan.plane_count); ++i)
     {
         D3D12_TEXTURE_COPY_LOCATION from{}, to{};
-        from.pResource = result->upload.Get();
+        from.pResource = encoded?result->converted[i]->output.Get():result->upload.Get();
         from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         from.PlacedFootprint = plan.planes[i];
-        from.PlacedFootprint.Offset -= base;
+        from.PlacedFootprint.Offset = encoded?0:from.PlacedFootprint.Offset-base;
         to.pResource = destination;
         to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         to.SubresourceIndex = i;
@@ -310,7 +320,7 @@ inline void fill_reserved_color_reload(const prepared_color_reload& prepared, st
 inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
     ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
     DXGI_FORMAT typed_format, std::span<const std::byte> pixels,
-    std::span<const std::byte> stencil = {}, sample_pipeline_cache* cache = nullptr)
+    std::span<const std::byte> stencil = {}, sample_pipeline_cache* cache = nullptr, const guest_surface_source* encoded = nullptr)
 {
     using Microsoft::WRL::ComPtr;
     auto result = std::make_shared<restored_surface>();
@@ -320,8 +330,8 @@ inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
     if (count != 1 && count != 2 && count != 4) throw std::invalid_argument("Unsupported surface sample count");
     const UINT sx = count == 1 ? 1 : 2, sy = count == 4 ? 2 : 1;
     const UINT width = UINT(desc.Width) * sx, height = desc.Height * sy;
-    const bool has_stencil = !stencil.empty();
-    if (has_stencil && (!depth || stencil.size() != std::size_t(width) * height))
+    const bool has_stencil = encoded?encoded->has_stencil:!stencil.empty();
+    if (has_stencil && (!depth || (!encoded&&stencil.size() != std::size_t(width) * height)))
         throw std::invalid_argument("Invalid surface stencil grid");
     D3D12_RESOURCE_DESC input{};
     input.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -351,7 +361,7 @@ inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
     }
     else
         device->GetCopyableFootprints(&input, 0, 1, 0, &footprints[0], &rows[0], &row_bytes[0], &sizes[0]);
-    if (pixels.size() != row_bytes[0] * rows[0]) throw std::invalid_argument("Invalid surface pixel grid");
+    if (!encoded&&pixels.size() != row_bytes[0] * rows[0]) throw std::invalid_argument("Invalid surface pixel grid");
     if (has_stencil)
     {
         input.Format = DXGI_FORMAT_R8_UINT;
@@ -367,6 +377,11 @@ inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
         : UINT64(footprints[0].Footprint.RowPitch) * rows[0];
     buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
     buffer.SampleDesc.Count = 1; buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if(encoded){
+        for(UINT plane=0;plane<(has_stencil?2u:1u);++plane)
+            result->converted[plane]=prepare_gpu_upload(device,*encoded,plane?transfer_codec::stencil4:encoded->codec,
+                width,height,UINT(row_bytes[plane]/width),footprints[plane].Footprint.RowPitch,plane?result->converted[0]->input.Get():nullptr);
+    }else{
     heap.Type = D3D12_HEAP_TYPE_UPLOAD;
     readback_check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(result->upload.GetAddressOf())));
@@ -380,9 +395,11 @@ inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
                 bytes.data() + std::size_t(y) * row_bytes[plane], std::size_t(row_bytes[plane]));
     }
     result->upload->Unmap(0, nullptr);
+    }
     if (exact_typed_color)
     {
-        record_raw_color_copy(commands, destination, result->upload.Get(), raw.placed);
+        if(encoded)record_gpu_transfer(commands,*result->converted[0]);
+        record_raw_color_copy(commands, destination, encoded?result->converted[0]->output.Get():result->upload.Get(), raw.placed);
         return result;
     }
     D3D12_DESCRIPTOR_HEAP_DESC dh{};
@@ -416,6 +433,7 @@ inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
         if (!values[value]) { values[value] = true; ++unique_values; }
         stencil_bits |= value;
     }
+    if(encoded&&has_stencil){unique_values=256;stencil_bits=255;}
     if (!has_stencil) values[0] = true;
     // Dense stencil images need at most one depth pass and eight masked
     // stencil passes, rather than a full-screen pass for each of 256 values.
@@ -490,8 +508,10 @@ inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
     for (UINT plane = 0; plane < (has_stencil ? 2u : 1u); ++plane)
     {
         auto* image = plane ? result->stencil.Get() : result->pixels.Get();
-        D3D12_TEXTURE_COPY_LOCATION source{}; source.pResource = result->upload.Get();
+        if(encoded)record_gpu_transfer(commands,*result->converted[plane]);
+        D3D12_TEXTURE_COPY_LOCATION source{}; source.pResource = encoded?result->converted[plane]->output.Get():result->upload.Get();
         source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; source.PlacedFootprint = footprints[plane];
+        if(encoded)source.PlacedFootprint.Offset=0;
         D3D12_TEXTURE_COPY_LOCATION target{}; target.pResource = image;
         target.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         commands->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);

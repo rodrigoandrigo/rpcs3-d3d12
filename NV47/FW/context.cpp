@@ -125,6 +125,12 @@ namespace rsx
 			*first = range;
 		}
 
+		bool has_exact_vm_loss(const tile_io_invalidations& losses, const utils::address_range32& range)
+		{
+			return !losses.all && std::any_of(losses.ranges.begin(), losses.ranges.begin() + losses.count,
+				[&](const auto& loss) { return loss.start <= range.start && loss.end >= range.end; });
+		}
+
 		void add_io_page(tile_io_invalidations& ranges, u32 ea)
 		{
 			if (ea != umax)
@@ -219,12 +225,22 @@ namespace rsx
 			for (const auto& range : *result.new_ranges)
 				add_io_invalidation(physical, range);
 		const u32 affected = (1u << slot) | tiles_overlapping_physical_ranges_locked(physical);
-		const auto& protected_local = m_local_write_tile_footprint ? m_local_write_tile_footprint : m_local_write_range;
-		const auto intersects_local_writer = [&](const auto& range) { return range.overlaps(*protected_local); };
-		const bool blocks_local_writer = protected_local &&
-			(any_mapped_tile_range(*this, descriptor, intersects_local_writer) ||
-			 (m_local_write_tile_footprint && any_mapped_tile_range(*this, tile, intersects_local_writer)));
-		if ((affected & m_active_tile_writers) || blocks_local_writer)
+		const bool blocks_local_writer = std::any_of(m_local_writers.begin(), m_local_writers.end(), [&](const auto& writer)
+		{
+			const auto& protected_local = writer.protected_range();
+			if (!protected_local)
+				return false;
+			const auto intersects_writer = [&](const auto& range) { return range.overlaps(*protected_local); };
+			return any_mapped_tile_range(*this, descriptor, intersects_writer) ||
+				(writer.tile_footprint && any_mapped_tile_range(*this, tile, intersects_writer));
+		});
+		const bool blocks_main_linear_writer = m_main_linear_write_range && descriptor.bound && descriptor.size &&
+			descriptor.location == CELL_GCM_LOCATION_MAIN && u64(descriptor.offset) + descriptor.size <= (1ull << 32) &&
+			(utils::address_range32::start_length(m_main_linear_write_io, m_main_linear_write_range->length())
+				.overlaps(utils::address_range32::start_length(descriptor.offset, descriptor.size)) ||
+			 any_mapped_tile_range(*this, descriptor,
+				[&](const auto& range) { return range.overlaps(*m_main_linear_write_range); }));
+		if ((affected & m_active_tile_writers) || blocks_local_writer || blocks_main_linear_writer)
 		{
 			tile_mapping_changes blocked;
 			blocked.blocked = true;
@@ -291,7 +307,7 @@ namespace rsx
 		const u32 count = (physical_envelope.end >> 20) - first + 1;
 		if (count > tile_write_vm_losses::max_buckets)
 			return {};
-		m_lost_tile_backing[live->slot] = {0, first, count};
+		m_lost_tile_backing[live->slot] = {0, first, count, physical_envelope.start, physical_envelope.end};
 		m_active_tile_writers |= bit;
 		return tile_write_mapping_lease(*this, live->slot, live->revision, ea, io_offset);
 	}
@@ -305,21 +321,23 @@ namespace rsx
 
 	fw_device_state::local_write_mapping_lease::local_write_mapping_lease(local_write_mapping_lease&& other) noexcept
 		: m_fw(std::exchange(other.m_fw, nullptr)), m_revision(other.m_revision),
-		  m_pitch(other.m_pitch), m_row_bytes(other.m_row_bytes)
+		  m_slot(other.m_slot), m_pitch(other.m_pitch), m_row_bytes(other.m_row_bytes)
 	{
 	}
 
 	fw_device_state::local_write_mapping_lease::~local_write_mapping_lease()
 	{
 		if (m_fw)
-			m_fw->release_local_write_mapping();
+			m_fw->release_local_write_mapping(m_slot);
 	}
 
 	std::optional<fw_device_state::local_write_mapping_lease> fw_device_state::acquire_local_write_mapping(
 		u32 local_offset, const utils::address_range32& range, u32 tile_pitch, u32 row_bytes)
 	{
 		std::lock_guard lock(m_tile_mapping_mutex);
-		if (m_local_write_range)
+		const auto slot = std::find_if(m_local_writers.begin(), m_local_writers.end(),
+			[](const auto& writer) { return !writer.range; });
+		if (slot == m_local_writers.end())
 			return {};
 		const auto footprint = tile_pitch ? transparent_local_tile_locked(local_offset, range, tile_pitch, row_bytes) :
 			std::optional<utils::address_range32>{};
@@ -330,42 +348,92 @@ namespace rsx
 		const u32 count = (range.end >> 20) - first + 1;
 		if (count > tile_write_vm_losses::max_buckets)
 			return {};
-		m_local_write_range = range;
-		m_local_write_tile_footprint = footprint;
-		m_lost_local_backing = {};
-		m_local_write_revision = ++m_tile_revision_clock;
-		return local_write_mapping_lease(*this, m_local_write_revision, tile_pitch, row_bytes);
+		const auto page_envelope = [](const auto& bytes)
+		{
+			return utils::address_range32::start_end(bytes.start & ~4095u, bytes.end | 4095u);
+		};
+		const auto proposed = page_envelope(footprint ? *footprint : range);
+		for (const auto& writer : m_local_writers)
+			if (const auto& existing = writer.protected_range(); existing && proposed.overlaps(page_envelope(*existing)))
+				return {};
+		*slot = {range, footprint, ++m_tile_revision_clock, {}};
+		return local_write_mapping_lease(*this, slot->revision, static_cast<u32>(slot - m_local_writers.begin()),
+			tile_pitch, row_bytes);
 	}
 
-	void fw_device_state::release_local_write_mapping()
+	void fw_device_state::release_local_write_mapping(u32 slot)
 	{
 		std::lock_guard lock(m_tile_mapping_mutex);
-		m_local_write_range.reset();
-		m_local_write_tile_footprint.reset();
-		m_local_write_revision = 0;
-		m_lost_local_backing = {};
+		m_local_writers[slot] = {};
 	}
 
-	bool fw_device_state::local_write_overlaps_locked(const tile_io_invalidations& ranges) const
+	fw_device_state::main_linear_write_lease::main_linear_write_lease(main_linear_write_lease&& other) noexcept
+		: m_fw(std::exchange(other.m_fw, nullptr)), m_revision(other.m_revision)
 	{
-		const auto& locked = m_local_write_tile_footprint ? m_local_write_tile_footprint : m_local_write_range;
-		return locked && (ranges.all ||
-			std::any_of(ranges.ranges.begin(), ranges.ranges.begin() + ranges.count,
-				[&](const auto& range) { return range.overlaps(*locked); }));
+	}
+
+	fw_device_state::main_linear_write_lease::~main_linear_write_lease()
+	{
+		if (m_fw)
+			m_fw->release_main_linear_write();
+	}
+
+	std::optional<fw_device_state::main_linear_write_lease> fw_device_state::acquire_main_linear_write(
+		u32 io_offset, const utils::address_range32& range)
+	{
+		std::lock_guard lock(m_tile_mapping_mutex);
+		if (m_main_linear_write_range || !matches_unaliased_linear_main_range_locked(io_offset, range) ||
+			(range.end >> 20) - (range.start >> 20) >= tile_write_vm_losses::max_buckets)
+			return {};
+		m_main_linear_write_range = range;
+		m_main_linear_write_io = io_offset;
+		m_main_linear_write_revision = ++m_tile_revision_clock;
+		m_lost_main_linear_backing = {};
+		return main_linear_write_lease(*this, m_main_linear_write_revision);
+	}
+
+	void fw_device_state::release_main_linear_write()
+	{
+		std::lock_guard lock(m_tile_mapping_mutex);
+		m_main_linear_write_range.reset();
+		m_main_linear_write_io = 0;
+		m_main_linear_write_revision = 0;
+		m_lost_main_linear_backing = {};
+	}
+
+	bool fw_device_state::linear_write_overlaps_locked(const tile_io_invalidations& ranges) const
+	{
+		const auto overlaps = [&](const auto& locked)
+		{
+			return locked && (ranges.all ||
+				std::any_of(ranges.ranges.begin(), ranges.ranges.begin() + ranges.count,
+					[&](const auto& range) { return range.overlaps(*locked); }));
+		};
+		return overlaps(m_main_linear_write_range) ||
+			std::any_of(m_local_writers.begin(), m_local_writers.end(),
+				[&](const auto& writer) { return overlaps(writer.protected_range()); });
 	}
 
 	void fw_device_state::reset_tile_translation_locked()
 	{
 		// A savestate restore is never evidence of selectively lost pages.
 		m_lost_tile_backing = {};
+		m_main_linear_write_revision = 0;
+		m_lost_main_linear_backing = {};
 		// Invalidate the lease without letting another writer acquire
 		// the slot while the previous handle still has authority.
-		m_local_write_revision = 0;
-		m_lost_local_backing = {};
+		for (auto& writer : m_local_writers)
+		{
+			writer.revision = 0;
+			writer.losses = {};
+		}
 		advance_tile_revisions_locked(all_tile_slots);
 		m_tile_io_invalidations.count = 0;
 		m_tile_io_invalidations.all = true;
 		m_tile_io_pending.release(true);
+		m_local_vm_backing_invalidations = {};
+		m_local_vm_backing_invalidations.all = true;
+		m_local_vm_backing_pending.release(true);
 	}
 
 	void fw_device_state::advance_tile_revisions_locked(u32 affected)
@@ -465,12 +533,14 @@ namespace rsx
 				add_io_page(physical, next);
 			}
 		}
+		if (!physical.all && !physical.count)
+			return true; // No forward or reverse mapping changes.
 		u32 affected = affected_main_tiles(tiles, first_io, count, [&](u32 io)
 		{
 			return iomap_table.ea[io] != ((first_ea + io - first_io) << 20);
 		});
 		affected |= tiles_overlapping_physical_ranges_locked(physical);
-		if ((affected & m_active_tile_writers) || local_write_overlaps_locked(physical))
+		if ((affected & m_active_tile_writers) || linear_write_overlaps_locked(physical))
 			return false;
 		// Include the changed EA pages even when no tile slots were
 		// affected: a renderer can still cache their linear contents.
@@ -482,6 +552,15 @@ namespace rsx
 			const u32 io_page = first_io + i;
 			const u32 ea_page = first_ea + i;
 			const u32 prev_ea = iomap_table.ea[io_page];
+			if (prev_ea == (ea_page << 20))
+			{
+				// The forward entry is already correct. An alias earlier
+				// in this batch may have changed the reverse owner, so
+				// fix that if needed without temporarily dropping it.
+				if (iomap_table.io[ea_page] != (io_page << 20))
+					iomap_table.io[ea_page].release(io_page << 20);
+				continue;
+			}
 			iomap_table.ea[io_page].release(ea_page << 20);
 			// A later alias or an earlier page in this batch can
 			// already own the reverse entry. Only clear our own.
@@ -503,9 +582,11 @@ namespace rsx
 		tile_io_invalidations physical;
 		for (u32 i = 0; i < count && !physical.all; ++i)
 			add_io_page(physical, iomap_table.ea[first_io + i]);
+		if (!physical.all && !physical.count)
+			return true; // Already unmapped; keep existing snapshot stamps.
 		const u32 affected = tiles_overlapping_physical_ranges_locked(physical) |
 			affected_main_tiles(tiles, first_io, count, [&](u32 io) { return iomap_table.ea[io] != umax; });
-		if ((affected & m_active_tile_writers) || local_write_overlaps_locked(physical))
+		if ((affected & m_active_tile_writers) || linear_write_overlaps_locked(physical))
 			return false;
 		auto interpretations = physical;
 		collect_tile_io_ranges_locked(affected, interpretations);
@@ -533,15 +614,114 @@ namespace rsx
 			return false;
 		std::lock_guard lock(m_tile_mapping_mutex);
 		const auto range = utils::address_range32::start_length(address, size);
-		if (!m_local_write_range || !m_local_write_range->overlaps(range))
-			return false;
-		if (m_local_write_revision)
+		// Queue exact guest loss for cache consumers even without a lease.
+		// Return true only to the existing lease-specific eager notifier.
+		add_io_invalidation(m_local_vm_backing_invalidations, range);
+		m_local_vm_backing_pending.release(true);
+		bool affected = false;
+		for (auto& writer : m_local_writers)
 		{
-			const auto& owned = *m_local_write_range;
-			add_io_invalidation(m_lost_local_backing, utils::address_range32::start_end(
-				std::max(owned.start, range.start), std::min(owned.end, range.end)));
+			if (!writer.range || !writer.range->overlaps(range))
+				continue;
+			affected = true;
+			if (writer.revision)
+				add_io_invalidation(writer.losses, utils::address_range32::start_end(
+					std::max(writer.range->start, range.start), std::min(writer.range->end, range.end)));
 		}
-		return true;
+		return affected;
+	}
+
+	std::optional<tile_io_invalidations> fw_device_state::take_local_vm_backing_invalidations()
+	{
+		if (!m_local_vm_backing_pending.load())
+			return {};
+		std::lock_guard lock(m_tile_mapping_mutex);
+		if (!m_local_vm_backing_invalidations.count && !m_local_vm_backing_invalidations.all)
+			return {};
+		const auto result = m_local_vm_backing_invalidations;
+		m_local_vm_backing_invalidations = {};
+		m_local_vm_backing_pending.release(false);
+		return result;
+	}
+
+	void fw_device_state::record_main_vm_losses_locked(const utils::address_range32& removed)
+	{
+		constexpr u32 page_shift = 20;
+		constexpr u32 page_size = 1u << page_shift;
+		const u32 first = removed.start >> page_shift;
+		const u32 last = removed.end >> page_shift;
+		const auto owned_part = [](u32 page, u32 first_byte, u32 last_byte)
+		{
+			const u32 begin = page << page_shift;
+			return utils::address_range32::start_end(
+				std::max(begin, first_byte), std::min(begin | (page_size - 1), last_byte));
+		};
+		const auto fully_lost = [&](const auto& covered)
+		{
+			return removed.start <= covered.start && removed.end >= covered.end;
+		};
+
+		// The VM stamp is per 1 MiB bucket. Even if an edge loss is
+		// outside the texels, a surviving byte in that bucket has no
+		// unchanged stamp. Whole interior buckets, on the other hand,
+		// may be skipped with the same evidence as an aligned unmap.
+		if (m_main_linear_write_revision && m_main_linear_write_range && !m_lost_main_linear_backing.all)
+		{
+			const auto& owned = *m_main_linear_write_range;
+			const u32 end = std::min(last, owned.end >> page_shift);
+			for (u32 page = std::max(first, owned.start >> page_shift); page <= end; ++page)
+			{
+				const auto covered = owned_part(page, owned.start, owned.end);
+				if (has_exact_vm_loss(m_lost_main_linear_backing, covered))
+					continue; // the original generation in this bucket already died
+				// For a linear owner the envelope can start or end
+				// inside a bucket. Only bytes that the owner covered
+				// need to be dead to skip this bucket entirely.
+				if (!fully_lost(covered))
+				{
+					m_lost_main_linear_backing = {};
+					m_lost_main_linear_backing.all = true;
+					break;
+				}
+				add_io_invalidation(m_lost_main_linear_backing, covered);
+			}
+		}
+		for (u32 slot = 0; slot < limits::tiles_count; ++slot)
+		{
+			if (!(m_active_tile_writers & (1u << slot)))
+				continue;
+			auto& claim = m_lost_tile_backing[slot];
+			const u32 end = std::min(last + 1, claim.first + claim.count);
+			for (u32 page = std::max(first, claim.first); page < end; ++page)
+			{
+				const u64 bit = 1ull << (page - claim.first);
+				if (claim.destroyed & bit)
+					continue; // later allocations cannot revive original bytes
+				if (!fully_lost(owned_part(page, claim.envelope_begin, claim.envelope_end)))
+				{
+					claim = {}; // retain the handle, revoke its proof
+					break;
+				}
+				claim.destroyed |= bit;
+			}
+		}
+	}
+
+	void fw_device_state::record_partial_main_vm_unmap(u32 address, u32 size)
+	{
+		if (!size || ((address | size) & 0xfffff) == 0 ||
+			u64(address) + size > constants::local_mem_base)
+			return;
+		std::lock_guard lock(m_tile_mapping_mutex);
+		const auto removed = utils::address_range32::start_length(address, size);
+		tile_io_invalidations physical;
+		add_io_invalidation(physical, removed);
+		record_main_vm_losses_locked(removed);
+		const u32 affected = tiles_overlapping_physical_ranges_locked(physical);
+		auto interpretations = physical;
+		collect_tile_io_ranges_locked(affected, interpretations);
+		advance_tile_revisions_locked(affected);
+		queue_tile_io_ranges_locked(interpretations);
 	}
 
 	fw_device_state::guest_io_unmap_mask fw_device_state::unmap_whole_io_pages_for_guest(u32 first_ea, u32 count)
@@ -554,18 +734,10 @@ namespace rsx
 
 		std::lock_guard lock(m_tile_mapping_mutex);
 		const u32 end_ea = first_ea + count;
-		for (u32 slot = 0; slot < limits::tiles_count; ++slot)
-		{
-			if (!(m_active_tile_writers & (1u << slot)))
-				continue;
-			auto& loss = m_lost_tile_backing[slot];
-			const u32 end = std::min(end_ea, loss.first + loss.count);
-			for (u32 page = std::max(first_ea, loss.first); page < end; ++page)
-				loss.destroyed |= 1ull << (page - loss.first);
-		}
-
 		tile_io_invalidations physical;
-		add_io_invalidation(physical, utils::address_range32::start_length(first_ea * page_size, count * page_size));
+		const auto destroyed = utils::address_range32::start_length(first_ea * page_size, count * page_size);
+		add_io_invalidation(physical, destroyed);
+		record_main_vm_losses_locked(destroyed);
 		const u32 affected = tiles_overlapping_physical_ranges_locked(physical);
 		auto interpretations = physical;
 		collect_tile_io_ranges_locked(affected, interpretations);
@@ -598,6 +770,21 @@ namespace rsx
 		tile_io_invalidations physical;
 		add_io_page(physical, ea);
 		constexpr u32 io_page_mask = (1u << 20) - 1;
+		const auto& owned = m_main_linear_write_range;
+		auto& losses = m_lost_main_linear_backing;
+		if (m_main_linear_write_revision && owned && !losses.all &&
+			owned->overlaps(utils::address_range32::start_length(ea, 1u << 20)))
+		{
+			// A legacy IO event is not VM-loss evidence. Accept only
+			// what the earlier exact VM notification already proved.
+			const auto covered = utils::address_range32::start_end(
+				std::max(ea, owned->start), std::min(ea | io_page_mask, owned->end));
+			if (!has_exact_vm_loss(losses, covered))
+			{
+				losses = {};
+				losses.all = true;
+			}
+		}
 		if (io == umax || (io & io_page_mask) || iomap_table.ea[io >> 20] != ea)
 		{
 			// An old reverse entry can point at an IO page that
@@ -709,7 +896,7 @@ namespace rsx
 		return whole;
 	}
 
-	bool fw_device_state::tile_mapping_read_guard::matches_linear_main_range(u32 io_offset,
+	bool fw_device_state::matches_linear_main_range_locked(u32 io_offset,
 		const utils::address_range32& range) const
 	{
 		constexpr u64 io_page = 1ull << 20;
@@ -717,7 +904,7 @@ namespace rsx
 			u64(io_offset) + range.length() > (1ull << 32))
 			return false;
 		const auto io = utils::address_range32::start_length(io_offset, range.length());
-		if (m_fw.overlaps_main_io_tile_locked(io) || m_fw.overlaps_main_memory_tile_locked(range))
+		if (overlaps_main_io_tile_locked(io) || overlaps_main_memory_tile_locked(range))
 			return false;
 
 		// Verify at each crossed IO page, not just at the first byte.
@@ -726,19 +913,69 @@ namespace rsx
 		for (u64 offset = io.start; offset <= io.end; offset = (offset & ~(io_page - 1)) + io_page)
 		{
 			const u32 ea = static_cast<u32>(u64(range.start) + offset - io.start);
-			if (m_fw.iomap_table.get_addr(static_cast<u32>(offset)) != ea ||
-				m_fw.iomap_table.io[ea >> 20] != static_cast<u32>(offset & ~(io_page - 1)))
+			if (iomap_table.get_addr(static_cast<u32>(offset)) != ea ||
+				iomap_table.io[ea >> 20] != static_cast<u32>(offset & ~(io_page - 1)))
 				return false;
 		}
 		return true;
 	}
 
+	bool fw_device_state::matches_unaliased_linear_main_range_locked(u32 io_offset,
+		const utils::address_range32& range) const
+	{
+		return matches_linear_main_range_locked(io_offset, range) &&
+			!main_io_points_into_locked(range, io_offset >> 20,
+				static_cast<u32>((u64(io_offset) + range.length() - 1) >> 20));
+	}
+
+	bool fw_device_state::tile_mapping_read_guard::matches_linear_main_range(u32 io_offset,
+		const utils::address_range32& range) const
+	{
+		return m_fw.matches_linear_main_range_locked(io_offset, range);
+	}
+
 	bool fw_device_state::tile_mapping_read_guard::matches_unaliased_linear_main_range(u32 io_offset,
 		const utils::address_range32& range) const
 	{
-		return matches_linear_main_range(io_offset, range) &&
-			!m_fw.main_io_points_into_locked(range, io_offset >> 20,
-				static_cast<u32>((u64(io_offset) + range.length() - 1) >> 20));
+		return m_fw.matches_unaliased_linear_main_range_locked(io_offset, range);
+	}
+
+	bool fw_device_state::tile_mapping_read_guard::matches_unowned_linear_main_range(u32 io_offset,
+		const utils::address_range32& range) const
+	{
+		const auto& writer = m_fw.m_main_linear_write_range;
+		return (!writer || !writer->overlaps(range)) &&
+			m_fw.matches_unaliased_linear_main_range_locked(io_offset, range);
+	}
+
+	std::optional<tile_io_invalidations> fw_device_state::tile_mapping_read_guard::main_linear_vm_losses(
+		const main_linear_write_lease& lease, u32 io_offset, const utils::address_range32& range) const
+	{
+		const auto& owned = m_fw.m_main_linear_write_range;
+		if (lease.m_fw != &m_fw || !m_fw.m_main_linear_write_revision ||
+			lease.m_revision != m_fw.m_main_linear_write_revision || !owned ||
+			owned->start != range.start || owned->end != range.end || io_offset != m_fw.m_main_linear_write_io)
+			return {};
+		const auto& losses = m_fw.m_lost_main_linear_backing;
+		if (losses.all)
+			return {};
+		const auto unchanged = [&](u64 begin, u64 end)
+		{
+			return begin >= end || m_fw.matches_unaliased_linear_main_range_locked(
+				static_cast<u32>(u64(io_offset) + begin - range.start),
+				utils::address_range32::start_end(static_cast<u32>(begin), static_cast<u32>(end - 1)));
+		};
+		u64 cursor = range.start;
+		for (usz i = 0; i < losses.count; ++i)
+		{
+			const auto& loss = losses.ranges[i];
+			if (!unchanged(cursor, loss.start))
+				return {};
+			cursor = u64(loss.end) + 1;
+		}
+		if (!unchanged(cursor, u64(range.end) + 1))
+			return {};
+		return losses;
 	}
 
 	bool fw_device_state::tile_mapping_read_guard::matches_linear_local_range(u32 local_offset,
@@ -750,17 +987,29 @@ namespace rsx
 	bool fw_device_state::tile_mapping_read_guard::matches_unowned_linear_local_range(u32 local_offset,
 		const utils::address_range32& range) const
 	{
-		const auto& writer = m_fw.m_local_write_range;
-		return (!writer || !writer->overlaps(range)) &&
+		const bool unowned = std::none_of(m_fw.m_local_writers.begin(), m_fw.m_local_writers.end(),
+			[&](const auto& writer) { return writer.range && writer.range->overlaps(range); });
+		return unowned &&
 			m_fw.matches_linear_local_range_locked(local_offset, range) && !m_fw.main_io_points_into_locked(range);
+	}
+
+	std::optional<utils::address_range32> fw_device_state::tile_mapping_read_guard::unowned_transparent_local_tile_envelope(
+		u32 local_offset, const utils::address_range32& range, u32 pitch, u32 row_bytes) const
+	{
+		const auto envelope = m_fw.transparent_local_tile_locked(local_offset, range, pitch, row_bytes);
+		if (!envelope || std::any_of(m_fw.m_local_writers.begin(), m_fw.m_local_writers.end(), [&](const auto& writer)
+		{
+			const auto& live = writer.protected_range();
+			return live && live->overlaps(*envelope);
+		}))
+			return {};
+		return envelope;
 	}
 
 	bool fw_device_state::tile_mapping_read_guard::matches_unowned_transparent_local_tile(u32 local_offset,
 		const utils::address_range32& range, u32 pitch, u32 row_bytes) const
 	{
-		const auto envelope = m_fw.transparent_local_tile_locked(local_offset, range, pitch, row_bytes);
-		const auto& writer = m_fw.m_local_write_tile_footprint ? m_fw.m_local_write_tile_footprint : m_fw.m_local_write_range;
-		return envelope && (!writer || !writer->overlaps(*envelope));
+		return unowned_transparent_local_tile_envelope(local_offset, range, pitch, row_bytes).has_value();
 	}
 
 	std::optional<utils::address_range32> fw_device_state::transparent_local_tile_locked(u32 local_offset,
@@ -855,12 +1104,13 @@ namespace rsx
 	std::optional<tile_io_invalidations> fw_device_state::tile_mapping_read_guard::local_vm_losses(
 		const local_write_mapping_lease& lease, u32 local_offset, const utils::address_range32& range) const
 	{
-		const auto& live = m_fw.m_local_write_range;
-		if (lease.m_fw != &m_fw || !m_fw.m_local_write_revision ||
-			lease.m_revision != m_fw.m_local_write_revision || !live ||
-			range.start != live->start || range.end != live->end)
+		if (lease.m_fw != &m_fw || lease.m_slot >= m_fw.m_local_writers.size())
 			return {};
-		if (const auto& owned_tile = m_fw.m_local_write_tile_footprint)
+		const auto& writer = m_fw.m_local_writers[lease.m_slot];
+		if (!writer.revision || lease.m_revision != writer.revision || !writer.range ||
+			range.start != writer.range->start || range.end != writer.range->end)
+			return {};
+		if (const auto& owned_tile = writer.tile_footprint)
 		{
 			const auto tile = m_fw.transparent_local_tile_locked(local_offset, range, lease.m_pitch, lease.m_row_bytes);
 			if (!tile || tile->start != owned_tile->start || tile->end != owned_tile->end)
@@ -868,7 +1118,7 @@ namespace rsx
 		}
 		else if (!m_fw.matches_linear_local_range_locked(local_offset, range))
 			return {};
-		return m_fw.m_lost_local_backing;
+		return writer.losses;
 	}
 
 	bool fw_device_state::main_io_points_into_locked(const utils::address_range32& range,

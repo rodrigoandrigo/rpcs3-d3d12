@@ -55,9 +55,24 @@ private:
             throw std::invalid_argument("Invalid guest protection range");
         return {input.address & ~4095u, (std::uint64_t(input.address) + input.size + 4095) & ~4095ull};
     }
-    std::mutex mutex;
+    mutable std::mutex mutex;
     std::unordered_map<std::uint64_t, watch> watches;
     std::size_t exclusive_count = 0;
+    struct indexed_surface {std::uint64_t begin,end,key,prefix_end;};
+    mutable std::vector<indexed_surface> surface_index;
+    mutable bool surface_index_dirty=true;
+    void index_surfaces() const
+    {
+        if(!surface_index_dirty)return;
+        std::vector<indexed_surface> next;
+        for(const auto& [key,entry]:watches)
+            if(entry.surface)entry.visit([&](interval p){next.push_back({p.begin,p.end,key,0});});
+        std::sort(next.begin(),next.end(),[](const auto& a,const auto& b){return a.begin<b.begin;});
+        std::uint64_t end=0;
+        for(auto& entry:next){end=(std::max)(end,entry.end);entry.prefix_end=end;}
+        surface_index=std::move(next);surface_index_dirty=false;
+    }
+
     std::function<void(std::uint32_t, std::uint64_t, guest_protection)> apply;
     template <typename F>
     void visit_protection_runs(std::uint64_t begin, std::uint64_t end, F&& visit) const
@@ -127,6 +142,11 @@ private:
         if (found != watches.end() && found->second == next)
             return;
 
+        // Protection-only changes do not change spatial ownership.
+        if(found==watches.end() ? next.surface :
+            (found->second.surface!=next.surface || ((next.surface || found->second.surface) &&
+            (found->second.first!=next.first || found->second.additional!=next.additional))))
+            surface_index_dirty=true;
         std::optional<watch> old;
         if (found != watches.end())
         {
@@ -237,6 +257,7 @@ public:
 
         watches.reserve(watches.size() + candidates.size());
         watches.merge(candidates);
+        surface_index_dirty=true;
         exclusive_count += claims.size();
         std::size_t attempted = 0;
         try
@@ -329,6 +350,7 @@ public:
         });
         if (!changed)
             return false;
+        surface_index_dirty=true;
         if (surviving.empty())
         {
             watches.erase(it);
@@ -348,6 +370,7 @@ public:
         std::lock_guard lock(mutex);
         const auto found = watches.find(key);
         if (found == watches.end()) return;
+        if(found->second.surface)surface_index_dirty=true;
         auto watch = std::move(found->second);
         watches.erase(found);
         if (watch.exclusive) --exclusive_count;
@@ -367,25 +390,30 @@ public:
         });
         return covered;
     }
-    std::vector<std::uint64_t> surface_hits(std::uint32_t address, std::uint32_t size)
+    std::vector<std::uint64_t> surface_hits(std::uint32_t address, std::uint32_t size) const
     {
         std::lock_guard lock(mutex);
         std::vector<std::uint64_t> result;
         const auto end = std::uint64_t(address) + size;
         if (!size || end > (1ull << 32))
             return result;
-        for (const auto& [key, entry] : watches)
-        {
-            if (!entry.surface) continue;
-            bool hit = false;
-            entry.visit([&](interval page) { hit |= page.begin < end && page.end > address; });
-            if (hit) result.push_back(key);
-        }
+        index_surfaces();
+        // Exclude all intervals beginning after the request, then skip every
+        // prefix whose maximum endpoint is at/before the requested start.
+        const auto last=std::lower_bound(surface_index.begin(),surface_index.end(),end,
+            [](const auto& entry,std::uint64_t point){return entry.begin<point;});
+        const auto first=std::upper_bound(surface_index.begin(),last,std::uint64_t(address),
+            [](std::uint64_t point,const auto& entry){return point<entry.prefix_end;});
+        for(auto it=first;it!=last;++it)
+            if(it->end>address)result.push_back(it->key);
+        std::sort(result.begin(),result.end());
+        result.erase(std::unique(result.begin(),result.end()),result.end());
         return result;
     }
     void clear()
     {
         std::lock_guard lock(mutex);
+        surface_index.clear();surface_index_dirty=true;
         auto old = std::move(watches);
         watches.clear();
         exclusive_count = 0;

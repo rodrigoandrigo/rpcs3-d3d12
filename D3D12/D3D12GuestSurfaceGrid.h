@@ -2,6 +2,7 @@
 
 #include "D3D12ResolutionScale.h"
 #include "D3D12Formats.h"
+#include "D3D12TransferCompute.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/RSX/Common/TextureUtils.h"
 #include "Emu/RSX/Common/surface_row_span.hpp"
@@ -302,11 +303,6 @@ namespace d3d12
 		});
 	}
 
-	struct decoded_guest_grid
-	{
-		std::vector<std::byte> pixels;
-		std::vector<std::byte> stencil;
-	};
 
 	inline u64 commit_guest_grid(u32 address, std::span<const std::byte> bytes, u32 pitch, u32 rows,
 		guest_color_overlay excluded = {}, u64 pixel_size = 1)
@@ -853,60 +849,31 @@ namespace d3d12
 		return bytes.size() / 4 * ((writes.depth ? 3 : 0) + (writes.stencil_mask ? 1 : 0));
 	}
 
-	// The other plane is already authoritative on the GPU. Import only
-	// the selected bytes from the validated, unscaled Z24 guest grid.
-	inline decoded_guest_grid decode_native_z24_plane(ID3D12Resource* image, u32 address, u32 pitch,
-		rsx::surface_depth_format2 format, bool stencil_only)
-	{
-		const auto desc = image->GetDesc();
-		const auto extent = guest_size(image);
-		ensure(desc.SampleDesc.Count == 1 && desc.Width == extent.width && desc.Height == extent.height &&
-			rsx::is_depth_stencil_format(format));
-		const rsx::surface_row_span layout{pitch, u32(extent.width) * 4, extent.height};
-		const u64 bytes = layout.occupied_bytes();
-		if (!bytes || bytes > UINT32_MAX || bytes > (1ull << 32) - address ||
-			!vm::check_addr(address, vm::page_readable, ::narrow<u32>(bytes)))
-			throw std::runtime_error("Invalid or unmapped RSX guest surface before planar D3D12 restore");
-		const auto* source = vm::get_super_ptr<std::byte>(address);
-		const bool floating = format == rsx::surface_depth_format2::z24s8_float;
-		decoded_guest_grid grid;
-		auto& plane = stencil_only ? grid.stencil : grid.pixels;
-		const u32 out_word = stencil_only ? 1 : 4;
-		plane.resize(u64(extent.width) * extent.height * out_word);
-		for (u32 y = 0; y < extent.height; ++y)
-		{
-			const auto* row = source + u64(y) * pitch;
-			auto* dest = plane.data() + u64(y) * extent.width * out_word;
-			if (stencil_only)
-				for (u32 x = 0; x < extent.width; ++x)
-					dest[x] = row[x * 4 + 3];
-			else
-				for (u32 x = 0; x < extent.width; ++x)
-				{
-					const auto* texel = row + x * 4;
-					const u32 z24 = (std::to_integer<u32>(texel[0]) << 16) |
-						(std::to_integer<u32>(texel[1]) << 8) | std::to_integer<u32>(texel[2]);
-					const u32 native = floating ? z24 << 7 : z24;
-					std::memcpy(dest + x * 4, &native, 4);
-				}
-		}
-		return grid;
-	}
-
-	// The caller must make guest memory authoritative before decoding. Do
-	// not detach a watch or bypass a dirty GPU owner merely to get bytes.
-	inline void decode_packed_guest_color(std::span<std::byte> guest, rsx::surface_color_format color_format)
-	{
-		const usz component = guest_color_component_bytes(color_format);
-		ensure(component && guest.size() % component == 0);
-		for (usz i = 0; i < guest.size(); i += component)
-			std::reverse(guest.begin() + i, guest.begin() + i + component);
-	}
-
-	inline decoded_guest_grid decode_guest_grid(ID3D12Resource* image, u32 address, u32 pitch,
+    inline guest_surface_source describe_guest_source(ID3D12Resource* image,std::span<const std::byte> bytes,
+        rsx::surface_color_format color,rsx::surface_depth_format2 depth,bool is_depth,bool raw_integer=false)
+    {
+        const auto extent=guest_size(image);const UINT count=image->GetDesc().SampleDesc.Count;
+        guest_surface_source source{bytes,extent.width*(count>1?2:1),extent.height*(count>1?count/2:1),0,count};
+        using C=transfer_codec;
+        if(!is_depth){source.stride=rsx::get_format_block_size_in_bytes(color);const auto component=guest_color_component_bytes(color);source.codec=component==4?C::swap32:component==2?C::swap16:C::copy;}
+        else{
+            source.stride=(depth==rsx::surface_depth_format2::z16_uint||depth==rsx::surface_depth_format2::z16_float)?2:4;
+            source.has_stencil=source.stride==4;
+            source.codec=depth==rsx::surface_depth_format2::z16_uint?(raw_integer?C::swap16:C::guest_unorm16):
+                depth==rsx::surface_depth_format2::z16_float?C::guest_e4m12:
+                depth==rsx::surface_depth_format2::z24s8_float?C::guest_float24:(raw_integer?C::guest_raw24:C::guest_unorm24);
+        }
+        return source;
+    }
+    inline bool guest_z24_float_in_unit_range(std::span<const std::byte> bytes)
+    {
+        // Eligibility validation only; decoding and pixel storage remain on GPU.
+        for(usz i=0;i<bytes.size();i+=4){const auto a=std::to_integer<unsigned>(bytes[i]);if(a>0x7f||(a==0x7f&&(bytes[i+1]!=std::byte{}||bytes[i+2]!=std::byte{})))return false;}return true;
+    }
+	inline std::vector<std::byte> snapshot_guest_grid(ID3D12Resource* image, u32 address, u32 pitch,
 		rsx::surface_color_format color_format, rsx::surface_depth_format2 depth_format, bool is_depth,
 		guest_color_overlay overlay = {}, std::span<const guest_color_overlay> ordered_overlays = {},
-		u8 raw_depth_word = 0)
+		u8 raw_depth_word = 0, unsigned selected_plane = 0)
 	{
 		const auto desc = image->GetDesc();
 		const u32 sx = desc.SampleDesc.Count > 1 ? 2 : 1;
@@ -952,57 +919,12 @@ namespace d3d12
 					std::memcpy(guest.data() + packed + cursor, source + pitched + cursor, first - cursor);
 				cursor = (u64(part.x) + part.width) * pixel_size;
 			}
-			if (cursor < length)
-				std::memcpy(guest.data() + packed + cursor, source + pitched + cursor, length - cursor);
+            if(selected_plane){
+                ensure(is_depth&&pixel_size==4&&!overlay&&ordered_overlays.empty());
+                for(u64 i=0;i<length;i+=4){const u64 lane=selected_plane==2?3:0;const usz count=selected_plane==2?1:3;std::memcpy(guest.data()+packed+i+lane,source+pitched+i+lane,count);}
+            }else if(cursor<length)std::memcpy(guest.data()+packed+cursor,source+pitched+cursor,length-cursor);
 		});
 
-		std::vector<std::byte> pixels, stencil;
-		if (!is_depth)
-		{
-			decode_packed_guest_color(guest, color_format);
-			pixels = std::move(guest);
-		}
-		else
-		{
-			pixels.resize(width * rows * (raw_depth_word ? raw_depth_word : 4));
-			if (pixel_size == 4) stencil.resize(width * rows);
-			for (usz i = 0; i < width * rows; ++i)
-			{
-				u32 value = (u32(std::to_integer<u8>(guest[i * pixel_size])) << 8) | std::to_integer<u8>(guest[i * pixel_size + 1]);
-				float depth;
-				if (pixel_size == 4)
-				{
-					value = (value << 8) | std::to_integer<u8>(guest[i * 4 + 2]);
-					stencil[i] = guest[i * 4 + 3];
-					if (raw_depth_word == 4)
-					{
-						std::memcpy(pixels.data() + i * 4, &value, 4);
-						continue;
-					}
-					if (depth_format == rsx::surface_depth_format2::z24s8_float)
-					{ const u32 bits = value << 7; std::memcpy(&depth, &bits, 4); }
-					else depth = float(double(value) / 16777215.);
-				}
-				else if (raw_depth_word == 2)
-				{
-					const u16 word = static_cast<u16>(value);
-					std::memcpy(pixels.data() + i * 2, &word, 2);
-					continue;
-				}
-				else if (depth_format == rsx::surface_depth_format2::z16_float)
-					depth = rsx::get_depth_clear_value(depth_format, value);
-				else depth = float(value) / 65535.f;
-				std::memcpy(pixels.data() + i * 4, &depth, 4);
-			}
-		}
-		if (extent.width != desc.Width || extent.height != desc.Height)
-		{
-			pixels = resize_guest_grid(pixels, extent.width, extent.height, UINT(desc.Width), desc.Height,
-				is_depth ? 4 : UINT(pixel_size), desc.SampleDesc.Count);
-			if (!stencil.empty())
-				stencil = resize_guest_grid(stencil, extent.width, extent.height, UINT(desc.Width), desc.Height,
-					1, desc.SampleDesc.Count);
-		}
-		return {std::move(pixels), std::move(stencil)};
-	}
+        return guest;
+    }
 }

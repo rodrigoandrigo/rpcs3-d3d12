@@ -40,13 +40,15 @@ namespace rsx
 		bool blocked = false; // no descriptor changed or notifications to send
 	};
 
-	// Only confirmed destruction of complete 1 MiB VM buckets can
-	// contribute bits to this mask. An RSX IO unmap is not destruction.
+	// A bit proves loss of every claimed physical byte in one 1 MiB
+	// bucket. At either edge the owner may cover only part of it.
+	// An RSX IO unmap alone is not evidence of VM backing loss.
 	struct tile_write_vm_losses
 	{
 		static constexpr u32 max_buckets = 33;
 		u64 destroyed = 0;
 		u32 first = 0, count = 0;
+		u32 envelope_begin = 0, envelope_end = 0;
 		bool operator==(const tile_write_vm_losses&) const = default;
 	};
 
@@ -82,9 +84,14 @@ namespace rsx
 		guest_io_unmap_mask unmap_whole_io_pages_for_guest(u32 first_ea, u32 count);
 		u32 unmap_io_page_for_guest(u32 ea_page);
 		bool record_local_vm_unmap(u32 address, u32 size);
+		void record_partial_main_vm_unmap(u32 address, u32 size);
 
 		// Consumed at a backend safe point, never via callbacks inside VM.
 		std::optional<tile_io_invalidations> take_tile_io_invalidations();
+		// VM backing losses are distinct from tile interpretation changes.
+		// Overflow/reset require conservative cache invalidation, never
+		// inference that a GPU owner's backing was destroyed.
+		std::optional<tile_io_invalidations> take_local_vm_backing_invalidations();
 
 		// Long-lived write-owner interlock, not a held mutex. It prevents
 		// guest bind/rebind and IO syscalls from changing the owned tile
@@ -123,7 +130,7 @@ namespace rsx
 			const contiguous_tile_mapping& plan, const utils::address_range32& ea, u32 io_offset,
 			const utils::address_range32& physical_envelope);
 
-		// One provisional CPU-linear LOCAL writer (plain or transparent tile). This interlock protects
+		// Two disjoint CPU-linear LOCAL writers (plain or transparent tiles). This interlock protects
 		// interpretation only; users must still claim guest pages and prove VM backing.
 		class tile_mapping_read_guard;
 		class local_write_mapping_lease
@@ -132,10 +139,10 @@ namespace rsx
 			friend class tile_mapping_read_guard;
 			fw_device_state* m_fw;
 			u64 m_revision;
-			u32 m_pitch, m_row_bytes;
+			u32 m_slot, m_pitch, m_row_bytes;
 
-			local_write_mapping_lease(fw_device_state& fw, u64 revision, u32 pitch, u32 row_bytes) noexcept
-				: m_fw(&fw), m_revision(revision), m_pitch(pitch), m_row_bytes(row_bytes)
+			local_write_mapping_lease(fw_device_state& fw, u64 revision, u32 slot, u32 pitch, u32 row_bytes) noexcept
+				: m_fw(&fw), m_revision(revision), m_slot(slot), m_pitch(pitch), m_row_bytes(row_bytes)
 			{
 			}
 
@@ -150,6 +157,26 @@ namespace rsx
 		// The guest range, not the entire tile, is owned for writes.
 		std::optional<local_write_mapping_lease> acquire_local_write_mapping(
 			u32 local_offset, const utils::address_range32& range, u32 tile_pitch = 0, u32 row_bytes = 0);
+
+		// One private linear MAIN writer. Pin VM backing and claim
+		// guest pages separately before touching the guest payload.
+		class main_linear_write_lease
+		{
+			friend struct fw_device_state;
+			friend class tile_mapping_read_guard;
+			fw_device_state* m_fw;
+			u64 m_revision;
+
+			main_linear_write_lease(fw_device_state& fw, u64 revision) noexcept : m_fw(&fw), m_revision(revision) {}
+		public:
+			main_linear_write_lease(const main_linear_write_lease&) = delete;
+			main_linear_write_lease& operator=(const main_linear_write_lease&) = delete;
+			main_linear_write_lease(main_linear_write_lease&& other) noexcept;
+			~main_linear_write_lease();
+		};
+
+		std::optional<main_linear_write_lease> acquire_main_linear_write(u32 io_offset,
+			const utils::address_range32& range);
 
 		// Acquire only after any physical-page lease needed for I/O. While
 		// held, do not acquire VM/reservation/engine/backend locks, dispatch
@@ -176,14 +203,19 @@ namespace rsx
 			// linear MAIN range, with no tiled interpretation of either.
 			bool matches_linear_main_range(u32 io_offset, const utils::address_range32& range) const;
 			bool matches_unaliased_linear_main_range(u32 io_offset, const utils::address_range32& range) const;
+			bool matches_unowned_linear_main_range(u32 io_offset, const utils::address_range32& range) const;
 			// Validate LOCAL provenance and the absence of a bound tile
 			// under the same guard as the CPU transfer.
 			bool matches_linear_local_range(u32 local_offset, const utils::address_range32& range) const;
 			bool matches_unowned_linear_local_range(u32 local_offset, const utils::address_range32& range) const;
+			std::optional<utils::address_range32> unowned_transparent_local_tile_envelope(u32 local_offset,
+				const utils::address_range32& range, u32 pitch, u32 row_bytes) const;
 			bool matches_unowned_transparent_local_tile(u32 local_offset,
 				const utils::address_range32& range, u32 pitch, u32 row_bytes = 0) const;
 			bool matches_unowned_adjacent_transparent_local_tiles(u32 local_offset,
 				const utils::address_range32& range, u32 pitch, u32 row_bytes) const;
+			std::optional<tile_io_invalidations> main_linear_vm_losses(const main_linear_write_lease& lease,
+				u32 io_offset, const utils::address_range32& range) const;
 			std::optional<tile_io_invalidations> local_vm_losses(const local_write_mapping_lease& lease,
 				u32 local_offset, const utils::address_range32& range) const;
 			std::optional<tile_write_vm_losses> vm_losses(const tile_write_mapping_lease& lease,
@@ -209,19 +241,39 @@ namespace rsx
 		std::array<u64, limits::tiles_count> m_tile_revisions{};
 		atomic_t<bool> m_tile_io_pending = false;
 		tile_io_invalidations m_tile_io_invalidations;
+		atomic_t<bool> m_local_vm_backing_pending = false;
+		tile_io_invalidations m_local_vm_backing_invalidations;
 
-		std::optional<utils::address_range32> m_local_write_range;
-		std::optional<utils::address_range32> m_local_write_tile_footprint;
-		u64 m_local_write_revision = 0;
-		tile_io_invalidations m_lost_local_backing{};
+		struct local_write_slot
+		{
+			std::optional<utils::address_range32> range;
+			std::optional<utils::address_range32> tile_footprint;
+			u64 revision = 0;
+			tile_io_invalidations losses{};
 
-		void release_local_write_mapping();
+			const std::optional<utils::address_range32>& protected_range() const noexcept
+			{
+				return tile_footprint ? tile_footprint : range;
+			}
+		};
+		std::array<local_write_slot, 2> m_local_writers{};
+
+		std::optional<utils::address_range32> m_main_linear_write_range;
+		u32 m_main_linear_write_io = 0;
+		u64 m_main_linear_write_revision = 0;
+		tile_io_invalidations m_lost_main_linear_backing{};
+
+		void record_main_vm_losses_locked(const utils::address_range32& removed);
+		void release_main_linear_write();
+		bool linear_write_overlaps_locked(const tile_io_invalidations& ranges) const;
+		bool matches_linear_main_range_locked(u32 io_offset, const utils::address_range32& range) const;
+		bool matches_unaliased_linear_main_range_locked(u32 io_offset, const utils::address_range32& range) const;
+		void release_local_write_mapping(u32 slot);
 		bool matches_linear_local_range_locked(u32 local_offset, const utils::address_range32& range) const;
 		std::optional<utils::address_range32> transparent_local_tile_locked(u32 local_offset,
 			const utils::address_range32& range, u32 pitch, u32 row_bytes) const;
 		bool main_io_points_into_locked(const utils::address_range32& range,
 			u32 first_proven_page = 1, u32 last_proven_page = 0) const;
-		bool local_write_overlaps_locked(const tile_io_invalidations& ranges) const;
 		void release_tile_write_mapping(u32 slot);
 		std::optional<tile_write_vm_losses> tile_vm_losses_locked(const tile_write_mapping_lease& lease,
 			const contiguous_tile_mapping& plan, const utils::address_range32& ea, u32 io_offset) const;

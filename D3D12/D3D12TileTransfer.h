@@ -7,6 +7,7 @@
 #include "Emu/RSX/Common/surface_row_span.hpp"
 #include "Emu/RSX/Common/tiled_dma_copy.hpp"
 #include "Emu/RSX/NV47/FW/context.h"
+#include "Emu/RSX/Core/RSXReservationLock.hpp"
 
 namespace d3d12
 {
@@ -347,6 +348,106 @@ namespace d3d12
 		return copies;
 	}
 
+	// Compare a subrange to the original backing, using MAIN bucket
+	// or LOCAL page indexing. This checks identity, not write authority.
+	inline bool linear_backing_revisions_match(const vm::mapped_range_pin& pin,
+		const utils::address_range32& range, std::span<const u64> revisions, bool main, u32 address, u32 size)
+	{
+		const u32 shift = main ? vm::mapped_range_pin::backing_shift : vm::mapped_range_pin::video_backing_shift;
+		const u32 page_size = 1u << shift;
+		const u64 end = u64(address) + size;
+		if (!range.valid() || !size || address < range.start || end > u64(range.end) + 1)
+			return false;
+		const u32 first_page = range.start >> shift;
+		for (u64 cursor = address; cursor < end;)
+		{
+			const u64 next = std::min(end, (cursor & ~(u64(page_size) - 1)) + page_size);
+			const auto index = (cursor >> shift) - first_page;
+			u64 revision = 0;
+			const auto begin = static_cast<u32>(cursor), length = static_cast<u32>(next - cursor);
+			const std::span<u64> output(&revision, 1);
+			const bool ok = main ? pin.read_private_backing_revisions(begin, length, output)
+				: pin.read_private_video_backing_revisions(begin, length, output);
+			if (!ok || index >= revisions.size() || revision != revisions[index])
+				return false;
+			cursor = next;
+		}
+		return true;
+	}
+
+	struct linear_vm_survivor_spans
+	{
+		std::array<utils::address_range32, 8> ranges{};
+		usz count = 0;
+		bool pin_capacity_exceeded = false;
+	};
+
+	// Require whole original backing units (MAIN 1 MiB, LOCAL 4 KiB),
+	// clipped only at the owner's outer envelope. A 4 KiB-aligned
+	// MAIN loss alone cannot prove that the old backing bucket died.
+	// Validate even when no surviving byte will be written.
+	inline std::optional<linear_vm_survivor_spans> plan_linear_vm_survivor_spans(
+		const utils::address_range32& envelope, const rsx::tile_io_invalidations& losses, bool main)
+	{
+		if (!envelope.valid() || losses.all || losses.count > losses.ranges.size())
+			return {};
+		const u32 shift = main ? vm::mapped_range_pin::backing_shift : vm::mapped_range_pin::video_backing_shift;
+		const u64 mask = (1ull << shift) - 1;
+		linear_vm_survivor_spans result{};
+		const auto append = [&](u64 begin, u64 end)
+		{
+			if (begin == end)
+				return;
+			if (result.count == result.ranges.size())
+			{
+				result.pin_capacity_exceeded = true;
+				return;
+			}
+			result.ranges[result.count++] = utils::address_range32::start_end(
+				static_cast<u32>(begin), static_cast<u32>(end - 1));
+		};
+		u64 cursor = envelope.start;
+		const u64 limit = u64(envelope.end) + 1;
+		for (usz i = 0; i < losses.count; ++i)
+		{
+			const auto& loss = losses.ranges[i];
+			const u64 end = u64(loss.end) + 1;
+			if (!loss.valid() || loss.start < cursor || end > limit ||
+				(loss.start != envelope.start && (loss.start & mask)) ||
+				(end != limit && (end & mask)))
+				return {};
+			append(cursor, loss.start);
+			cursor = end;
+		}
+		append(cursor, limit);
+		return result;
+	}
+
+	// If the full surviving envelope is too fragmented to pin at once,
+	// only pin pages containing selected writes. The caller must first
+	// validate the entire loss journal and remove every destroyed run.
+	inline std::optional<linear_vm_survivor_spans> plan_linear_publication_write_spans(
+		const utils::address_range32& envelope, std::span<const tile_transfer_run> copies, bool main)
+	{
+		if (!envelope.valid() || copies.empty())
+			return {};
+		linear_vm_survivor_spans result{};
+		const auto pages = transfer_run_watch_ranges(copies);
+		const usz capacity = main ? 4 : result.ranges.size();
+		if (pages.empty() || pages.size() > capacity)
+			return {};
+		for (const auto& page : pages)
+		{
+			const u64 begin = std::max<u64>(page.address, envelope.start);
+			const u64 end = std::min(u64(page.address) + page.size, u64(envelope.end) + 1);
+			if (begin >= end)
+				return {};
+			result.ranges[result.count++] = utils::address_range32::start_end(
+				static_cast<u32>(begin), static_cast<u32>(end - 1));
+		}
+		return result;
+	}
+
 	// VM removes whole host guest pages. The firmware clips its journal
 	// to the LOCAL envelope, so a clipped boundary can be inside the
 	// first/last page but may not bisect one of these page-local runs.
@@ -568,7 +669,10 @@ namespace d3d12
 			return false;
 		const u32 span = static_cast<u32>(bytes);
 		const vm::mapped_range_pin pin(address, span, false);
-		if (!pinned_private_guest_backing(pin, {address, span}))
+		// This is a single pinned copy, not a persistent MAIN tile
+		// stamp. Its caller's byte budget applies, not the stamp's
+		// fixed 33-bucket storage capacity.
+		if (!pin.has_private_backing(address, span))
 			return false;
 		const auto mapping = fw.read_tile_mapping();
 		const auto range = utils::address_range32::start_length(address, span);
@@ -896,7 +1000,7 @@ namespace d3d12
 	// discard from a failed pin, a lost reverse alias or a new allocation.
 	inline std::optional<tiled_survivor_transfer> scatter_tiled_vm_survivors(const rsx::fw_device_state& fw,
 		const rsx::fw_device_state::tile_write_mapping_lease& lease, const tile_transfer_plan& plan,
-		const tile_transfer_backing_stamp& stamp, std::span<const std::byte> packed,
+		const tile_transfer_backing_stamp& stamp, guest_pages& pages, u64 key, std::span<const std::byte> packed,
 		const rsx::surface_byte_authority& authority, std::optional<rsx::surface_grid_rect> dirty_rect = {},
 		std::optional<tiled_sample_writes> samples = {})
 	{
@@ -907,7 +1011,9 @@ namespace d3d12
 		const auto observed = fw.read_tile_mapping().vm_losses(lease, plan.tile, plan.logical_range, plan.io_offset);
 		const u32 count = vm::mapped_range_pin::backing_revision_count(stamp.address, stamp.bytes);
 		if (!observed || !observed->destroyed || !count || count > limit ||
-			observed->first != stamp.address >> vm::mapped_range_pin::backing_shift || observed->count != count)
+			observed->first != stamp.address >> vm::mapped_range_pin::backing_shift || observed->count != count ||
+			observed->envelope_begin != stamp.address ||
+			u64(observed->envelope_end) + 1 != u64(stamp.address) + stamp.bytes)
 			return {};
 
 		std::array<utils::address_range32, limit> survivors{};
@@ -925,6 +1031,16 @@ namespace d3d12
 		if (dirty_rect && !selected)
 			return {};
 		const auto writes = std::span<const tile_transfer_run>(selected ? *selected : plan.physical_runs);
+		if (std::any_of(writes.begin(), writes.end(), [&](const auto& run) { return !lost(bucket(run)); }))
+		{
+			std::vector<tile_transfer_run> surviving_runs;
+			for (const auto& run : plan.physical_runs)
+				if (!lost(bucket(run)))
+					surviving_runs.push_back(run);
+			const auto watched = transfer_run_watch_ranges(surviving_runs);
+			if (watched.empty() || !pages.has_exclusive_surface_ranges(key, watched))
+				return {};
+		}
 		for (const auto& run : writes)
 		{
 			const u32 index = bucket(run);
@@ -932,6 +1048,43 @@ namespace d3d12
 				result.destroyed_payload_bytes += run.length;
 			else
 				survivors[index].set_min_max(utils::address_range32::start_length(run.address, run.length));
+		}
+
+		// Acquire exact MAIN reservation blocks before VM pins. Skip
+		// destroyed buckets entirely; never lock a gap across an unmap.
+		std::optional<rsx::exact_main_reservation> reservation;
+		if (g_cfg.core.rsx_accurate_res_access)
+		{
+			rsx::main_reservation_spans reservation_ranges{};
+			usz used = 0;
+			bool new_window = true;
+			for (u32 i = 0; i < count; ++i)
+			{
+				if (lost(i))
+				{
+					new_window = true;
+					continue;
+				}
+				const auto& span = survivors[i];
+				if (!span.valid())
+					continue;
+				if (new_window)
+				{
+					if (used == reservation_ranges.size())
+						return {};
+					reservation_ranges[used++] = span;
+					new_window = false;
+				}
+				else
+					reservation_ranges[used - 1].set_min_max(span);
+			}
+			if (used)
+			{
+				const auto planned = rsx::plan_main_reservation_spans(reservation_ranges, 33u << 20);
+				if (!planned)
+					return {};
+				reservation.emplace(*planned);
+			}
 		}
 
 		// Pin every survivor before taking firmware exclusion. If one

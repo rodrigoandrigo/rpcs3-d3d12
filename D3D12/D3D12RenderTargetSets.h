@@ -39,12 +39,22 @@ std::vector<std::byte> download_color_surface(ID3D12Resource*, surface_color_for
     d3d12::sample_pattern = d3d12::sample_pattern::center, d3d12::sample_pipeline_cache* = nullptr);
 std::vector<std::byte> download_blit_rectangle(ID3D12Resource*, surface_color_format,
     ID3D12Device*, ID3D12CommandQueue*, d3d12_data_heap&, resource_storage&, D3D12_RESOURCE_STATES, const D3D12_BOX&);
+// box is in the expanded physical sample grid, not framebuffer pixels.
+std::vector<std::byte> download_expanded_argb8_rectangle(ID3D12Resource*, ID3D12Device*, ID3D12CommandQueue*,
+    d3d12_data_heap&, resource_storage&, D3D12_RESOURCE_STATES, d3d12::sample_pattern,
+    d3d12::sample_pipeline_cache*, const D3D12_BOX&);
 std::array<std::vector<std::byte>, 2> download_depth_surface(ID3D12Resource*, surface_depth_format2,
     ID3D12Device*, ID3D12CommandQueue*, d3d12_data_heap&, resource_storage&, D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_DEPTH_WRITE,
     d3d12::sample_pattern = d3d12::sample_pattern::center, d3d12::sample_pipeline_cache* = nullptr,
     bool include_stencil = true, bool preserve_d32_bits = false);
 std::vector<std::byte> download_stencil_surface(ID3D12Resource*, ID3D12Device*, ID3D12CommandQueue*,
     d3d12_data_heap&, resource_storage&, D3D12_RESOURCE_STATES, d3d12::sample_pattern, d3d12::sample_pipeline_cache*);
+std::vector<std::byte> download_expanded_stencil_rectangle(ID3D12Resource*, ID3D12Device*, ID3D12CommandQueue*,
+    d3d12_data_heap&, resource_storage&, D3D12_RESOURCE_STATES, d3d12::sample_pattern,
+    d3d12::sample_pipeline_cache*, const D3D12_BOX&);
+std::vector<std::byte> download_expanded_d16_rectangle(ID3D12Resource*, ID3D12Device*, ID3D12CommandQueue*,
+    d3d12_data_heap&, resource_storage&, D3D12_RESOURCE_STATES, d3d12::sample_pattern,
+    d3d12::sample_pipeline_cache*, const D3D12_BOX&);
 namespace utility
 {
 	rsx::simple_array<u8> get_rtt_indexes(surface_target color_target);

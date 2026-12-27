@@ -2176,8 +2176,9 @@ namespace rsx
 			}
 			else
 			{
-				// Retain the legacy event behavior for non-aligned VM
-				// notifications, which are not proof of whole bucket loss.
+				// Report the actual VM span independently of legacy
+				// HLE/LLE events: only whole IO pages inside it died.
+				record_partial_main_vm_unmap(address, size);
 				for (u32 ea = address >> 20, end = ea + (size >> 20); ea < end; ea++)
 				{
 					const u32 io = unmap_io_page_for_guest(ea);

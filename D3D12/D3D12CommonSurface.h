@@ -9,6 +9,8 @@
 #include "D3D12TileTransfer.h"
 #include "Emu/RSX/Common/surface_store.h"
 #include "Emu/RSX/Core/RSXFrameBuffer.h"
+#include "Emu/RSX/Core/RSXReservationLock.hpp"
+#include <variant>
 #include <type_traits>
 #include <optional>
 
@@ -698,21 +700,16 @@ namespace d3d12
 			ensure(!selective || (raw.bytes && raw.plane_count == 2 && !overlay && ordered_overlays.empty()));
 			const bool float_z24 = zeta == rsx::surface_depth_format2::z24s8_float;
 			const bool stencil_only = planes == zeta_restore_planes::stencil_only;
-			auto grid = selective
-				? decode_native_z24_plane(image, address, pitch, zeta, stencil_only)
-				: decode_guest_grid(image, address, pitch, color, zeta, depth, overlay, ordered_overlays, raw_integer_word);
-			const bool use_raw = raw.bytes && (stencil_only || !float_z24 || raw_d32_depth_in_unit_range(grid.pixels));
-			if (selective && !use_raw)
-				grid = decode_guest_grid(image, address, pitch, color, zeta, depth, overlay, ordered_overlays, raw_integer_word);
-			ensure(!reserved_zeta_upload || use_raw);
-			storage.recorded_objects.hold(device, image);
-			if (reserved_zeta_upload)
-				storage.recorded_objects.hold(device, reserved_zeta_upload);
-			auto restored = use_raw
-				? restore_raw_zeta(device, storage.command_list.Get(), image, raw, grid.pixels, grid.stencil, planes, reserved_zeta_upload)
-				: restore_surface(device, storage.command_list.Get(), image,
-					depth ? get_depth_stencil_surface_format(zeta) : get_color_surface_format(color),
-					grid.pixels, grid.stencil, cache);
+            auto bytes=snapshot_guest_grid(image,address,pitch,color,zeta,depth,overlay,ordered_overlays,raw_integer_word,
+                selective?(stencil_only?2:1):0);
+            const bool use_raw=raw.bytes&&(stencil_only||!float_z24||guest_z24_float_in_unit_range(bytes));
+            if(selective&&!use_raw)bytes=snapshot_guest_grid(image,address,pitch,color,zeta,depth,overlay,ordered_overlays,raw_integer_word);
+            ensure(!reserved_zeta_upload||use_raw);
+            auto source=describe_guest_source(image,bytes,color,zeta,depth,use_raw&&integer_depth);
+            storage.recorded_objects.hold(device,image);
+            if(reserved_zeta_upload)storage.recorded_objects.hold(device,reserved_zeta_upload);
+            auto restored=use_raw?restore_raw_zeta(device,storage.command_list.Get(),image,raw,{},{},planes,reserved_zeta_upload,&source):
+                restore_surface(device,storage.command_list.Get(),image,depth?get_depth_stencil_surface_format(zeta):get_color_surface_format(color),{},{},cache,&source);
 			storage.temporary_passes.push_back(restored);
 			storage.pending_gpu_work = true;
 			return restored;
@@ -1289,13 +1286,19 @@ namespace d3d12
 			rsx::surface_color_format color;
 		};
 
+		static bool only_replaceable_surface_hits(guest_pages& pages, u32 address, u32 length, u64 replaceable_key)
+		{
+			const auto hits = pages.surface_hits(address, length);
+			return std::all_of(hits.begin(), hits.end(), [&](u64 hit) { return replaceable_key && hit == replaceable_key; });
+		}
+
 		// Prepare one owner's exact geometry without reading
 		// payload bytes, allocating a GPU image or installing watches. The
 		// renderer must already exclude mediated CPU access and competing
 		// write owners. Revalidate the VM stamp when arming the watches.
 		static std::optional<tiled_owner_seed> prepare_tiled_owner(
 			rsx::fw_device_state& fw, const rsx::framebuffer_memory_source& source,
-			u32 address, rsx::surface_row_span rows, u32 word, guest_pages& pages)
+			u32 address, rsx::surface_row_span rows, u32 word, guest_pages& pages, u64 replaceable_key = 0)
 		{
 			if (!word || !source.is_main_for(address))
 				return {};
@@ -1304,7 +1307,7 @@ namespace d3d12
 				return {};
 
 			const auto pin_range = tile_transfer_pin_range(*plan);
-			if (!pin_range || !pages.surface_hits(plan->tile.base_address, plan->tile.descriptor.size).empty())
+			if (!pin_range || !only_replaceable_surface_hits(pages, plan->tile.base_address, plan->tile.descriptor.size, replaceable_key))
 				return {};
 			auto physical = tile_transfer_watch_ranges(*plan);
 			const auto envelope = utils::address_range32::start_length(pin_range->address, static_cast<u32>(pin_range->size));
@@ -1328,9 +1331,9 @@ namespace d3d12
 
 		static std::optional<tiled_color_owner_seed> prepare_tiled_color_owner(
 			rsx::fw_device_state& fw, const rsx::framebuffer_memory_source& source,
-			u32 address, rsx::surface_row_span rows, rsx::surface_color_format color, guest_pages& pages)
+			u32 address, rsx::surface_row_span rows, rsx::surface_color_format color, guest_pages& pages, u64 replaceable_key = 0)
 		{
-			auto seed = prepare_tiled_owner(fw, source, address, rows, tiled_color_word(color), pages);
+			auto seed = prepare_tiled_owner(fw, source, address, rows, tiled_color_word(color), pages, replaceable_key);
 			if (!seed)
 				return {};
 			return tiled_color_owner_seed{std::move(*seed), color};
@@ -1347,6 +1350,15 @@ namespace d3d12
 
 			// A prepare-time VM stamp is not a payload snapshot.
 			std::vector<std::byte> dense(plan.packed_bytes);
+			std::optional<rsx::exact_main_reservation> reservation;
+			if (g_cfg.core.rsx_accurate_res_access)
+			{
+				const auto spans = rsx::plan_main_reservation_spans(
+					utils::address_range32::start_length(range->address, static_cast<u32>(range->size)), {}, 33u << 20);
+				if (!spans)
+					return {};
+				reservation.emplace(*spans);
+			}
 			const vm::mapped_range_pin pin(range->address, static_cast<u32>(range->size), false);
 			if (!pin)
 				return {};
@@ -1356,12 +1368,24 @@ namespace d3d12
 			return dense;
 		}
 
+		using linear_owner_lease = std::variant<rsx::fw_device_state::local_write_mapping_lease,
+			rsx::fw_device_state::main_linear_write_lease>;
 		struct local_linear_owner_seed
 		{
 			local_linear_transfer_plan plan;
-			rsx::fw_device_state::local_write_mapping_lease lease;
+			linear_owner_lease lease;
 			std::vector<u64> revisions;
 			std::vector<guest_pages::range> physical_pages;
+
+			bool is_main() const { return std::holds_alternative<rsx::fw_device_state::main_linear_write_lease>(lease); }
+			std::optional<rsx::tile_io_invalidations> vm_losses(
+				const rsx::fw_device_state::tile_mapping_read_guard& mapping) const
+			{
+				if (const auto* main = std::get_if<rsx::fw_device_state::main_linear_write_lease>(&lease))
+					return mapping.main_linear_vm_losses(*main, plan.offset, plan.range);
+				return mapping.local_vm_losses(std::get<rsx::fw_device_state::local_write_mapping_lease>(lease),
+					plan.offset, plan.range);
+			}
 		};
 
 		struct local_depth_owner_seed : local_linear_owner_seed
@@ -1369,57 +1393,48 @@ namespace d3d12
 			rsx::surface_depth_format2 depth;
 		};
 
-		static bool local_owner_video_pages_match(const vm::mapped_range_pin& pin,
+		static bool linear_owner_backing_matches(const vm::mapped_range_pin& pin,
 			const local_linear_owner_seed& seed, u32 address, u32 size)
 		{
-			constexpr u32 page_size = 1u << vm::mapped_range_pin::video_backing_shift;
-			const auto& range = seed.plan.range;
-			const u64 end = u64(address) + size;
-			if (!size || address < range.start || end > u64(range.end) + 1)
-				return false;
-			const u32 first_page = range.start >> vm::mapped_range_pin::video_backing_shift;
-			for (u64 cursor = address; cursor < end;)
-			{
-				const u64 next = std::min(end, (cursor & ~(u64(page_size) - 1)) + page_size);
-				const auto index = (cursor >> vm::mapped_range_pin::video_backing_shift) - first_page;
-				u64 revision = 0;
-				if (index >= seed.revisions.size() ||
-					!pin.read_private_video_backing_revisions(static_cast<u32>(cursor), static_cast<u32>(next - cursor),
-						std::span<u64>(&revision, 1)) ||
-					revision != seed.revisions[index])
-					return false;
-				cursor = next;
-			}
-			return true;
+			return linear_backing_revisions_match(pin, seed.plan.range, seed.revisions, seed.is_main(), address, size);
 		}
 
-		static bool local_owner_backing_current(const rsx::fw_device_state::tile_mapping_read_guard& mapping,
+		static bool linear_owner_backing_current(const rsx::fw_device_state::tile_mapping_read_guard& mapping,
 			const vm::mapped_range_pin& pin, const local_linear_owner_seed& seed)
 		{
 			const auto& range = seed.plan.range;
-			const auto losses = mapping.local_vm_losses(seed.lease, seed.plan.offset, range);
+			const auto losses = seed.vm_losses(mapping);
 			return losses && !losses->all && !losses->count &&
-				local_owner_video_pages_match(pin, seed, range.start, range.length());
+				linear_owner_backing_matches(pin, seed, range.start, range.length());
 		}
 
 		static std::optional<local_linear_owner_seed> prepare_local_linear_owner(rsx::fw_device_state& fw,
 			const rsx::framebuffer_memory_source& source, u32 address, rsx::surface_row_span grid,
-			u32 word, guest_pages& pages, bool transparent_tile)
+			u32 word, guest_pages& pages, bool transparent_tile, bool allow_main = false, u64 replaceable_key = 0)
 		{
-			if (!source.is_local_for(address))
+			const bool main = source.is_main_for(address);
+			if (main ? (!allow_main || transparent_tile) : !source.is_local_for(address))
 				return {};
 			auto plan = plan_local_linear_transfer(source.offset, address, grid, word);
 			if (!plan)
 				return {};
 			const auto range = plan->range;
-			if (!pages.surface_hits(range.start, range.length()).empty())
+			if (!only_replaceable_surface_hits(pages, range.start, range.length(), replaceable_key))
 				return {};
-			auto lease = fw.acquire_local_write_mapping(source.offset, range,
-				transparent_tile ? grid.pitch : 0, transparent_tile ? grid.row_bytes : 0);
+			std::optional<linear_owner_lease> lease;
+			if (main)
+			{
+				if (auto acquired = fw.acquire_main_linear_write(source.offset, range))
+					lease.emplace(std::move(*acquired));
+			}
+			else if (auto acquired = fw.acquire_local_write_mapping(source.offset, range,
+				transparent_tile ? grid.pitch : 0, transparent_tile ? grid.row_bytes : 0))
+				lease.emplace(std::move(*acquired));
 			if (!lease)
 				return {};
 			auto physical = transfer_run_watch_ranges(plan->runs);
-			const u32 count = vm::mapped_range_pin::video_backing_revision_count(range.start, range.length());
+			const u32 count = main ? vm::mapped_range_pin::backing_revision_count(range.start, range.length())
+				: vm::mapped_range_pin::video_backing_revision_count(range.start, range.length());
 			if (!count)
 				return {};
 			local_linear_owner_seed seed{std::move(*plan), std::move(*lease), std::vector<u64>(count), std::move(physical)};
@@ -1428,19 +1443,23 @@ namespace d3d12
 			if (!pin)
 				return {};
 			const auto mapping = fw.read_tile_mapping();
-			const auto losses = mapping.local_vm_losses(seed.lease, source.offset, range);
-			if (!losses || losses->all || losses->count ||
-				!pin.read_private_video_backing_revisions(range.start, range.length(), seed.revisions))
+			const auto losses = seed.vm_losses(mapping);
+			if (!losses || losses->all || losses->count)
+				return {};
+			const bool backed = main ? pin.read_private_backing_revisions(range.start, range.length(), seed.revisions)
+				: pin.read_private_video_backing_revisions(range.start, range.length(), seed.revisions);
+			if (!backed)
 				return {};
 			return seed;
 		}
 
 		static std::optional<local_depth_owner_seed> prepare_local_depth_owner(rsx::fw_device_state& fw,
 			const rsx::framebuffer_memory_source& source, u32 address, rsx::surface_row_span grid,
-			rsx::surface_depth_format2 depth, guest_pages& pages, bool transparent_tile = false)
+			rsx::surface_depth_format2 depth, guest_pages& pages, bool transparent_tile = false,
+			bool allow_main = false, u64 replaceable_key = 0)
 		{
 			auto seed = prepare_local_linear_owner(fw, source, address, grid,
-				tiled_integer_depth_word(depth), pages, transparent_tile);
+				tiled_integer_depth_word(depth), pages, transparent_tile, allow_main, replaceable_key);
 			if (!seed)
 				return {};
 			return local_depth_owner_seed{std::move(*seed), depth};
@@ -1454,52 +1473,23 @@ namespace d3d12
 			const auto& plan = seed.plan;
 			const auto& range = plan.range;
 			std::vector<std::byte> dense(plan.grid.packed_bytes());
+			std::optional<rsx::exact_main_reservation> reservation;
+			if (seed.is_main())
+			{
+				const auto spans = rsx::plan_main_reservation_spans(range, {}, 33u << 20);
+				if (!spans)
+					return {};
+				reservation.emplace(*spans);
+			}
 			const vm::mapped_range_pin pin(range.start, range.length(), false);
 			if (!pin)
 				return {};
 			const auto mapping = fw.read_tile_mapping();
-			if (!local_owner_backing_current(mapping, pin, seed))
+			if (!linear_owner_backing_current(mapping, pin, seed))
 				return {};
 			for (const auto& run : plan.runs)
 				std::memcpy(dense.data() + run.packed, vm::get_super_ptr<const std::byte>(run.address), run.length);
 			return dense;
-		}
-
-		static void decode_guest_d16_normalized(std::span<const std::byte> dense, std::span<std::byte> decoded)
-		{
-			ensure(dense.size() % 2 == 0 && decoded.size() == dense.size() / 2 * sizeof(float));
-			for (usz i = 0; i < dense.size() / 2; ++i)
-			{
-				const u32 value = (u32(std::to_integer<u8>(dense[2 * i])) << 8) |
-					std::to_integer<u8>(dense[2 * i + 1]);
-				const float normalized = float(value) / 65535.f;
-				std::memcpy(decoded.data() + i * sizeof(float), &normalized, sizeof(float));
-			}
-		}
-
-		static std::vector<std::byte> decode_raw_integer_zeta(std::span<std::byte> dense, u32 word)
-		{
-			// Transfer integer encodings without a normalized float
-			// shader. D24S8 splits its fourth guest byte into a plane.
-			std::vector<std::byte> stencil;
-			if (word == 2)
-			{
-				for (usz i = 0; i < dense.size(); i += 2)
-					std::swap(dense[i], dense[i + 1]);
-			}
-			else
-			{
-				stencil.resize(dense.size() / 4);
-				for (usz i = 0; i < dense.size(); i += 4)
-				{
-					auto* texel = dense.data() + i;
-					stencil[i / 4] = texel[3];
-					const u32 depth24 = (std::to_integer<u32>(texel[0]) << 16) |
-						(std::to_integer<u32>(texel[1]) << 8) | std::to_integer<u32>(texel[2]);
-					std::memcpy(texel, &depth24, sizeof(depth24));
-				}
-			}
-			return stencil;
 		}
 
 		static u64 expanded_integer_zeta_upload_bytes(rsx::surface_row_span grid, u32 word)
@@ -1516,17 +1506,10 @@ namespace d3d12
 		static void restore_expanded_integer_zeta(common_surface_batch batch, common_surface& destination,
 			std::span<const std::byte> dense, u32 word)
 		{
-			std::vector<std::byte> decoded(dense.size() / word * sizeof(float));
-			if (word == 4)
-			{
-				std::vector<std::byte> stencil(dense.size() / word);
-				for (usz i = 0; i < stencil.size(); ++i)
-					stencil[i] = dense[i * word + 3];
-				record_tiled_sample_restore(batch, destination, DXGI_FORMAT_D24_UNORM_S8_UINT, decoded, stencil);
-				return;
-			}
-			decode_guest_d16_normalized(dense, decoded);
-			record_tiled_sample_restore(batch, destination, DXGI_FORMAT_D16_UNORM, decoded);
+            auto source=describe_guest_source(destination.image(),dense,destination.get_surface_color_format(),
+                word==4?rsx::surface_depth_format2::z24s8_uint:rsx::surface_depth_format2::z16_uint,true);
+            if(word==4)source.codec=transfer_codec::zero; // This route admits unused guest depth only.
+            record_tiled_sample_restore(batch,destination,word==4?DXGI_FORMAT_D24_UNORM_S8_UINT:DXGI_FORMAT_D16_UNORM,{},{},&source);
 		}
 
 		// Only the owner may call this, after installing its physical-page
@@ -1572,9 +1555,9 @@ namespace d3d12
 			auto dense = gather_local_owner_snapshot(fw, seed, pages, key);
 			if (!dense)
 				return false;
-			auto stencil = decode_raw_integer_zeta(*dense, word);
+			auto encoded=describe_guest_source(image,*dense,destination.get_surface_color_format(),destination.get_surface_depth_format(),true,true);
 			destination.hold_recorded_use(batch.storage, batch.device);
-			auto restored = restore_raw_zeta(batch.device, batch.storage.command_list.Get(), image, raw, *dense, stencil);
+			auto restored = restore_raw_zeta(batch.device, batch.storage.command_list.Get(), image, raw, {},{},zeta_restore_planes::all,nullptr,&encoded);
 			batch.storage.temporary_passes.push_back(std::move(restored));
 			batch.storage.pending_gpu_work = true;
 			budget -= raw.bytes;
@@ -1582,7 +1565,7 @@ namespace d3d12
 		}
 
 		static void record_tiled_sample_restore(common_surface_batch batch, common_surface& destination,
-			DXGI_FORMAT typed, std::span<const std::byte> pixels, std::span<const std::byte> stencil = {})
+			DXGI_FORMAT typed, std::span<const std::byte> pixels, std::span<const std::byte> stencil = {}, const guest_surface_source* encoded=nullptr)
 		{
 			const auto pattern = destination.requested_sample_pattern();
 			set_sample_positions(batch.device, batch.storage.command_list.Get(), pattern);
@@ -1590,7 +1573,7 @@ namespace d3d12
 			try
 			{
 				retained = restore_surface(batch.device, batch.storage.command_list.Get(), destination.image(),
-					typed, pixels, stencil, batch.cache);
+					typed, pixels, stencil, batch.cache,encoded);
 			}
 			catch (...)
 			{
@@ -1638,9 +1621,9 @@ namespace d3d12
 				auto dense = gather_tiled_owner_snapshot(fw, seed, pages, key);
 				if (!dense)
 					return false;
-				decode_packed_guest_color(*dense, color);
+				auto encoded=describe_guest_source(image,*dense,color,rsx::surface_depth_format2::z16_uint,false);
 				destination.transition_recorded(batch, attachment_use::color_write);
-				record_tiled_sample_restore(batch, destination, native.Format, *dense);
+				record_tiled_sample_restore(batch, destination, native.Format, {},{},&encoded);
 				budget -= upload_size;
 				destination.record_full_gpu_content();
 				destination.record_tiled_guest_visibility();
@@ -1658,14 +1641,105 @@ namespace d3d12
 			if (!dense)
 				return false;
 
-			decode_packed_guest_color(*dense, color);
+
 			const auto upload = reserve_color_reload(batch.device, image, budget, exact_abgr8);
 			if (!upload.upload)
 				return false;
-			fill_reserved_color_reload(upload, *dense);
+            auto encoded=describe_guest_source(image,*dense,color,rsx::surface_depth_format2::z16_uint,false);
+            auto converted=prepare_gpu_upload(batch.device,encoded,encoded.codec,UINT(native.Width),native.Height,
+                UINT(upload.plan.row_bytes/native.Width),upload.plan.placed.Footprint.RowPitch,upload.upload.Get());
+            auto retained=std::make_shared<restored_surface>();retained->converted[0]=converted;batch.storage.temporary_passes.push_back(retained);
 			destination.transition_recorded(batch, attachment_use::color_write);
 			batch.storage.recorded_objects.hold(batch.device, upload.upload.Get());
-			record_raw_color_copy(batch.storage.command_list.Get(), image, upload.upload.Get(), upload.plan.placed);
+			record_gpu_transfer(batch.storage.command_list.Get(),*converted);
+            record_raw_color_copy(batch.storage.command_list.Get(), image, converted->output.Get(), upload.plan.placed);
+			batch.storage.pending_gpu_work = true;
+			destination.record_full_gpu_content();
+			destination.record_tiled_guest_visibility();
+			return true;
+		}
+
+		struct local_color_owner_seed : local_linear_owner_seed
+		{
+			rsx::surface_color_format color;
+		};
+
+		static std::optional<local_color_owner_seed> prepare_local_color_owner(rsx::fw_device_state& fw,
+			const rsx::framebuffer_memory_source& source, u32 address, rsx::surface_row_span grid,
+			rsx::surface_color_format color, guest_pages& pages, bool transparent_tile, bool allow_main = false,
+			u64 replaceable_key = 0)
+		{
+			const u32 word = tiled_color_word(color);
+			if (!word)
+				return {};
+			auto seed = prepare_local_linear_owner(fw, source, address, grid, word, pages, transparent_tile, allow_main, replaceable_key);
+			if (!seed)
+				return {};
+			return local_color_owner_seed{std::move(*seed), color};
+		}
+
+		static bool record_local_color_owner_restore(common_surface_batch batch, const rsx::fw_device_state& fw,
+			common_surface& destination, const local_color_owner_seed& seed, guest_pages& pages, u64 key, UINT64& budget)
+		{
+			const auto& plan = seed.plan;
+			const auto color = seed.color;
+			if (!batch.device || !destination.metadata_valid() || destination.is_depth_surface() ||
+				destination.get_surface_color_format() != color || destination.guest_needs_writeback() ||
+				destination.has_composite_inheritance() || !destination.old_contents.empty() ||
+				destination.base_addr != plan.range.start || destination.get_rsx_pitch() != plan.grid.pitch ||
+				!tiled_color_word(color) || plan.word != tiled_color_word(color))
+				return false;
+
+			auto* image = destination.image();
+			const auto native = image->GetDesc();
+			const auto guest = guest_size(image);
+			const auto samples = native.SampleDesc.Count;
+			if (samples != destination.get_spp() || native.Format != get_color_surface_format(color) ||
+				native.Width != guest.width || native.Height != guest.height)
+				return false;
+			if (samples > 1)
+			{
+				const auto grid = guest_surface_rows(guest.width, guest.height, samples, plan.grid.pitch,
+					color, rsx::surface_depth_format2::z16_uint, false);
+				const u64 upload_size = ((u64(grid.row_bytes) + 255) & ~255ull) * grid.rows;
+				if ((samples != 2 && samples != 4) || color != rsx::surface_color_format::a8r8g8b8 ||
+					!grid.valid() || grid.row_bytes != plan.grid.row_bytes || grid.rows != plan.grid.rows ||
+					!upload_size || upload_size > budget)
+					return false;
+				auto dense = gather_local_owner_snapshot(fw, seed, pages, key);
+				if (!dense)
+					return false;
+				auto encoded=describe_guest_source(image,*dense,color,rsx::surface_depth_format2::z16_uint,false);
+				destination.transition_recorded(batch, attachment_use::color_write);
+				record_tiled_sample_restore(batch, destination, native.Format, {},{},&encoded);
+				budget -= upload_size;
+				destination.record_full_gpu_content();
+				destination.record_tiled_guest_visibility();
+				return true;
+			}
+			if (samples != 1)
+				return false;
+			const bool exact_abgr8 = color == rsx::surface_color_format::a8b8g8r8;
+			const auto raw = plan_raw_color_restore(batch.device, native, exact_abgr8);
+			if (!raw.padded_bytes || raw.padded_bytes > budget || raw.row_bytes != plan.grid.row_bytes ||
+				raw.rows != plan.grid.rows)
+				return false;
+			auto dense = gather_local_owner_snapshot(fw, seed, pages, key);
+			if (!dense)
+				return false;
+
+
+			const auto upload = reserve_color_reload(batch.device, image, budget, exact_abgr8);
+			if (!upload.upload)
+				return false;
+            auto encoded=describe_guest_source(image,*dense,color,rsx::surface_depth_format2::z16_uint,false);
+            auto converted=prepare_gpu_upload(batch.device,encoded,encoded.codec,UINT(native.Width),native.Height,
+                UINT(upload.plan.row_bytes/native.Width),upload.plan.placed.Footprint.RowPitch,upload.upload.Get());
+            auto retained=std::make_shared<restored_surface>();retained->converted[0]=converted;batch.storage.temporary_passes.push_back(retained);
+			destination.transition_recorded(batch, attachment_use::color_write);
+			batch.storage.recorded_objects.hold(batch.device, upload.upload.Get());
+			record_gpu_transfer(batch.storage.command_list.Get(),*converted);
+            record_raw_color_copy(batch.storage.command_list.Get(), image, converted->output.Get(), upload.plan.placed);
 			batch.storage.pending_gpu_work = true;
 			destination.record_full_gpu_content();
 			destination.record_tiled_guest_visibility();
@@ -1727,9 +1801,9 @@ namespace d3d12
 			auto dense = gather_tiled_owner_snapshot(fw, seed, pages, key);
 			if (!dense)
 				return false;
-			auto stencil = decode_raw_integer_zeta(*dense, word);
+			auto encoded=describe_guest_source(image,*dense,destination.get_surface_color_format(),destination.get_surface_depth_format(),true,true);
 			destination.hold_recorded_use(batch.storage, batch.device);
-			auto restored = restore_raw_zeta(batch.device, batch.storage.command_list.Get(), image, raw, *dense, stencil);
+			auto restored = restore_raw_zeta(batch.device, batch.storage.command_list.Get(), image, raw, {},{},zeta_restore_planes::all,nullptr,&encoded);
 			batch.storage.temporary_passes.push_back(std::move(restored));
 			batch.storage.pending_gpu_work = true;
 			budget -= raw.bytes;
@@ -1746,6 +1820,116 @@ namespace d3d12
 		// Publish only the authorized native integer ZETA aspects in the clip.
 		// Do not treat a changed VM bucket as discarded LOCAL memory:
 		// smaller video allocations may share its revision counter.
+		struct local_publication_plan
+		{
+			std::vector<tile_transfer_run> copies;
+			rsx::tile_io_invalidations losses;
+			std::vector<guest_pages::range> watch_pages;
+			linear_vm_survivor_spans survivors;
+			u64 selected_bytes = 0;
+			u64 surviving_bytes = 0;
+		};
+
+		template <typename PayloadBytes>
+		static std::optional<local_publication_plan> prepare_local_publication(const rsx::fw_device_state& fw,
+			const local_linear_owner_seed& seed, std::vector<tile_transfer_run> copies, bool after_vm_unmap,
+			PayloadBytes&& payload_bytes)
+		{
+			const auto& plan = seed.plan;
+			const auto& range = plan.range;
+			const auto losses = seed.vm_losses(fw.read_tile_mapping());
+			if (!losses || losses->all || (!after_vm_unmap && losses->count))
+				return {};
+			// Validate even if all selected writes were destroyed and
+			// we can finish without pinning guest memory or reading GPU.
+			const auto survivors = plan_linear_vm_survivor_spans(range, *losses, seed.is_main());
+			if (!survivors)
+				return {};
+			local_publication_plan result{std::move(copies), *losses, {}, *survivors};
+			for (const auto& copy : result.copies)
+				result.selected_bytes += payload_bytes(copy);
+			u64 removed_span_bytes = 0;
+			if (!filter_local_vm_survivors(result.copies, *losses, removed_span_bytes))
+				return {};
+			if (result.copies.empty())
+				return result;
+			if (result.survivors.pin_capacity_exceeded || (seed.is_main() && result.survivors.count > 4))
+			{
+				const auto selected = plan_linear_publication_write_spans(range, result.copies, seed.is_main());
+				if (!selected)
+					return {};
+				result.survivors = *selected;
+			}
+			result.surviving_bytes = result.selected_bytes;
+			if (removed_span_bytes)
+			{
+				result.surviving_bytes = 0;
+				for (const auto& copy : result.copies)
+					result.surviving_bytes += payload_bytes(copy);
+			}
+			if (losses->count)
+			{
+				auto watched = plan.runs;
+				u64 unused{};
+				if (!filter_local_vm_survivors(watched, *losses, unused))
+					return {};
+				result.watch_pages = transfer_run_watch_ranges(watched);
+			}
+			else
+				result.watch_pages = seed.physical_pages;
+
+			return result;
+		}
+
+		// Call first without a payload, then again after GPU readback.
+		// The write callback performs only memory stores on checked
+		// runs. Do not acquire any additional locks or call the GPU.
+		template <typename WriteRun>
+		static bool check_local_publication(const rsx::fw_device_state& fw,
+			const local_linear_owner_seed& seed, guest_pages& pages, u64 key,
+			const local_publication_plan& publication, std::span<const std::byte> bytes, WriteRun&& write)
+		{
+			if (!pages.has_exclusive_surface_ranges(key, publication.watch_pages))
+				return false;
+			std::optional<rsx::exact_main_reservation> reservation;
+			if (seed.is_main())
+			{
+				rsx::main_reservation_spans ranges{};
+				if (publication.survivors.count > ranges.size())
+					return false;
+				std::copy_n(publication.survivors.ranges.begin(), publication.survivors.count, ranges.begin());
+				const auto spans = rsx::plan_main_reservation_spans(ranges, 33u << 20);
+				if (!spans)
+					return false;
+				reservation.emplace(*spans);
+			}
+			std::array<std::optional<vm::mapped_range_pin>, 8> pins{};
+			for (usz i = 0; i < publication.survivors.count; ++i)
+			{
+				const auto& span = publication.survivors.ranges[i];
+				auto& pin = pins[i].emplace(span.start, span.length(), true);
+				if (!pin || !linear_owner_backing_matches(pin, seed, span.start, span.length()))
+					return false;
+			}
+			const auto mapping = fw.read_tile_mapping();
+			const auto current = seed.vm_losses(mapping);
+			if (!current || !same_local_vm_losses(publication.losses, *current))
+				return false;
+			if (bytes.empty())
+				return true;
+			usz i = 0;
+			for (const auto& copy : publication.copies)
+			{
+				while (i < publication.survivors.count && publication.survivors.ranges[i].end < copy.address)
+					++i;
+				if (i == publication.survivors.count || !pins[i]->prepare_host_write(copy.address, copy.length))
+					return false;
+			}
+			for (const auto& copy : publication.copies)
+				write(copy, bytes);
+			return true;
+		}
+
 		static std::optional<tiled_publication> publish_exact_local_depth(common_surface_batch batch,
 			const rsx::fw_device_state& fw, common_surface& source, const local_depth_owner_seed& seed,
 			guest_pages& pages, u64 key, guest_z24s8_writes writes, rsx::surface_grid_rect rect,
@@ -1767,6 +1951,7 @@ namespace d3d12
 			const auto guest = guest_size(image);
 			const auto samples = desc.SampleDesc.Count;
 			const bool stencil_only_msaa = word == 4 && samples > 1;
+			const bool d16_msaa = word == 2 && samples > 1;
 			const auto grid = guest_surface_rows(guest.width, guest.height, samples, plan.grid.pitch,
 				rsx::surface_color_format::a8r8g8b8, depth, true);
 			if (desc.Format != get_depth_stencil_typeless_surface_format(depth) ||
@@ -1791,142 +1976,161 @@ namespace d3d12
 					return span_bytes;
 				return (span_bytes / 4) * ((writes.depth ? 3u : 0u) + (writes.stencil_mask ? 1u : 0u));
 			};
-			u64 selected_bytes = 0;
-			for (const auto& copy : *copies)
-				selected_bytes += payload_bytes(copy);
-			const auto losses = fw.read_tile_mapping().local_vm_losses(seed.lease, plan.offset, range);
-			if (!losses || losses->all || (!after_vm_unmap && losses->count))
+			const auto publication = prepare_local_publication(fw, seed, std::move(*copies), after_vm_unmap, payload_bytes);
+			if (!publication)
 				return {};
-			u64 removed_span_bytes = 0;
-			if (!filter_local_vm_survivors(*copies, *losses, removed_span_bytes))
-				return {};
-			if (copies->empty())
-				return tiled_publication{0, 0, selected_bytes};
-			u64 surviving_bytes = selected_bytes;
-			if (removed_span_bytes)
+			if (publication->copies.empty())
+				return tiled_publication{0, 0, publication->selected_bytes};
+			const auto write = [&](const tile_transfer_run& copy, std::span<const std::byte> bytes) noexcept
 			{
-				surviving_bytes = 0;
-				for (const auto& copy : *copies)
-					surviving_bytes += payload_bytes(copy);
-			}
-
-			std::vector<guest_pages::range> watch_pages;
-			if (losses->count)
-			{
-				auto watched = plan.runs;
-				u64 unused{};
-				if (!filter_local_vm_survivors(watched, *losses, unused))
-					return {};
-				watch_pages = transfer_run_watch_ranges(watched);
-			}
-			else
-				watch_pages = seed.physical_pages;
-
-			// Only pin surviving parts of the original envelope. Include
-			// row gaps in a pin when present but never write them. Bound
-			// the number of simultaneously held VM reader slots.
-			std::array<utils::address_range32, 8> spans{};
-			usz span_count = 0;
-			const auto add_span = [&](u64 begin, u64 end)
-			{
-				if (begin >= end)
-					return true;
-				if (span_count == spans.size())
-					return false;
-				spans[span_count++] = utils::address_range32::start_end(
-					static_cast<u32>(begin), static_cast<u32>(end - 1));
-				return true;
-			};
-			u64 cursor = range.start;
-			for (usz i = 0; i < losses->count; ++i)
-			{
-				const auto& loss = losses->ranges[i];
-				if (!add_span(cursor, loss.start))
-					return {};
-				cursor = u64(loss.end) + 1;
-			}
-			if (!add_span(cursor, u64(range.end) + 1))
-				return {};
-
-			const auto checked_pass = [&](const std::vector<std::byte>* bytes)
-			{
-				if (!pages.has_exclusive_surface_ranges(key, watch_pages))
-					return false;
-				std::array<std::optional<vm::mapped_range_pin>, 8> pins{};
-				for (usz i = 0; i < span_count; ++i)
+				auto* dst = vm::get_super_ptr<std::byte>(copy.address);
+				const u32 row = copy.packed / grid.row_bytes;
+				const u32 column = (copy.packed % grid.row_bytes) / word;
+				const u64 sample_offset = (stencil_only_msaa || d16_msaa) ?
+					u64(row - rect.y) * rect.width + (column - rect.x) : 0;
+				const auto* src = bytes.data() + (stencil_only_msaa ? sample_offset :
+					d16_msaa ? sample_offset * 2 : copy.packed);
+				if (word == 4)
 				{
-					const auto& span = spans[i];
-					auto& pin = pins[i].emplace(span.start, span.length(), true);
-					if (!pin || !local_owner_video_pages_match(pin, seed, span.start, span.length()))
-						return false;
-				}
-				const auto mapping = fw.read_tile_mapping();
-				const auto current = mapping.local_vm_losses(seed.lease, plan.offset, range);
-				if (!current || !same_local_vm_losses(*losses, *current))
-					return false;
-				if (!bytes)
-					return true;
-				usz i = 0;
-				for (const auto& copy : *copies)
-				{
-					while (i < span_count && spans[i].end < copy.address)
-						++i;
-					if (i == span_count || !pins[i]->prepare_host_write(copy.address, copy.length))
-						return false;
-				}
-				for (const auto& copy : *copies)
-				{
-					auto* dst = vm::get_super_ptr<std::byte>(copy.address);
-					const auto* src = bytes->data() + (stencil_only_msaa ? copy.packed / 4 : copy.packed);
-					if (word == 4)
+					const auto mask = std::byte(writes.stencil_mask);
+					for (u32 i = 0; i < copy.length; i += 4)
 					{
-						const auto mask = std::byte(writes.stencil_mask);
-						const u32 row = copy.packed / grid.row_bytes;
-						const u32 column = (copy.packed % grid.row_bytes) / 4;
-						for (u32 i = 0; i < copy.length; i += 4)
+						if (sample_writes && !(sample_writes->mask &
+							(1u << expanded_sample_index(column + i / 4, row, sample_writes->count))))
+							continue;
+						if (writes.depth)
+							std::memcpy(dst + i, src + i, 3);
+						if (writes.stencil_mask)
 						{
-							if (sample_writes && !(sample_writes->mask &
-								(1u << expanded_sample_index(column + i / 4, row, sample_writes->count))))
-								continue;
-							if (writes.depth)
-								std::memcpy(dst + i, src + i, 3);
-							if (writes.stencil_mask)
-							{
-								const auto value = src[stencil_only_msaa ? i / 4 : i + 3];
-								dst[i + 3] = mask == std::byte{0xff} ? value :
-									(dst[i + 3] & ~mask) | (value & mask);
-							}
+							const auto value = src[stencil_only_msaa ? i / 4 : i + 3];
+							dst[i + 3] = mask == std::byte{0xff} ? value :
+								(dst[i + 3] & ~mask) | (value & mask);
 						}
-						continue;
 					}
-					if (!sample_writes)
-					{
-						std::memcpy(dst, src, copy.length);
-						continue;
-					}
-					const u32 row = copy.packed / grid.row_bytes;
-					const u32 column = (copy.packed % grid.row_bytes) / 2;
-					for (u32 i = 0; i < copy.length; i += 2)
-						if (sample_writes->mask & (1u << expanded_sample_index(column + i / 2, row, sample_writes->count)))
-							std::memcpy(dst + i, src + i, 2);
+					return;
 				}
-				return true;
+				if (!sample_writes)
+				{
+					std::memcpy(dst, src, copy.length);
+					return;
+				}
+				for (u32 i = 0; i < copy.length; i += 2)
+					if (sample_writes->mask & (1u << expanded_sample_index(column + i / 2, row, sample_writes->count)))
+						std::memcpy(dst + i, src + i, 2);
 			};
-
-			if (!checked_pass(nullptr))
+			if (!check_local_publication(fw, seed, pages, key, *publication, {}, write))
 				return {};
 			const auto producer = source.last_use_tag;
 			source.hold_recorded_use(batch.storage, batch.device);
+			const D3D12_BOX box{rect.x, rect.y, 0, rect.x + rect.width, rect.y + rect.height, 1};
 			const auto bytes = stencil_only_msaa
-				? rsx::download_stencil_surface(image, batch.device, batch.queue, *batch.readback,
-					batch.storage, D3D12_RESOURCE_STATE_DEPTH_WRITE, source.requested_sample_pattern(), batch.cache)
+				? rsx::download_expanded_stencil_rectangle(image, batch.device, batch.queue, *batch.readback,
+					batch.storage, D3D12_RESOURCE_STATE_DEPTH_WRITE, source.requested_sample_pattern(), batch.cache, box)
+				: d16_msaa
+				? rsx::download_expanded_d16_rectangle(image, batch.device, batch.queue, *batch.readback,
+					batch.storage, D3D12_RESOURCE_STATE_DEPTH_WRITE, source.requested_sample_pattern(), batch.cache, box)
 				: pack_bound_guest_grid(batch.storage, batch.device, batch.queue, *batch.readback,
 					image, D3D12_RESOURCE_STATE_DEPTH_WRITE, source.requested_sample_pattern(), batch.cache,
 					rsx::surface_color_format::a8r8g8b8, depth, true);
-			if (bytes.size() != plan.grid.packed_bytes() / (stencil_only_msaa ? 4 : 1) || source.image() != image ||
-				source.last_use_tag != producer || !source.guest_needs_writeback() || !checked_pass(&bytes))
+			const u64 expected_bytes = (stencil_only_msaa || d16_msaa) ?
+				u64(rect.width) * rect.height * (d16_msaa ? 2 : 1) : plan.grid.packed_bytes();
+			if (bytes.size() != expected_bytes || source.image() != image ||
+				source.last_use_tag != producer || !source.guest_needs_writeback() || !check_local_publication(fw, seed, pages, key, *publication, bytes, write))
 				return {};
-			return tiled_publication{bytes.size(), surviving_bytes, selected_bytes - surviving_bytes};
+			const u64 downloaded = d16_msaa ? expected_bytes * 2 : bytes.size();
+			return tiled_publication{downloaded, publication->surviving_bytes, publication->selected_bytes - publication->surviving_bytes};
+		}
+
+		static std::optional<tiled_publication> publish_exact_local_color(common_surface_batch batch,
+			const rsx::fw_device_state& fw, common_surface& source, const local_color_owner_seed& seed,
+			guest_pages& pages, u64 key, u8 color_mask, rsx::surface_grid_rect rect, bool after_vm_unmap,
+			std::optional<tiled_sample_writes> sample_writes)
+		{
+			const auto& plan = seed.plan;
+			const auto color = seed.color;
+			if (!batch.device || !batch.queue || !batch.readback || !source.uses_tiled_guest_storage() ||
+				!source.metadata_valid() || source.is_depth_surface() || source.get_surface_color_format() != color ||
+				!source.guest_needs_writeback() || source.dirty() || source.has_composite_inheritance() ||
+				!source.old_contents.empty() || source.base_addr != plan.range.start ||
+				source.get_rsx_pitch() != plan.grid.pitch || !tiled_color_word(color) || plan.word != tiled_color_word(color))
+				return {};
+
+			auto* image = source.image();
+			const auto desc = image->GetDesc();
+			const auto guest = guest_size(image);
+			const auto state = attachment_state(source.use());
+			const auto samples = desc.SampleDesc.Count;
+			const auto grid = guest_surface_rows(guest.width, guest.height, samples, plan.grid.pitch,
+				color, rsx::surface_depth_format2::z16_uint, false);
+			if ((samples != 1 && samples != 2 && samples != 4) || source.get_spp() != samples ||
+				(samples != 1 && color != rsx::surface_color_format::a8r8g8b8) ||
+				(sample_writes && (samples == 1 || sample_writes->count != samples)) ||
+				desc.Format != get_color_surface_format(color) || desc.Width != guest.width || desc.Height != guest.height ||
+				!grid.valid() || grid.row_bytes != plan.grid.row_bytes || grid.rows != plan.grid.rows ||
+				(state != D3D12_RESOURCE_STATE_RENDER_TARGET && state != D3D12_RESOURCE_STATE_GENERIC_READ))
+				return {};
+			const auto authority = exact_guest_color_authority(color, image, color_mask);
+			if (!authority || authority.word != plan.word)
+				return {};
+			auto copies = local_linear_write_runs(plan, rect, sample_writes);
+			if (!copies)
+				return {};
+			const auto lanes = std::count_if(authority.bits.begin(), authority.bits.begin() + authority.word,
+				[](u8 bits) { return bits != 0; });
+			const auto publication = prepare_local_publication(fw, seed, std::move(*copies), after_vm_unmap,
+				[&](const auto& copy) -> u64
+				{
+					return u64(local_linear_run_sample_bytes(copy, grid.row_bytes, plan.word, sample_writes) / plan.word) * lanes;
+				});
+			if (!publication)
+				return {};
+			if (publication->copies.empty())
+				return tiled_publication{0, 0, publication->selected_bytes};
+			const u32 clip_row_bytes = rect.width * plan.word;
+			const u64 clip_bytes = u64(clip_row_bytes) * rect.height;
+			// rect and packed runs both address the expanded guest sample grid.
+			const bool partial = clip_bytes != plan.grid.packed_bytes();
+			const u64 readback_bytes = partial ? clip_bytes : plan.grid.packed_bytes();
+			const auto write = [&](const tile_transfer_run& copy, std::span<const std::byte> bytes) noexcept
+			{
+				auto* dst = vm::get_super_ptr<std::byte>(copy.address);
+				const u32 row = copy.packed / plan.grid.row_bytes;
+				const u32 column_bytes = copy.packed % plan.grid.row_bytes;
+				const auto* src = bytes.data() + (partial ? u64(row - rect.y) * clip_row_bytes +
+					(column_bytes - rect.x * plan.word) : copy.packed);
+				if (authority.full() && !sample_writes)
+				{
+					std::memcpy(dst, src, copy.length);
+					return;
+				}
+				for (u32 i = 0; i < copy.length; ++i)
+				{
+					if (sample_writes && !(sample_writes->mask & (1u << expanded_sample_index(
+						(column_bytes + i) / plan.word, row, samples))))
+						continue;
+					const auto mask = std::byte{authority.at(i)};
+					if (mask != std::byte{})
+						dst[i] = mask == std::byte{0xff} ? src[i] : (dst[i] & ~mask) | (src[i] & mask);
+				}
+			};
+			if (!check_local_publication(fw, seed, pages, key, *publication, {}, write))
+				return {};
+			const auto producer = source.last_use_tag;
+			source.hold_recorded_use(batch.storage, batch.device);
+			const D3D12_BOX box{rect.x, rect.y, 0, rect.x + rect.width, rect.y + rect.height, 1};
+			const auto bytes = partial && samples > 1
+				? rsx::download_expanded_argb8_rectangle(image, batch.device, batch.queue, *batch.readback,
+					batch.storage, state, source.requested_sample_pattern(), batch.cache, box)
+				: partial
+				? rsx::download_blit_rectangle(image, color, batch.device, batch.queue, *batch.readback, batch.storage, state, box)
+				: pack_bound_guest_grid(batch.storage, batch.device, batch.queue, *batch.readback,
+					image, state, source.requested_sample_pattern(), batch.cache, color,
+					rsx::surface_depth_format2::z16_uint, false);
+			if (bytes.size() != readback_bytes || source.image() != image || source.last_use_tag != producer ||
+				!source.guest_needs_writeback() || !check_local_publication(fw, seed, pages, key, *publication, bytes, write))
+				return {};
+			return tiled_publication{bytes.size(), publication->surviving_bytes,
+				publication->selected_bytes - publication->surviving_bytes};
 		}
 
 		// Writeback bridge for an exclusive tiled owner. The caller
@@ -1935,11 +2139,13 @@ namespace d3d12
 		// to clear GPU authority; this helper never changes ownership.
 		template <typename ReadPayload>
 		static std::optional<tiled_publication> read_and_publish_tiled_owner(common_surface_batch batch,
-			const rsx::fw_device_state& fw, common_surface& source, const tile_transfer_plan& plan,
-			const rsx::fw_device_state::tile_write_mapping_lease& lease, const tile_transfer_backing_stamp& stamp,
-			const rsx::surface_byte_authority& authority, std::optional<rsx::surface_grid_rect> write_rect,
-			ReadPayload&& read_payload, std::optional<tiled_sample_writes> samples = {})
+			const rsx::fw_device_state& fw, common_surface& source, const tiled_owner_seed& seed,
+			guest_pages& pages, u64 key, const rsx::surface_byte_authority& authority,
+			std::optional<rsx::surface_grid_rect> write_rect, ReadPayload&& read_payload, std::optional<tiled_sample_writes> samples = {})
 		{
+			const auto& plan = seed.plan;
+			const auto& lease = seed.mapping_lease;
+			const auto& stamp = seed.backing;
 			const auto range = tile_transfer_pin_range(plan);
 			const u64 expected = tile_write_payload_size(plan, write_rect);
 			if (!batch.device || !batch.queue || !batch.readback || !range || !expected ||
@@ -1956,7 +2162,8 @@ namespace d3d12
 				return validate_tile_transfer(pin, mapping, plan, true) && tile_transfer_backing_matches(pin, plan, stamp);
 			};
 			const auto initial_losses = fw.read_tile_mapping().vm_losses(lease, plan.tile, plan.logical_range, plan.io_offset);
-			if (!initial_losses || (!initial_losses->destroyed && !current()))
+			if (!initial_losses || (!initial_losses->destroyed &&
+				(!pages.has_exclusive_surface_ranges(key, seed.physical_pages) || !current())))
 				return {};
 
 			// Release the preflight pin and FW guard before the readback
@@ -1973,14 +2180,28 @@ namespace d3d12
 				return {};
 			if (losses->destroyed)
 			{
-				const auto survivors = scatter_tiled_vm_survivors(fw, lease, plan, stamp, bytes, authority, write_rect, samples);
+				const auto survivors = scatter_tiled_vm_survivors(fw, lease, plan, stamp, pages, key,
+					bytes, authority, write_rect, samples);
 				if (!survivors)
 					return {};
 				return tiled_publication{bytes.size(), survivors->committed_bytes, survivors->destroyed_payload_bytes};
 			}
 
-			// Reacquire both guards, then scatter using the original
-			// backing stamp, not a freshly stamped mapping.
+			// Check the watch before the reservations, VM pin and FW guard.
+			if (!pages.has_exclusive_surface_ranges(key, seed.physical_pages))
+				return {};
+			// Acquire reservations only for the CPU scatter, not during
+			// the GPU wait. Revalidate the original backing and mapping
+			// after acquiring the reservation and the VM pin.
+			std::optional<rsx::exact_main_reservation> reservation;
+			if (g_cfg.core.rsx_accurate_res_access)
+			{
+				const auto spans = rsx::plan_main_reservation_spans(
+					utils::address_range32::start_length(range->address, static_cast<u32>(range->size)), {}, 33u << 20);
+				if (!spans)
+					return {};
+				reservation.emplace(*spans);
+			}
 			const vm::mapped_range_pin pin(range->address, static_cast<u32>(range->size), true);
 			if (!pin)
 				return {};
@@ -1992,11 +2213,12 @@ namespace d3d12
 		}
 
 		static std::optional<tiled_publication> publish_exact_tiled_color(common_surface_batch batch,
-			const rsx::fw_device_state& fw, common_surface& source, const tile_transfer_plan& plan,
-			const rsx::fw_device_state::tile_write_mapping_lease& lease, const tile_transfer_backing_stamp& stamp,
-			rsx::surface_color_format color, u8 native_write_mask, std::optional<rsx::surface_grid_rect> write_rect,
+			const rsx::fw_device_state& fw, common_surface& source, const tiled_owner_seed& seed,
+			guest_pages& pages, u64 key, rsx::surface_color_format color, u8 native_write_mask,
+			std::optional<rsx::surface_grid_rect> write_rect,
 			std::optional<tiled_sample_writes> sample_writes = {})
 		{
+			const auto& plan = seed.plan;
 			const u32 word = tiled_color_word(color);
 			if (!word ||
 				!source.uses_tiled_guest_storage() || !source.metadata_valid() || source.dirty() || !source.guest_needs_writeback() || source.has_composite_inheritance() ||
@@ -2023,9 +2245,18 @@ namespace d3d12
 				(state != D3D12_RESOURCE_STATE_RENDER_TARGET && state != D3D12_RESOURCE_STATE_GENERIC_READ))
 				return {};
 
-			auto result = read_and_publish_tiled_owner(batch, fw, source, plan, lease, stamp, authority, write_rect,
+			const bool crop_expanded = samples > 1 && desc.Width == extent.width && desc.Height == extent.height &&
+				write_rect && tile_write_payload_size(plan, write_rect) != plan.packed_bytes;
+			auto result = read_and_publish_tiled_owner(batch, fw, source, seed, pages, key, authority, write_rect,
 				[&](ID3D12Resource* image, u64 expected)
 			{
+				if (crop_expanded)
+				{
+					const auto& r = *write_rect;
+					const D3D12_BOX box{r.x, r.y, 0, r.x + r.width, r.y + r.height, 1};
+					return rsx::download_expanded_argb8_rectangle(image, batch.device, batch.queue, *batch.readback,
+						batch.storage, state, source.requested_sample_pattern(), batch.cache, box);
+				}
 				if (samples == 1 && write_rect && expected != plan.packed_bytes)
 				{
 					const auto& r = *write_rect;
@@ -2049,7 +2280,7 @@ namespace d3d12
 				}
 				return bytes;
 			}, sample_writes);
-			if (result && samples != 1)
+			if (result && samples != 1 && !crop_expanded)
 				result->readback_bytes = plan.packed_bytes;
 			return result;
 		}
@@ -2058,7 +2289,7 @@ namespace d3d12
 		// bits. The renderer must keep its watch until success.
 		static std::optional<tiled_publication> publish_exact_tiled_integer_depth(common_surface_batch batch,
 			const rsx::fw_device_state& fw, common_surface& source, const tiled_owner_seed& seed,
-			guest_z24s8_writes writes, std::optional<rsx::surface_grid_rect> write_rect,
+			guest_pages& pages, u64 key, guest_z24s8_writes writes, std::optional<rsx::surface_grid_rect> write_rect,
 			std::optional<tiled_sample_writes> sample_writes = {})
 		{
 			const auto& plan = seed.plan;
@@ -2085,23 +2316,27 @@ namespace d3d12
 				!grid.valid() || grid.row_bytes != plan.row_bytes || grid.rows != plan.rows)
 				return {};
 
-			auto result = read_and_publish_tiled_owner(batch, fw, source, plan, seed.mapping_lease, seed.backing,
-				guest_zeta_write_authority(writes, static_cast<u8>(word)), write_rect, [&](ID3D12Resource* image, u64 expected)
+			auto result = read_and_publish_tiled_owner(batch, fw, source, seed, pages, key, guest_zeta_write_authority(writes, static_cast<u8>(word)), write_rect, [&](ID3D12Resource* image, u64 expected)
 			{
-				if (samples != 1 && word == 4)
+				if (samples > 1)
 				{
-					// No readback or publication of the temporary depth.
-					const auto stencil = rsx::download_stencil_surface(image, batch.device, batch.queue,
+					// The tile plan uses physical sample-grid coordinates.
+					// Crop the typed scratch, never the native DSV.
+					const auto r = write_rect.value_or(rsx::surface_grid_rect{0, 0, plan.row_bytes / word, plan.rows});
+					const D3D12_BOX box{r.x, r.y, 0, r.x + r.width, r.y + r.height, 1};
+					if (word == 2)
+						return rsx::download_expanded_d16_rectangle(image, batch.device, batch.queue,
+							*batch.readback, batch.storage, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+							source.requested_sample_pattern(), batch.cache, box);
+
+					const auto stencil = rsx::download_expanded_stencil_rectangle(image, batch.device, batch.queue,
 						*batch.readback, batch.storage, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-						source.requested_sample_pattern(), batch.cache);
-					if (stencil.size() != plan.packed_bytes / word)
+						source.requested_sample_pattern(), batch.cache, box);
+					if (stencil.size() != expected / word)
 						return std::vector<std::byte>{};
-					const auto rect = write_rect.value_or(rsx::surface_grid_rect{0, 0, plan.row_bytes / word, plan.rows});
 					std::vector<std::byte> result(expected);
-					for (u32 y = 0; y < rect.height; ++y)
-						for (u32 x = 0; x < rect.width; ++x)
-							result[(usz(y) * rect.width + x) * word + 3] =
-								stencil[usz(rect.y + y) * (plan.row_bytes / word) + rect.x + x];
+					for (usz i = 0; i < stencil.size(); ++i)
+						result[i * word + 3] = stencil[i];
 					return result;
 				}
 				auto bytes = pack_bound_guest_grid(batch.storage, batch.device, batch.queue, *batch.readback,
@@ -2124,7 +2359,14 @@ namespace d3d12
 				return bytes;
 			}, sample_writes);
 			if (result)
-				result->readback_bytes = samples != 1 && word == 4 ? plan.packed_bytes / word : plan.packed_bytes;
+			{
+				if (samples == 1)
+					result->readback_bytes = plan.packed_bytes;
+				else if (word == 2)
+					result->readback_bytes *= 2; // R32_FLOAT scratch packed as guest D16
+				else
+					result->readback_bytes /= word; // only R8_UINT stencil was downloaded
+			}
 			return result;
 		}
 

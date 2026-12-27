@@ -111,7 +111,12 @@ bool D3D12GSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
         m_targets_dirty = true;
         return true;
     }
-    if ((operation == rsx::context_clear_depth && eligible_tiled_integer_depth(d3d12::resolution_policy(), operation)) ||
+    if ((operation == rsx::context_clear_color &&
+        (guarded_main_linear_color_enabled(operation) ||
+         std::any_of(m_ctx->fb.memory_sources.color.begin(), m_ctx->fb.memory_sources.color.end(),
+             [](const auto& source) { return source.is_local_for(source.ea); })) &&
+        eligible_tiled_color_slot(d3d12::resolution_policy(), operation)) ||
+        (operation == rsx::context_clear_depth && eligible_tiled_integer_depth(d3d12::resolution_policy(), operation)) ||
         (operation == rsx::context_clear_all && eligible_tiled_color_depth_pair(d3d12::resolution_policy(), operation)))
     {
         // Claim tiled clear attachments only when clear_surface runs.
@@ -949,7 +954,7 @@ bool D3D12GSRender::try_tiled_image_copy(const rsx::blit_src_info& src, const rs
             return false;
         if (other_main)
         {
-            if (!mapping.matches_unaliased_linear_main_range(linear.io_offset, linear_range))
+            if (!mapping.matches_unowned_linear_main_range(linear.io_offset, linear_range))
                 return false;
         }
         else if (!mapping.matches_unowned_linear_local_range(linear.io_offset, linear_range))

@@ -120,16 +120,37 @@ private:
 	std::vector<std::pair<u32, u32>> m_surface_invalidations;
 	std::vector<utils::address_range32> m_tile_texture_invalidations;
 	static bool guard_linear_local_framebuffers();
+	static bool guard_linear_main_framebuffers();
+	static bool guarded_main_linear_color_enabled(rsx::framebuffer_creation_context operation);
 	void apply_surface_invalidations();
-	void retire_clean_tile_surface_views(std::span<const utils::address_range32> ranges);
+	enum class surface_retirement_cause { tile_layout, main_io_mapping, local_backing, local_backing_unknown };
+	void retire_clean_tile_surface_views(std::span<const utils::address_range32> ranges,
+		surface_retirement_cause cause = surface_retirement_cause::tile_layout);
 	void queue_tile_texture_invalidation(std::span<const utils::address_range32> ranges);
 	using exclusive_attachment_seed = std::variant<d3d12::common_surface_traits::tiled_owner_seed,
-		d3d12::common_surface_traits::local_depth_owner_seed>;
+		d3d12::common_surface_traits::local_depth_owner_seed, d3d12::common_surface_traits::local_color_owner_seed>;
 	struct tiled_surface_watch
 	{
 		exclusive_attachment_seed seed;
 		const auto* main_seed() const { return std::get_if<0>(&seed); }
 		const auto* local_seed() const { return std::get_if<1>(&seed); }
+		const auto* local_color_seed() const { return std::get_if<2>(&seed); }
+		const d3d12::common_surface_traits::local_linear_owner_seed* local_linear_seed() const
+		{
+			if (const auto* depth = local_seed())
+				return depth;
+			return local_color_seed();
+		}
+		bool vm_envelope_overlaps(const utils::address_range32& lost) const
+		{
+			if (const auto* linear = local_linear_seed())
+				return linear->plan.range.overlaps(lost);
+			if (const auto* tiled = main_seed())
+				if (const auto envelope = d3d12::tile_transfer_pin_range(tiled->plan))
+					return envelope->address <= lost.end &&
+						u64(envelope->address) + envelope->size > lost.start;
+			return false;
+		}
 		const std::vector<d3d12::guest_pages::range>& physical_pages() const
 		{
 			return std::visit([](const auto& entry) -> const std::vector<d3d12::guest_pages::range>&
@@ -140,6 +161,17 @@ private:
 		bool retire_after_vm_unmap = false;
 		std::optional<rsx::surface_grid_rect> write_rect{};
 		std::optional<d3d12::tiled_sample_writes> sample_writes{};
+	};
+	// Observation only: neither this record nor its VM revisions grant
+	// publication authority. No pin or firmware lock survives capture.
+	struct ordinary_surface_origin
+	{
+		rsx::framebuffer_memory_source source;
+		utils::address_range32 range;
+		u64 translation_revision;
+		std::vector<u64> backing_revisions;
+
+		bool local_backing_current(const rsx::fw_device_state& fw) const;
 	};
 	struct watched_surface
 	{
@@ -159,6 +191,7 @@ private:
 		bool blit_view_stale = false; // a different GPU owner may supersede this native copy
 		bool alias_stencil_reload_pending = false; // only the stencil subresource needs recovery
 		std::shared_ptr<tiled_surface_watch> tiled;
+		std::optional<ordinary_surface_origin> linear_origin{};
 
 
 		bool needs_writeback() const
@@ -288,7 +321,6 @@ private:
 		std::optional<rsx::surface_color_format> color;
 	};
 	bool arm_tiled_attachment_group(std::span<tiled_attachment_request> requests);
-	bool arm_tiled_color_watch(ID3D12Resource* image, d3d12::common_surface_traits::tiled_color_owner_seed seed);
 	bool arm_tiled_attachment_watch(ID3D12Resource* image,
 		exclusive_attachment_seed seed, std::optional<rsx::surface_color_format> color);
 
@@ -306,6 +338,7 @@ private:
 	std::optional<u8> eligible_tiled_color_slot(const rsx::surface_scaling_config_t& policy,
 		rsx::framebuffer_creation_context operation) const;
 	bool can_replace_cached_attachment_with_tiled(u32 address, ID3D12Resource* image, bool depth);
+	void retire_clean_attachment_for_tiled(u32 address, ID3D12Resource* image, bool depth);
 	bool prepare_tiled_color_target(u8 slot, const rsx::surface_scaling_config_t& policy);
 	std::optional<u8> eligible_tiled_paired_msaa_guest_clear() const;
 	bool try_clear_tiled_paired_msaa_guest(const D3D12_RECT& scissor);
@@ -330,7 +363,10 @@ private:
 	struct clear_surface_writes { u8 color; d3d12::guest_z24s8_writes depth_stencil; };
 	void watch_bound_surfaces(bool dirty = true, std::optional<clear_surface_writes> clear = {});
 	void restore_bound_surfaces(std::span<const u64> preserved, u64 zeta_key = 0,
-		d3d12::zeta_restore_planes planes = d3d12::zeta_restore_planes::all, u64 exact_integer_zeta_key = 0);
+		d3d12::zeta_restore_planes planes = d3d12::zeta_restore_planes::all, u64 exact_integer_zeta_key = 0,
+		bool upcoming_clear = false);
+	std::vector<u64> m_pending_clear_loads;
+	u64 m_clear_loads_avoided=0;
 	void merge_byte_disjoint_color_aliases(const D3D12_RECT& scissor);
 	void refresh_merged_guest_views(std::span<const u64>, u64 zeta_key = 0,
 		d3d12::zeta_restore_planes planes = d3d12::zeta_restore_planes::all);

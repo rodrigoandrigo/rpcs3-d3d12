@@ -336,7 +336,11 @@ D3D12GSRender::D3D12GSRender(rsx::context* ctx, rsx::display_output* display)
     D3D12_FEATURE_DATA_D3D12_OPTIONS13 blend_options{};
     m_alpha_blend_factor_supported=SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13,&blend_options,sizeof(blend_options)))&&blend_options.AlphaBlendFactorSupported;
     rsx_log.notice("D3D12 constant-alpha blend factor support: %u",m_alpha_blend_factor_supported);
-    m_direct_vertex_upload=SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE,&architecture,sizeof(architecture)))&&architecture.UMA;
+    // Dynamic streams are consumed once; reading the fenced upload arena
+    // avoids COPY_DEST/read barriers serializing every draw on one scratch
+    // buffer. Keep the scripted copy path as a differential reference.
+    m_device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE,&architecture,sizeof(architecture));
+    m_direct_vertex_upload=true;
     if(const char* root=std::getenv("RPCS3_XBOX_TEST_ROOT"))
     {
         if(fs::is_file(std::string(root)+"/vertex-direct"))m_direct_vertex_upload=true;
@@ -1071,7 +1075,8 @@ void D3D12GSRender::emit_draw()
 	if (refresh_programs)
 		m_ctx->core.resolve_draw_programs_after_rebind();
 	const u64 depth_key = m_tiled_attachment_keys[1];
-	const bool mixed_local = depth_key && m_watched_surfaces.at(depth_key).tiled->local_seed();
+	const auto* linear_depth = depth_key ? m_watched_surfaces.at(depth_key).tiled->local_seed() : nullptr;
+	const bool mixed_local = linear_depth && !linear_depth->is_main();
 	if (has_tiled_attachment() && !tiled_draw_texture_gate(true, mixed_local))
 	{
 		if (!flush_and_retire_tiled_attachment())
@@ -1191,7 +1196,7 @@ void D3D12GSRender::emit_draw()
 		const auto mapping = m_ctx->rsxthr->read_tile_mapping();
 		return std::pair{mapping.translation_revision(), vm::backing_mapping_revision()};
 	};
-	std::optional<std::pair<u64, u64>> ordinary_snapshot_stamp;
+	std::optional<std::pair<u64, u64>> ordinary_texture_layout_stamp;
 	if ((ordinary_local_tile_texture || ordinary_main_tile_texture) && !has_tiled_attachment() &&
 		!surface_cache().m_shared_draw_color_count && !surface_cache().m_shared_guest_clear)
 	{
@@ -1202,6 +1207,7 @@ void D3D12GSRender::emit_draw()
 		constexpr u64 byte_limit = 32ull * 1024 * 1024;
 		u32 staged_count = 0;
 		u64 staged_bytes = 0;
+		bool classified_layout = false;
 		const auto& fw = *m_ctx->rsxthr;
 		const auto initial = ordinary_texture_mapping_stamp();
 		const auto stage_sources = [&](const auto& textures, u32 referenced, u32& staged_mask,
@@ -1231,10 +1237,11 @@ void D3D12GSRender::emit_draw()
 				if (!bytes)
 					continue; // no change for layouts outside this opt-in
 				const auto range = utils::address_range32::start_length(address, bytes);
+				classified_layout = true;
 				bool linear = false;
 				{
 					const auto mapping = fw.read_tile_mapping();
-					linear = main ? mapping.matches_linear_main_range(texture.offset(), range)
+					linear = main ? mapping.matches_unowned_linear_main_range(texture.offset(), range)
 						: mapping.matches_linear_local_range(texture.offset(), range);
 				}
 				if (linear)
@@ -1277,10 +1284,14 @@ void D3D12GSRender::emit_draw()
 		if (ordinary_local_vertex_tile)
 			stage_sources(m_ctx->register_state->vertex_textures, m_ctx->program.vp_metadata.referenced_textures_mask,
 				vertex_guest_snapshots, tiled_draw_vertex_snapshots, true);
-		if (ordinary_texture_mapping_stamp() != initial)
-			fmt::throw_exception("D3D12 ordinary draw tiled texture mapping changed during staging");
-		if (staged_count)
-			ordinary_snapshot_stamp = initial;
+		if (classified_layout)
+		{
+			// A decision to leave a proven linear source on the normal
+			// upload path also depends on its mapping not changing.
+			if (ordinary_texture_mapping_stamp() != initial)
+				fmt::throw_exception("D3D12 ordinary draw texture mapping changed during staging");
+			ordinary_texture_layout_stamp = initial;
+		}
 	}
 	const auto disjoint_writes = surface_cache().m_byte_disjoint_color_writes;
 	const u8 shared_draw_color_count = surface_cache().m_shared_draw_color_count;
@@ -1887,7 +1898,7 @@ void D3D12GSRender::emit_draw()
 	// Readback for another texture and vertex/index upload can run
 	// between capture and descriptor setup. Refuse a stale mapping
 	// before publishing any descriptor for the captured draw.
-	if (ordinary_snapshot_stamp && ordinary_texture_mapping_stamp() != *ordinary_snapshot_stamp)
+	if (ordinary_texture_layout_stamp && ordinary_texture_mapping_stamp() != *ordinary_texture_layout_stamp)
 		fmt::throw_exception("D3D12 ordinary draw tiled snapshot mapping changed before upload");
 	UINT vertex_buffer_count = static_cast<UINT>(vertex_buffer_views.size());
 	if (m_scene_capture.active() && m_scene_start_time == 0)
@@ -2756,10 +2767,25 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
 			messages->ClearStoredMessages();
 		}
 	}
+    // The standard RSX tiling setting also selects the pinned RAM
+    // capture for a non-linear LOCAL display buffer. Ordinary linear
+    // flips and the existing native-source path are left alone.
+    bool guarded_ram_scanout = guarded_local_scanout;
+    if (!source && !guarded_ram_scanout && g_cfg.video.handle_tiled_memory && display.width && display.height)
+    {
+        const rsx::surface_row_span rows{display.pitch, u32(display.width) * 4, display.height};
+        const u64 bytes = rows.occupied_bytes();
+        if (!rows.valid() || !bytes || bytes > UINT32_MAX || u64(address) + bytes > (1ull << 32))
+            return skip_host_frame();
+        const auto range = utils::address_range32::start_length(address, static_cast<u32>(bytes));
+        const auto mapping = m_ctx->rsxthr->read_tile_mapping();
+        guarded_ram_scanout = !mapping.matches_linear_local_range(display.offset, range);
+    }
+
     // Guarded RAM capture admits only unowned pages. Do not run
     // legacy lazy writeback just to reject the watched range below:
     // a layout change may make its former linear destination invalid.
-    if (!guarded_local_scanout && !source && display.pitch && display.height)
+    if (!guarded_ram_scanout && !source && display.pitch && display.height)
     {
         const auto length = ::narrow<u32>(u64(display.pitch) * display.height);
         if (stale_display)
@@ -2796,7 +2822,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
         return d3d12::snapshot_unowned_local_rows(fw, display.offset, address, rows,
             d3d12::local_snapshot_extent::active_rows, true, adjacent_local_scanout, scanout_snapshot);
     };
-    if (guarded_local_scanout && !source && display.width && display.height && !capture_local_scanout())
+    if (guarded_ram_scanout && !source && display.width && display.height && !capture_local_scanout())
         return skip_host_frame();
 
     dump_diagnostic_targets();
@@ -3070,6 +3096,12 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
             m_timers.draw_calls_duration, m_timers.draw_calls_count, m_timers.program_load_duration,
             m_timers.vertex_index_duration, m_timers.constants_duration, m_timers.texture_duration, m_timers.prepare_rtt_duration);
     if (profile_frames % 120 == 0)
+    {
+        const auto queries=m_query_pool.stats();
+        rsx_log.notice("D3D12 amortized work: clear_loads_avoided=%llu query_resolves=%llu query_maps=%llu query_retirement_visits=%llu query_auxiliary_submissions=%llu readback_planes=%llu readback_submissions=%llu",
+            m_clear_loads_avoided,queries.resolve_calls,queries.result_maps,queries.retirement_visits,queries.auxiliary_submissions,d3d12::readback_planes,d3d12::readback_submissions);
+    }
+    if (profile_frames % 120 == 0)
         rsx_log.notice("D3D12 upload profile: vertex_us=%llu texture_us=%llu vertex_bytes=%llu texture_bytes=%llu",
             m_timers.vertex_upload_duration, m_timers.texture_upload_duration, m_timers.buffer_upload_size, m_timers.texture_upload_bytes);
     if(g_cfg.video.debug_overlay||g_cfg.io.pad_debug_overlay)
@@ -3175,8 +3207,50 @@ void D3D12GSRender::apply_surface_invalidations()
 		for (const auto& range : tile_ranges)
 			invalidate_context_textures(range.start, range.length());
 	}
+	if (io_changes && guard_linear_main_framebuffers())
+	{
+		// MAIN IO remaps can change provenance even when the currently
+		// decoded framebuffer EA is unchanged. Only the firmware journal
+		// feeds this path; ordinary tile notices keep their old policy.
+		if (io_changes->all)
+		{
+			const auto full_main = utils::address_range32::start_length(0, rsx::constants::local_mem_base);
+			retire_clean_tile_surface_views(std::span<const utils::address_range32>(&full_main, 1),
+				surface_retirement_cause::main_io_mapping);
+		}
+		else
+			retire_clean_tile_surface_views(std::span<const utils::address_range32>(io_changes->ranges.data(), io_changes->count),
+				surface_retirement_cause::main_io_mapping);
+	}
 	if (!tile_ranges.empty())
 		retire_clean_tile_surface_views(tile_ranges);
+	const auto local_losses = m_ctx->rsxthr->take_local_vm_backing_invalidations();
+	if (local_losses && guard_linear_local_framebuffers())
+	{
+		// Copy the firmware journal first. No GPU work or cache callback
+		// runs under VM/firmware locks. This is cache retirement only.
+		constexpr u32 begin = rsx::constants::local_mem_base;
+		const u64 end = std::min<u64>(u64(begin) + m_ctx->rsxthr->local_mem_size, 1ull << 32);
+		std::array<utils::address_range32, std::tuple_size_v<decltype(local_losses->ranges)>> clipped{};
+		usz count = 0;
+		const auto append = [&](u64 first, u64 limit)
+		{
+			first = std::max<u64>(first, begin);
+			limit = std::min(limit, end);
+			if (first < limit)
+				clipped[count++] = utils::address_range32::start_end(static_cast<u32>(first), static_cast<u32>(limit - 1));
+		};
+		if (local_losses->all)
+			append(begin, end);
+		else
+			for (usz i = 0; i < local_losses->count; ++i)
+				append(local_losses->ranges[i].start, u64(local_losses->ranges[i].end) + 1);
+		const auto losses = std::span<const utils::address_range32>(clipped.data(), count);
+		for (const auto& loss : losses)
+			invalidate_context_textures(loss.start, loss.length());
+		retire_clean_tile_surface_views(losses, local_losses->all ? surface_retirement_cause::local_backing_unknown :
+			surface_retirement_cause::local_backing);
+	}
 	const auto tiled_images = tiled_attachment_images();
 	for (const auto& [address, length] : ranges)
 		if (surface_cache().invalidate_memory_range(address, length, tiled_images))
@@ -3187,8 +3261,26 @@ void D3D12GSRender::apply_surface_invalidations()
 		}
 }
 
-void D3D12GSRender::retire_clean_tile_surface_views(std::span<const utils::address_range32> ranges)
+bool D3D12GSRender::ordinary_surface_origin::local_backing_current(const rsx::fw_device_state& fw) const
 {
+	if (!range.valid() || !source.is_local_for(range.start))
+		return false;
+	const vm::mapped_range_pin pin(range.start, range.length(), false);
+	if (!pin)
+		return false;
+	const auto mapping = fw.read_tile_mapping();
+	return mapping.translation_revision() == translation_revision &&
+		mapping.matches_unowned_linear_local_range(source.offset, range) &&
+		d3d12::linear_backing_revisions_match(pin, range, backing_revisions, false, range.start, range.length());
+}
+
+void D3D12GSRender::retire_clean_tile_surface_views(std::span<const utils::address_range32> ranges,
+	surface_retirement_cause cause)
+{
+	const bool local_backing_loss = cause == surface_retirement_cause::local_backing ||
+		cause == surface_retirement_cause::local_backing_unknown;
+	const bool main_io_change = cause == surface_retirement_cause::main_io_mapping;
+	const bool tracked_origin = cause != surface_retirement_cause::tile_layout;
 	// Fault watches are indexed by actual guest pages, including across
 	// contexts. Keep a watch as long as its GPU owner may be authoritative.
 	std::unordered_set<u64> affected;
@@ -3207,10 +3299,11 @@ void D3D12GSRender::retire_clean_tile_surface_views(std::span<const utils::addre
 		if (!range.valid())
 			continue;
 		const u64 end = u64(range.end) + 1;
-		add_hits(range.start, std::min(end, local_base));
+		if (!local_backing_loss)
+			add_hits(range.start, std::min(end, local_base));
 		// Local tiling stays CPU-transparent, but guarded native
 		// attachments must recheck admission when the layout changes.
-		if (guard_local)
+		if (guard_local && !main_io_change)
 			add_hits(std::max<u64>(range.start, local_base), std::min(end, local_end));
 	}
 
@@ -3222,6 +3315,24 @@ void D3D12GSRender::retire_clean_tile_surface_views(std::span<const utils::addre
 		const auto& watch = found->second;
 		if (watch.tiled)
 			continue; // only the tiled retire path can give up this authority
+		if (tracked_origin)
+		{
+			const auto& origin = watch.linear_origin;
+			if (!origin || !(main_io_change ? origin->source.is_main_for(watch.address) :
+				origin->source.is_local_for(watch.address)) ||
+				std::none_of(ranges.begin(), ranges.end(), [&](const auto& change)
+					{ return change.overlaps(origin->range); }))
+				continue; // sharing a watched page is not a provenance match
+		}
+		const bool pending = watch.needs_writeback() || watch.shared_writeback_pending || watch.pending_blit ||
+			watch.merged_color_view || watch.blit_view_stale || watch.alias_stencil_reload_pending;
+		// Precise VM events can reach this safe point after a clean view
+		// was already recreated on the new backing. A matching private
+		// snapshot permits keeping that cache entry. This says nothing
+		// about GPU write authority and never rescues a dirty owner.
+		if (cause == surface_retirement_cause::local_backing && !pending &&
+			watch.linear_origin->local_backing_current(*m_ctx->rsxthr))
+			continue;
 		auto* image = watch.resource.Get();
 		{
 			std::unique_lock lock(m_context_cache_mutex);
@@ -3233,7 +3344,7 @@ void D3D12GSRender::retire_clean_tile_surface_views(std::span<const utils::addre
 				std::any_of(surfaces.m_bound_render_targets.begin(), surfaces.m_bound_render_targets.end(),
 					[image](const auto& target) { return target.second == image; });
 
-			if (bound)
+			if (bound && (!tracked_origin || pending))
 			{
 				// Recheck the active bindings at the next target prepare,
 				// not in the middle of handling this layout notification.
@@ -3241,11 +3352,18 @@ void D3D12GSRender::retire_clean_tile_surface_views(std::span<const utils::addre
 					rsx::pipeline_state::vertex_program_state_dirty | rsx::pipeline_state::fragment_program_state_dirty;
 				continue;
 			}
-			if (watch.needs_writeback() || watch.shared_writeback_pending || watch.pending_blit ||
-				watch.merged_color_view || watch.blit_view_stale || watch.alias_stencil_reload_pending)
-				continue;
-			if (!surfaces.invalidate_attachment(watch.address, image, watch.is_depth))
+			if (pending || !surfaces.invalidate_attachment(watch.address, image, watch.is_depth))
 				continue; // do not erase another owner's protection
+			if (bound)
+			{
+				owner->first->graphics_state |= rsx::pipeline_state::rtt_config_dirty |
+					rsx::pipeline_state::vertex_program_state_dirty | rsx::pipeline_state::fragment_program_state_dirty;
+				if (watch.owner == m_ctx)
+				{
+					m_targets_bound = false;
+					m_targets_dirty = true;
+				}
+			}
 		}
 
 		// invalidate_attachment retains the native resource and descriptor
@@ -3293,13 +3411,6 @@ bool D3D12GSRender::has_pending_tiled_vm_unmap() const
 	return false;
 }
 
-bool D3D12GSRender::arm_tiled_color_watch(ID3D12Resource* image,
-	d3d12::common_surface_traits::tiled_color_owner_seed seed)
-{
-	const auto color = seed.color;
-	return arm_tiled_attachment_watch(image, std::move(seed), color);
-}
-
 bool D3D12GSRender::arm_tiled_attachment_watch(ID3D12Resource* image,
 	exclusive_attachment_seed seed, std::optional<rsx::surface_color_format> color)
 {
@@ -3319,11 +3430,29 @@ bool D3D12GSRender::arm_tiled_attachment_group(std::span<tiled_attachment_reques
 		const auto* a = std::get_if<0>(&requests[0].seed);
 		const auto* b = std::get_if<0>(&requests[1].seed);
 		const auto* local = std::get_if<1>(&requests[1].seed);
-		if (!a || requests[0].image == requests[1].image)
+		const auto* local_color = std::get_if<2>(&requests[0].seed);
+		if (requests[0].image == requests[1].image)
 			return false;
-		if (b && !traits::disjoint_tiled_attachment_plans(a->plan, b->plan))
+		if (local_color)
+		{
+			// Admission acquires independent firmware slots; the group
+			// page claim below independently rejects page overlap.
+			if (!local || !requests[0].color || requests[1].color ||
+				local_color->is_main() || local->is_main() ||
+				local_color->color != rsx::surface_color_format::a8r8g8b8 ||
+				(local->depth != rsx::surface_depth_format2::z16_uint && local->depth != rsx::surface_depth_format2::z24s8_uint) ||
+				!requests[0].image || requests[0].image->GetDesc().SampleDesc.Count != 1 ||
+				local_color->plan.range.overlaps(local->plan.range) ||
+				!local_color->plan.word || !local->plan.word ||
+				local_color->plan.grid.row_bytes / local_color->plan.word != local->plan.grid.row_bytes / local->plan.word ||
+				local_color->plan.grid.rows != local->plan.grid.rows)
+				return false;
+		}
+		else if (!a || (!b && !local))
 			return false;
-		if (local && (!requests[0].color || requests[1].color ||
+		if (a && b && !traits::disjoint_tiled_attachment_plans(a->plan, b->plan))
+			return false;
+		if (a && local && (!requests[0].color || requests[1].color ||
 			a->plan.logical_range.overlaps(local->plan.range) ||
 			u64(a->plan.tile.base_address) + a->plan.tile.descriptor.size > local->plan.range.start ||
 			!a->plan.word || !local->plan.word ||
@@ -3344,18 +3473,32 @@ bool D3D12GSRender::arm_tiled_attachment_group(std::span<tiled_attachment_reques
 		if (!image || keys[role] || m_watched_surfaces.contains(key))
 			return false;
 		const auto* main = std::get_if<0>(&seed);
-		const auto* local = std::get_if<1>(&seed);
-		if (!main && (!local || !depth ||
-			(requests.size() == 1 && (!traits::tiled_integer_depth_word(local->depth) ||
-				image->GetDesc().SampleDesc.Count != 1))))
-			return false;
+		const auto* local_depth = std::get_if<1>(&seed);
+		const auto* local_color = std::get_if<2>(&seed);
+		if (local_depth)
+		{
+			const auto samples = image->GetDesc().SampleDesc.Count;
+			if (!depth || !traits::tiled_integer_depth_word(local_depth->depth) ||
+				(requests.size() == 1 && samples != 1 &&
+				 ((samples != 2 && samples != 4) || local_depth->depth != rsx::surface_depth_format2::z16_uint)))
+				return false;
+		}
+		if (local_color)
+		{
+			const auto samples = image->GetDesc().SampleDesc.Count;
+			if (depth || *color != local_color->color ||
+				(samples != 1 && ((samples != 2 && samples != 4) || *color != rsx::surface_color_format::a8r8g8b8)))
+				return false;
+		}
+		const traits::local_linear_owner_seed* local = local_depth
+			? static_cast<const traits::local_linear_owner_seed*>(local_depth) : local_color;
 		const u32 address = main ? main->plan.logical_range.start : local->plan.range.start;
 		auto descriptor = surface_cache().descriptor_for(address, image, depth);
 		if (!descriptor || descriptor->is_depth_surface() != depth || descriptor->guest_needs_writeback())
 			return false;
 		const auto zeta = depth ? descriptor->get_surface_depth_format() : rsx::surface_depth_format2::z16_uint;
 		const u32 word = color ? traits::tiled_color_word(*color) : traits::tiled_integer_depth_word(zeta);
-		if (!word || (main ? main->plan.word != word : (local->plan.word != word || local->depth != zeta)) ||
+		if (!word || (main ? main->plan.word != word : (local->plan.word != word || (local_depth && local_depth->depth != zeta))) ||
 			(color && descriptor->get_surface_color_format() != *color))
 			return false;
 
@@ -3420,9 +3563,14 @@ bool D3D12GSRender::arm_tiled_attachment_group(std::span<tiled_attachment_reques
 					watch.common->record_full_gpu_content();
 					watch.common->record_tiled_guest_visibility();
 				}
-				else if (!traits::restore_tiled_color_owner(batch, *m_ctx->rsxthr, *watch.common,
-					*watch.tiled->main_seed(), m_guest_pages, key, budget))
-					break;
+				else
+				{
+					const auto* local = watch.tiled->local_color_seed();
+					if (!(local ? traits::record_local_color_owner_restore(batch, *m_ctx->rsxthr, *watch.common,
+						*local, m_guest_pages, key, budget) : traits::restore_tiled_color_owner(batch, *m_ctx->rsxthr,
+							*watch.common, *watch.tiled->main_seed(), m_guest_pages, key, budget)))
+						break;
+				}
 				--claim_count;
 			}
 			if (!claim_count)
@@ -3449,7 +3597,7 @@ bool D3D12GSRender::set_tiled_attachment_write_rect(D3D12_RECT& rect)
 		const auto& watch = m_watched_surfaces.at(key);
 		ensure(watch.tiled && !watch.needs_writeback() && !watch.tiled->write_rect);
 		const auto* main = watch.tiled->main_seed();
-		const auto* local = watch.tiled->local_seed();
+		const auto* local = watch.tiled->local_linear_seed();
 		const u32 samples = watch.resource->GetDesc().SampleDesc.Count;
 		const u32 sx = samples > 1 ? 2 : 1;
 		const u32 sy = samples > 1 ? samples / 2 : 1;
@@ -3503,6 +3651,7 @@ bool D3D12GSRender::retire_tiled_attachment(u64 key)
 	auto& watch = found->second;
 	const auto* seed = watch.tiled->main_seed();
 	const auto* local = watch.tiled->local_seed();
+	const auto* local_color = watch.tiled->local_color_seed();
 	ensure(watch.common && watch.common->uses_tiled_guest_storage() &&
 		!watch.shared_writeback_pending && !watch.pending_blit && !watch.merged_color_view && !watch.blit_view_stale);
 	auto* image = watch.resource.Get();
@@ -3513,17 +3662,21 @@ bool D3D12GSRender::retire_tiled_attachment(u64 key)
 		batch.queue = m_command_queue.Get();
 		batch.readback = &m_readback_resources;
 		using traits = d3d12::common_surface_traits;
-		if (local && (!watch.tiled->write_rect ||
-			(!watch.pending_z24s8.depth && !watch.pending_z24s8.stencil_mask)))
+		if ((local_color && !watch.tiled->write_rect) ||
+			(local && (!watch.tiled->write_rect ||
+				(!watch.pending_z24s8.depth && !watch.pending_z24s8.stencil_mask))))
 			return false;
-		const auto committed = local
+		const auto committed = local_color
+			? traits::publish_exact_local_color(batch, *m_ctx->rsxthr, *watch.common, *local_color, m_guest_pages, key,
+				watch.pending_color, *watch.tiled->write_rect, watch.tiled->retire_after_vm_unmap, watch.tiled->sample_writes)
+			: local
 			? traits::publish_exact_local_depth(batch, *m_ctx->rsxthr, *watch.common, *local, m_guest_pages, key,
 				watch.pending_z24s8, *watch.tiled->write_rect, watch.tiled->retire_after_vm_unmap, watch.tiled->sample_writes)
 			: (watch.is_depth
 				? traits::publish_exact_tiled_integer_depth(batch, *m_ctx->rsxthr, *watch.common, *seed,
-					watch.pending_z24s8, watch.tiled->write_rect, watch.tiled->sample_writes)
-				: traits::publish_exact_tiled_color(batch, *m_ctx->rsxthr, *watch.common,
-					seed->plan, seed->mapping_lease, seed->backing, watch.color, watch.pending_color,
+					m_guest_pages, key, watch.pending_z24s8, watch.tiled->write_rect, watch.tiled->sample_writes)
+				: traits::publish_exact_tiled_color(batch, *m_ctx->rsxthr, *watch.common, *seed,
+					m_guest_pages, key, watch.color, watch.pending_color,
 					watch.tiled->write_rect, watch.tiled->sample_writes));
 		if (!committed)
 			return false; // retain watch, native image, lease and GPU authority
@@ -3589,16 +3742,17 @@ void D3D12GSRender::on_invalidate_memory_range(rsx::context*, const utils::addre
 		synchronize_surface_memory(range.start, range.length(), false);
 		return;
 	}
-	// LOCAL owns the original linear envelope, but intentionally
-	// watches only pages with texels. Loss of a padding-only page
-	// still changes the lease evidence and the spans safe to pin.
-	// Schedule retirement even if that page never produced a hit.
-	if (const u64 key = m_tiled_attachment_keys[1])
-	{
-		auto& record = m_watched_surfaces.at(key);
-		if (const auto* local = record.tiled->local_seed(); local && local->plan.range.overlaps(range))
-			record.tiled->retire_after_vm_unmap = true;
-	}
+	// Exclusive owners watch texel pages, not every page in the
+	// VM envelope they must validate for publication. Loss in a gap
+	// must schedule retirement too, including MAIN linear/permuted
+	// targets. The exact FW journal still decides which bytes survived.
+	for (const auto key : m_tiled_attachment_keys)
+		if (key)
+		{
+			auto& record = m_watched_surfaces.at(key);
+			if (record.tiled->vm_envelope_overlaps(range))
+				record.tiled->retire_after_vm_unmap = true;
+		}
 	for (u64 key : m_guest_pages.surface_hits(range.start, range.length()))
 	{
 		if (const auto found = m_watched_surfaces.find(key); found != m_watched_surfaces.end())
@@ -3675,7 +3829,36 @@ void D3D12GSRender::process_surface_requests()
 void D3D12GSRender::watch_bound_surfaces(bool dirty, std::optional<clear_surface_writes> clear)
 {
 	d3d12::set_sample_positions(m_device.Get(), get_current_resource_storage().command_list.Get(), m_active_sample_pattern);
-	const auto watch = [&](u32 address, ID3D12Resource* image, u32 pitch, bool depth, u8 color_mask, d3d12::guest_z24s8_writes aspects)
+	const auto capture_origin = [&](const rsx::framebuffer_memory_source& source,
+		const utils::address_range32& range) -> std::optional<ordinary_surface_origin>
+	{
+		const bool main = source.is_main_for(range.start);
+		if (main ? !guard_linear_main_framebuffers() :
+			(!source.is_local_for(range.start) || !guard_linear_local_framebuffers()))
+			return {};
+		const u32 length = range.length();
+		const u32 count = main ? vm::mapped_range_pin::backing_revision_count(range.start, length)
+			: vm::mapped_range_pin::video_backing_revision_count(range.start, length);
+		if (!count)
+			return {};
+		ordinary_surface_origin origin{source, range, 0, std::vector<u64>(count)};
+		const vm::mapped_range_pin pin(range.start, length, true);
+		if (!pin)
+			return {};
+		const auto mapping = m_ctx->rsxthr->read_tile_mapping();
+		const bool classified = main ? mapping.matches_unowned_linear_main_range(source.offset, range)
+			: mapping.matches_unowned_linear_local_range(source.offset, range);
+		if (!classified)
+			return {};
+		const bool stamped = main ? pin.read_private_backing_revisions(range.start, length, origin.backing_revisions)
+			: pin.read_private_video_backing_revisions(range.start, length, origin.backing_revisions);
+		if (!stamped)
+			return {};
+		origin.translation_revision = mapping.translation_revision();
+		return origin;
+	};
+	const auto watch = [&](u32 address, ID3D12Resource* image, u32 pitch, bool depth, u8 color_mask,
+		d3d12::guest_z24s8_writes aspects, const rsx::framebuffer_memory_source& source)
 	{
 		if (!image) return;
 		const bool may_write = depth ? aspects.depth || aspects.stencil_mask : color_mask != 0;
@@ -3720,6 +3903,13 @@ void D3D12GSRender::watch_bound_surfaces(bool dirty, std::optional<clear_surface
                 }
                 return;
             }
+            // Keep the creation stamp immutable. Reusing an EA through a
+            // different DMA source does not prove ownership of that source
+            // and must never refill the stamp from the newer mapping.
+            if (const auto& origin = found->second.linear_origin;
+                origin && (origin->source != source || origin->range.start != address ||
+                    found->second.pitch != pitch || found->second.is_depth != depth))
+                found->second.linear_origin.reset();
             if (!depth && (surface_cache().m_shared_draw_color_count || surface_cache().m_shared_guest_clear))
                 found->second.merged_color_view = true;
             // Resource shape and guest mapping were validated when registered.
@@ -3801,6 +3991,7 @@ void D3D12GSRender::watch_bound_surfaces(bool dirty, std::optional<clear_surface
 		auto& record = m_watched_surfaces[key];
 		record = {image, m_ctx, m_active_sample_pattern, address, pitch, m_framebuffer_layout.color_format,
 			m_framebuffer_layout.depth_format, depth, false, std::move(descriptor)};
+		record.linear_origin = capture_origin(source, guest_range);
 		record.merged_color_view = !depth && (surface_cache().m_shared_draw_color_count || surface_cache().m_shared_guest_clear);
 		if (dirty && may_write)
 			record.mark_gpu_write(aspects, color_mask);
@@ -3833,7 +4024,8 @@ void D3D12GSRender::watch_bound_surfaces(bool dirty, std::optional<clear_surface
 		const u8 writes = clear ? clear->color : (dirty && !tiled_color_blocked && !surface_cache().m_shared_color_blocked_by_tests
 			? pipeline.Blend.RenderTarget[slot].RenderTargetWriteMask : 0);
 		watch(address, image, m_framebuffer_layout.actual_color_pitch[i], false,
-			d3d12::stored_color_write_mask(m_framebuffer_layout.color_format, writes), {true, 0xff});
+			d3d12::stored_color_write_mask(m_framebuffer_layout.color_format, writes), {true, 0xff},
+			m_ctx->fb.memory_sources.color[i]);
 	}
 
 	// Tiled integer D24 draws exclude depth bounds and verify both
@@ -3842,7 +4034,7 @@ void D3D12GSRender::watch_bound_surfaces(bool dirty, std::optional<clear_surface
 	const auto zeta = clear ? clear->depth_stencil :
 		native_guest_zeta_writes(ds, surface_cache().m_byte_disjoint_zeta != 0 || tiled_d24);
 	watch(surface_cache().m_bound_depth_stencil.first, surface_cache().m_bound_depth_stencil.second,
-		m_framebuffer_layout.actual_zeta_pitch, true, 0xf, zeta);
+		m_framebuffer_layout.actual_zeta_pitch, true, 0xf, zeta, m_ctx->fb.memory_sources.zeta);
 }
 
 void D3D12GSRender::merge_byte_disjoint_color_aliases(const D3D12_RECT& scissor)
@@ -4224,6 +4416,9 @@ bool D3D12GSRender::writeback_color_through_dma(const watched_surface& record,
 		// Always refresh source pixels. A cached allocation is not proof that
 		// its previous bytes match this surface's latest writes.
 		const auto ticket = map.begin_write(range);
+        const d3d12::transfer_transform transform{UINT(desc.Width),desc.Height,1,
+            component==4?d3d12::transfer_codec::swap32:component==2?d3d12::transfer_codec::swap16:d3d12::transfer_codec::copy,layout.pitch};
+        const auto conversion=d3d12::prepare_gpu_transfer(m_device.Get(),footprint,rows,row_bytes,total,transform);
 		auto* commands = storage.command_list.Get();
 		storage.recorded_objects.hold(m_device.Get(), surface.image());
 		storage.recorded_objects.hold(m_device.Get(), dma->resource.Get());
@@ -4239,16 +4434,16 @@ bool D3D12GSRender::writeback_color_through_dma(const watched_surface& record,
 		D3D12_RESOURCE_BARRIER src_barrier = CD3DX12_RESOURCE_BARRIER::Transition(src.pResource, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
 		d3d12::barriers::record(commands, 1, &src_barrier);
 		commands->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-		src_barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-		src_barrier.Transition.StateAfter = state;
+		std::swap(src_barrier.Transition.StateBefore, src_barrier.Transition.StateAfter);
 		d3d12::barriers::record(commands, 1, &src_barrier);
 
 		D3D12_RESOURCE_BARRIER dma_barrier = CD3DX12_RESOURCE_BARRIER::Transition(dma->resource.Get(),
 			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
 		d3d12::barriers::record(commands, 1, &dma_barrier);
-		commands->CopyBufferRegion(staging, 0, dma->resource.Get(), dma_offset, total);
-		dma_barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-		dma_barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+		commands->CopyBufferRegion(conversion->input.Get(),0,dma->resource.Get(),dma_offset,total);
+        d3d12::record_gpu_transfer(commands,*conversion);
+        commands->CopyBufferRegion(staging,0,conversion->output.Get(),0,total);
+		std::swap(dma_barrier.Transition.StateBefore, dma_barrier.Transition.StateAfter);
 		d3d12::barriers::record(commands, 1, &dma_barrier);
 		storage.pending_gpu_work = true;
 		storage.close("surface_dma_writeback");
@@ -4266,7 +4461,6 @@ bool D3D12GSRender::writeback_color_through_dma(const watched_surface& record,
 		layout.for_each_texel_run(0, total, [&](u64 pitched, u64, u64 bytes)
 		{
 			std::memcpy(guest + pitched, static_cast<const std::byte*>(mapped) + pitched, bytes);
-			d3d12::reverse_components(guest + pitched, bytes, component);
 		});
 		const D3D12_RANGE no_writes{0, 0};
 		staging->Unmap(0, &no_writes);
@@ -4498,11 +4692,14 @@ void D3D12GSRender::reload_bound_alias_view(watched_surface& record, const prepa
 	{
 		const auto& color = prepared.color;
 		ensure(color.destination.Get() == image);
-		const auto grid = d3d12::decode_guest_grid(image, record.address, record.pitch, record.color, record.depth, false);
-		d3d12::fill_reserved_color_reload(color, grid.pixels);
-		storage.recorded_objects.hold(m_device.Get(), image);
-		storage.recorded_objects.hold(m_device.Get(), color.upload.Get());
-		d3d12::record_raw_color_copy(storage.command_list.Get(), image, color.upload.Get(), color.plan.placed);
+        const auto bytes=d3d12::snapshot_guest_grid(image,record.address,record.pitch,record.color,record.depth,false);
+        const auto source=d3d12::describe_guest_source(image,bytes,record.color,record.depth,false);
+        auto converted=d3d12::prepare_gpu_upload(m_device.Get(),source,source.codec,color.plan.placed.Footprint.Width,
+            color.plan.placed.Footprint.Height,UINT(color.plan.row_bytes/color.plan.placed.Footprint.Width),color.plan.placed.Footprint.RowPitch,color.upload.Get());
+        auto retained=std::make_shared<d3d12::restored_surface>();retained->converted[0]=converted;storage.temporary_passes.push_back(retained);
+        storage.recorded_objects.hold(m_device.Get(),image);
+        d3d12::record_gpu_transfer(storage.command_list.Get(),*converted);
+        d3d12::record_raw_color_copy(storage.command_list.Get(),image,converted->output.Get(),color.plan.placed);
 		storage.pending_gpu_work = true;
 	}
 	else

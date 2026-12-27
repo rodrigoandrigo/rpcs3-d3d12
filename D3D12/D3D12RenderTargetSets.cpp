@@ -16,6 +16,7 @@
 #include "D3D12RuntimeStatus.h"
 #include "D3D12Formats.h"
 #include "D3D12MaskedClear.h"
+#include "D3D12ClearLoad.h"
 #include "D3D12Readback.h"
 #include "D3D12ByteOrder.h"
 #include "D3D12MSAA.h"
@@ -870,6 +871,21 @@ void D3D12GSRender::clear_surface(u32 arg)
 		}
 	}
 
+	// A load elided during target setup is initialized only now, after the
+	// native full clear has actually been recorded. A masked/clipped clear
+	// never enters this list and keeps its restored untouched pixels/aspects.
+	for(const u64 key:m_pending_clear_loads)
+	{
+		const auto found=m_watched_surfaces.find(key);
+		if(found==m_watched_surfaces.end())continue;
+		auto& record=found->second;
+		ensure(record.owner==m_ctx && record.common && !record.tiled);
+		record.common->note_full_depth_initialization(record.pattern);
+		record.common->record_full_gpu_content();
+		record.blit_view_stale=false;
+		++m_clear_loads_avoided;
+	}
+	m_pending_clear_loads.clear();
 	// Tiled clears publish eagerly.
 	// Do not return to guest FIFO with a clean claim or pending color.
 	if (has_tiled_attachment() && !flush_and_retire_tiled_attachment())
@@ -1287,36 +1303,101 @@ bool D3D12GSRender::should_defer_tiled_draw() const
 		eligible_tiled_color_depth_pair(policy, rsx::context_draw).has_value();
 }
 
+bool D3D12GSRender::guarded_main_linear_color_enabled(rsx::framebuffer_creation_context operation)
+{
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool clear = flag("RSX_D3D12_GUARDED_MAIN_LINEAR_COLOR_CLEAR");
+	static const bool draw = flag("RSX_D3D12_GUARDED_MAIN_LINEAR_COLOR_DRAW");
+	return operation == rsx::context_clear_color ? clear : operation == rsx::context_draw && draw;
+}
+
+static bool tiled_main_color_enabled(rsx::framebuffer_creation_context operation)
+{
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool clear = flag("RSX_D3D12_TILED_COLOR_CLEAR");
+	static const bool draw = flag("RSX_D3D12_TILED_COLOR_DRAW");
+	return operation == rsx::context_clear_color ? clear : operation == rsx::context_draw && draw;
+}
+
+static bool guarded_local_color_enabled(rsx::framebuffer_creation_context operation, bool transparent_tile)
+{
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool linear_clear = flag("RSX_D3D12_GUARDED_LOCAL_COLOR_CLEAR");
+	static const bool linear_draw = flag("RSX_D3D12_GUARDED_LOCAL_COLOR_DRAW");
+	static const bool tiled_clear = flag("RSX_D3D12_GUARDED_LOCAL_TILE_COLOR_CLEAR");
+	static const bool tiled_draw = flag("RSX_D3D12_GUARDED_LOCAL_TILE_COLOR_DRAW");
+	return operation == rsx::context_clear_color ? (transparent_tile ? tiled_clear : linear_clear)
+		: operation == rsx::context_draw && (transparent_tile ? tiled_draw : linear_draw);
+}
+
+static bool standard_local_tile_color_clear(rsx::framebuffer_creation_context operation,
+	u32 samples, rsx::surface_color_format format)
+{
+	return g_cfg.video.handle_tiled_memory && operation == rsx::context_clear_color &&
+		samples == 1 && format == rsx::surface_color_format::a8r8g8b8;
+}
+
+static bool guarded_linear_color_samples(rsx::framebuffer_creation_context operation,
+	u32 samples, bool full_mask, const rsx::rsx_state& regs)
+{
+	if (samples == 1)
+		return true;
+	if ((samples != 2 && samples != 4) || !d3d12::allow_shared_msaa())
+		return false;
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool clear = flag("RSX_D3D12_GUARDED_LINEAR_COLOR_MSAA_CLEAR");
+	static const bool draw = flag("RSX_D3D12_GUARDED_LINEAR_COLOR_MSAA_DRAW");
+	return operation == rsx::context_clear_color ? clear && full_mask : operation == rsx::context_draw && draw &&
+		regs.msaa_enabled() && !regs.msaa_alpha_to_one_enabled() && !regs.msaa_alpha_to_coverage_enabled();
+}
+
+static bool tiled_main_color_samples(rsx::framebuffer_creation_context operation, u32 samples)
+{
+	if (samples == 1)
+		return true;
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool clear = flag("RSX_D3D12_TILED_COLOR_MSAA_CLEAR");
+	static const bool draw = flag("RSX_D3D12_TILED_COLOR_MSAA_DRAW");
+	return operation == rsx::context_clear_color ? clear : operation == rsx::context_draw && draw;
+}
+
 std::optional<u8> D3D12GSRender::eligible_tiled_color_slot(const rsx::surface_scaling_config_t& policy,
 	rsx::framebuffer_creation_context operation) const
 {
-	static const bool clear_enabled = []
-	{
-		const auto* value = std::getenv("RSX_D3D12_TILED_COLOR_CLEAR");
-		return value && value[0] == '1' && !value[1];
-	}();
-	static const bool draw_enabled = []
-	{
-		const auto* value = std::getenv("RSX_D3D12_TILED_COLOR_DRAW");
-		return value && value[0] == '1' && !value[1];
-	}();
-	static const bool msaa_clear = []
-	{
-		const auto* value = std::getenv("RSX_D3D12_TILED_COLOR_MSAA_CLEAR");
-		return value && value[0] == '1' && !value[1];
-	}();
-	static const bool msaa_draw = []
-	{
-		const auto* value = std::getenv("RSX_D3D12_TILED_COLOR_MSAA_DRAW");
-		return value && value[0] == '1' && !value[1];
-	}();
+	const bool main_tiled = tiled_main_color_enabled(operation);
+	const bool main_linear = guarded_main_linear_color_enabled(operation);
 	if (m_ctx->fb.current_context != operation || policy.scale_percent != 100 ||
 		!m_ctx->graphics_state.test(rsx::pipeline_state::rtt_config_valid))
 		return {};
 	const auto& layout = m_ctx->fb.layout;
 	const auto samples = rsx::d3d12_sample_count(layout.aa_mode);
-	const bool allow_msaa = operation == rsx::context_clear_color ? msaa_clear :
-		operation == rsx::context_draw && msaa_draw;
+	const bool local_linear = guarded_local_color_enabled(operation, false);
+	const bool local_tiled = guarded_local_color_enabled(operation, true);
+	const bool standard_local_clear = standard_local_tile_color_clear(operation, samples, layout.color_format);
+	const bool linear_samples = guarded_linear_color_samples(operation, samples, m_ctx->draw_state.clear.color_mask_full,
+		*m_ctx->register_state);
+	const bool allow_tiled_msaa = tiled_main_color_samples(operation, samples);
+	const bool allow_msaa = allow_tiled_msaa || ((main_linear || local_linear || local_tiled) && linear_samples);
 	if (layout.zeta_address || !d3d12::common_surface_traits::tiled_color_word(layout.color_format) ||
 		layout.raster_type != rsx::surface_raster_type::linear ||
 		(samples != 1 && (!allow_msaa || !d3d12::allow_shared_msaa() ||
@@ -1326,12 +1407,13 @@ std::optional<u8> D3D12GSRender::eligible_tiled_color_slot(const rsx::surface_sc
 	if (operation == rsx::context_clear_color)
 	{
 		const auto& clear = m_ctx->draw_state.clear;
-		if (!clear_enabled || (clear.mask & 3u) || !stored_native_clear_mask(layout.color_format, clear.color_mask))
+		if ((!main_tiled && !main_linear && !local_linear && !local_tiled && !standard_local_clear) || (clear.mask & 3u) ||
+			!stored_native_clear_mask(layout.color_format, clear.color_mask))
 			return {};
 	}
 	else if (operation == rsx::context_draw)
 	{
-		if (!draw_enabled || (layout.color_format != rsx::surface_color_format::a8r8g8b8 &&
+		if ((!main_tiled && !main_linear && !local_linear && !local_tiled) || (layout.color_format != rsx::surface_color_format::a8r8g8b8 &&
 			layout.color_format != rsx::surface_color_format::r5g6b5) ||
 			m_taa_enabled || m_fsr_requested || m_object_motion_enabled ||
 			m_scene_capture_enabled || m_scene_capture.active() || m_ctx->rsxthr->capture_current_frame ||
@@ -1364,10 +1446,55 @@ std::optional<u8> D3D12GSRender::eligible_tiled_color_slot(const rsx::surface_sc
 	const auto rows = d3d12::guest_surface_rows(layout.width, layout.height, samples, layout.actual_color_pitch[slot],
 		layout.color_format, layout.depth_format, false);
 	const u64 bytes = rows.occupied_bytes();
-	if (!source.is_main_for(address) || !bytes || bytes > UINT32_MAX ||
+	if (!bytes || bytes > UINT32_MAX ||
 		u64(source.offset) + bytes > (1ull << 32) || u64(address) + bytes > (1ull << 32))
 		return {};
 	const auto& fw = *m_ctx->rsxthr;
+	const auto& regs = *m_ctx->register_state;
+	const bool guarded_draw_ok = operation != rsx::context_draw ||
+		(layout.color_write_enabled[slot] && !regs.logic_op_enabled() && !(regs.blend_enabled_mask() & (1u << slot)) &&
+		 !regs.depth_test_enabled() && !regs.stencil_test_enabled());
+	if (source.is_local_for(address))
+	{
+		const auto range = utils::address_range32::start_length(address, static_cast<u32>(bytes));
+		if (guarded_draw_ok && linear_samples && (local_linear || local_tiled))
+		{
+			const auto mapping = fw.read_tile_mapping();
+			if ((local_linear && mapping.matches_unowned_linear_local_range(source.offset, range)) ||
+				(local_tiled && mapping.matches_unowned_transparent_local_tile(source.offset, range, rows.pitch, rows.row_bytes)))
+				return slot;
+		}
+		// The user-facing tiling setting enables only the simple fresh
+		// LOCAL color clear. Never force a cache handoff from this path.
+		auto& cache = surface_cache();
+		if (standard_local_clear && !has_tiled_attachment() && !cache.transient_color_slots() &&
+			!cache.m_shared_draw_color_count && !cache.m_shared_guest_clear &&
+			(policy == m_resolution_policy || m_watched_surfaces.empty()) &&
+			!cache.get_texture_from_render_target_if_applicable(address) &&
+			rows.packed_bytes() <= (8u << 20) && bytes <= (32u << 20) &&
+			layout.width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION && layout.height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+			!((address | source.offset | rows.pitch) & 3) &&
+			m_guest_pages.surface_hits(address, static_cast<u32>(bytes)).empty())
+		{
+			const vm::mapped_range_pin pin(address, static_cast<u32>(bytes), true);
+			if (pin.has_private_backing(address, static_cast<u32>(bytes)))
+			{
+				const auto mapping = fw.read_tile_mapping();
+				if (mapping.matches_unowned_transparent_local_tile(source.offset, range, rows.pitch, rows.row_bytes))
+					return slot;
+			}
+		}
+		return {};
+	}
+	if (!source.is_main_for(address))
+		return {};
+	if (main_linear && guarded_draw_ok && linear_samples &&
+		layout.color_format == rsx::surface_color_format::a8r8g8b8 &&
+		fw.read_tile_mapping().matches_unowned_linear_main_range(source.offset,
+			utils::address_range32::start_length(address, static_cast<u32>(bytes))))
+		return slot;
+	if (!main_tiled || (samples != 1 && !allow_tiled_msaa))
+		return {};
 	if (!fw.overlaps_main_io_tile(utils::address_range32::start_length(source.offset, static_cast<u32>(bytes))) &&
 		!fw.overlaps_main_memory_tile(utils::address_range32::start_length(address, static_cast<u32>(bytes))))
 		return {};
@@ -1388,7 +1515,24 @@ bool D3D12GSRender::can_replace_cached_attachment_with_tiled(u32 address, ID3D12
 	const u64 key = (1ull << 63) | reinterpret_cast<u64>(image);
 	const auto it = m_watched_surfaces.find(key);
 	return it == m_watched_surfaces.end() ||
-		(!it->second.needs_writeback() && !it->second.shared_writeback_pending);
+		(it->second.owner == m_ctx && it->second.address == address && it->second.is_depth == depth &&
+			!it->second.tiled && !it->second.needs_writeback() && !it->second.shared_writeback_pending &&
+			!it->second.merged_color_view && !it->second.pending_blit && !it->second.blit_view_stale &&
+			!it->second.alias_stencil_reload_pending);
+}
+
+void D3D12GSRender::retire_clean_attachment_for_tiled(u32 address, ID3D12Resource* image, bool depth)
+{
+	if (!image)
+		return;
+	ensure(can_replace_cached_attachment_with_tiled(address, image, depth));
+	const u64 key = (1ull << 63) | reinterpret_cast<u64>(image);
+	ensure(surface_cache().invalidate_attachment(address, image, depth));
+	m_feedback_snapshots.invalidate(image);
+	m_depth_aliases.invalidate(image);
+	m_half_aliases.invalidate(image);
+	m_volume_aliases.invalidate(image);
+	remove_watched_surface(key);
 }
 
 bool D3D12GSRender::prepare_tiled_color_target(u8 slot, const rsx::surface_scaling_config_t& policy)
@@ -1457,16 +1601,59 @@ bool D3D12GSRender::prepare_tiled_color_target(u8 slot, const rsx::surface_scali
 		!rows.valid() || rows.row_bytes / word > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
 		rows.rows > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION))
 		fmt::throw_exception("D3D12 tiled color needs native multisample render and expansion support");
-	auto seed = d3d12::common_surface_traits::prepare_tiled_color_owner(*m_ctx->rsxthr, source, address, rows, layout.color_format, m_guest_pages);
-	if (!seed)
-		fmt::throw_exception("D3D12 cannot prepare a private, contiguous tiled color target @0x%08x", address);
 	auto* old = cache.get_texture_from_render_target_if_applicable(address);
 	if (!can_replace_cached_attachment_with_tiled(address, old, false))
 		fmt::throw_exception("D3D12 tiled target would replace unresolved cached guest content");
+	const u64 previous_key = old ? (1ull << 63) | reinterpret_cast<u64>(old) : 0;
+	using traits = d3d12::common_surface_traits;
+	std::optional<exclusive_attachment_seed> seed;
+	if (source.is_local_for(address))
+	{
+		const auto operation = m_ctx->fb.current_context;
+		const bool tiled_enabled = guarded_local_color_enabled(operation, true) ||
+			standard_local_tile_color_clear(operation, samples, layout.color_format);
+		ensure(guarded_linear_color_samples(operation, samples, m_ctx->draw_state.clear.color_mask_full, *m_ctx->register_state) &&
+			(tiled_enabled || guarded_local_color_enabled(operation, false)));
+		if (tiled_enabled)
+		{
+			if (auto prepared = traits::prepare_local_color_owner(*m_ctx->rsxthr, source, address, rows,
+				layout.color_format, m_guest_pages, true, false, previous_key))
+				seed.emplace(std::move(*prepared));
+		}
+		if (!seed && guarded_local_color_enabled(operation, false))
+		{
+			if (auto prepared = traits::prepare_local_color_owner(*m_ctx->rsxthr, source, address, rows,
+				layout.color_format, m_guest_pages, false, false, previous_key))
+				seed.emplace(std::move(*prepared));
+		}
+	}
+	else
+	{
+		const auto operation = m_ctx->fb.current_context;
+		const auto& regs = *m_ctx->register_state;
+		const bool guarded_draw_ok = operation != rsx::context_draw ||
+			(layout.color_write_enabled[slot] && !regs.logic_op_enabled() && !(regs.blend_enabled_mask() & (1u << slot)) &&
+			 !regs.depth_test_enabled() && !regs.stencil_test_enabled());
+		if (guarded_main_linear_color_enabled(operation) && guarded_draw_ok &&
+			guarded_linear_color_samples(operation, samples, m_ctx->draw_state.clear.color_mask_full, *m_ctx->register_state) &&
+			layout.color_format == rsx::surface_color_format::a8r8g8b8)
+		{
+			if (auto prepared = traits::prepare_local_color_owner(*m_ctx->rsxthr, source, address, rows,
+				layout.color_format, m_guest_pages, false, true, previous_key))
+				seed.emplace(std::move(*prepared));
+		}
+		if (!seed && tiled_main_color_enabled(operation) && tiled_main_color_samples(operation, samples))
+		{
+			if (auto prepared = traits::prepare_tiled_color_owner(*m_ctx->rsxthr, source, address, rows,
+				layout.color_format, m_guest_pages, previous_key))
+				seed.emplace(std::move(*prepared));
+		}
+	}
+	if (!seed)
+		fmt::throw_exception("D3D12 cannot prepare a private, contiguous tiled color target @0x%08x", address);
 	auto& storage = get_current_resource_storage();
 	cache.detach_bindings(storage.command_list.Get());
-	if (old)
-		ensure(cache.invalidate_attachment(address, old, false));
+	retire_clean_attachment_for_tiled(address, old, false);
 
 	const auto& regs = *m_ctx->register_state;
 	const auto& clear = m_ctx->draw_state.clear;
@@ -1484,7 +1671,7 @@ bool D3D12GSRender::prepare_tiled_color_target(u8 slot, const rsx::surface_scali
 	auto* image = cache.m_bound_render_targets[slot].second;
 	try
 	{
-		if (!image || !arm_tiled_color_watch(image, std::move(*seed)))
+		if (!image || !arm_tiled_attachment_watch(image, std::move(*seed), layout.color_format))
 			fmt::throw_exception("D3D12 could not restore a tiled color target @0x%08x", address);
 	}
 	catch (...)
@@ -1566,16 +1753,164 @@ static bool guarded_local_integer_clear_enabled(u32 word, bool transparent_tile)
 		word == 4 && (transparent_tile ? tiled_d24 : linear_d24);
 }
 
-static bool guarded_local_d16_draw_enabled(bool transparent_tile)
+static bool guarded_local_integer_draw_enabled(u32 word, bool transparent_tile)
 {
 	const auto flag = [](const char* name)
 	{
 		const auto* value = std::getenv(name);
 		return value && value[0] == '1' && !value[1];
 	};
-	static const bool linear = flag("RSX_D3D12_GUARDED_LOCAL_DEPTH16_DRAW");
-	static const bool tiled = flag("RSX_D3D12_GUARDED_LOCAL_TILE_DEPTH16_DRAW");
-	return transparent_tile ? tiled : linear;
+	static const bool linear_d16 = flag("RSX_D3D12_GUARDED_LOCAL_DEPTH16_DRAW");
+	static const bool tiled_d16 = flag("RSX_D3D12_GUARDED_LOCAL_TILE_DEPTH16_DRAW");
+	static const bool linear_d24 = flag("RSX_D3D12_GUARDED_LOCAL_DEPTH24S8_DRAW");
+	static const bool tiled_d24 = flag("RSX_D3D12_GUARDED_LOCAL_TILE_DEPTH24S8_DRAW");
+	return word == 2 ? (transparent_tile ? tiled_d16 : linear_d16) :
+		word == 4 && (transparent_tile ? tiled_d24 : linear_d24);
+}
+
+static bool guarded_main_linear_integer_clear_enabled(u32 word)
+{
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool d16 = flag("RSX_D3D12_GUARDED_MAIN_LINEAR_DEPTH16_CLEAR");
+	static const bool d24 = flag("RSX_D3D12_GUARDED_MAIN_LINEAR_DEPTH24S8_CLEAR");
+	return word == 2 ? d16 : word == 4 && d24;
+}
+
+static bool guarded_main_linear_integer_draw_enabled(u32 word)
+{
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool d16 = flag("RSX_D3D12_GUARDED_MAIN_LINEAR_DEPTH16_DRAW");
+	static const bool d24 = flag("RSX_D3D12_GUARDED_MAIN_LINEAR_DEPTH24S8_DRAW");
+	return word == 2 ? d16 : word == 4 && d24;
+}
+
+static bool tiled_main_integer_draw_enabled(u32 word)
+{
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool d16 = flag("RSX_D3D12_TILED_DEPTH16_DRAW");
+	static const bool d24 = flag("RSX_D3D12_TILED_DEPTH24S8_DRAW");
+	return word == 2 ? d16 : word == 4 && d24;
+}
+
+static bool tiled_main_integer_clear_enabled(u32 word)
+{
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool d16 = flag("RSX_D3D12_TILED_DEPTH16_CLEAR");
+	static const bool d24 = flag("RSX_D3D12_TILED_DEPTH24S8_CLEAR");
+	return word == 2 ? d16 : word == 4 && d24;
+}
+
+static bool guarded_linear_d16_draw_samples(u32 samples, const rsx::rsx_state& regs, bool main)
+{
+	if (samples == 1)
+		return true;
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool local_msaa = flag("RSX_D3D12_GUARDED_LOCAL_DEPTH16_MSAA_DRAW");
+	static const bool main_msaa = flag("RSX_D3D12_GUARDED_MAIN_LINEAR_DEPTH16_MSAA_DRAW");
+	return (main ? main_msaa : local_msaa) && (samples == 2 || samples == 4) && d3d12::allow_shared_msaa() &&
+		regs.msaa_enabled() && !regs.msaa_alpha_to_one_enabled() && !regs.msaa_alpha_to_coverage_enabled();
+}
+
+static bool guarded_linear_depth_draw_supported(u32 word, u32 samples, const rsx::rsx_state& regs, bool main)
+{
+	if (regs.depth_bounds_test_enabled())
+		return false;
+	if (word == 2)
+		return guarded_linear_d16_draw_samples(samples, regs, main) && regs.depth_test_enabled() &&
+			regs.depth_write_enabled() && !regs.stencil_test_enabled();
+	if (word != 4 || !tiled_depth_draw_can_write(regs, word))
+		return false;
+	if (samples == 1)
+		return true;
+	// Permit only a stencil producer on the expanded grid. We have
+	// an exact integer stencil SRV, not a bit-exact D24 MSAA readback.
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool local_stencil = flag("RSX_D3D12_GUARDED_LOCAL_DEPTH24S8_MSAA_STENCIL_DRAW");
+	static const bool main_stencil = flag("RSX_D3D12_GUARDED_MAIN_LINEAR_DEPTH24S8_MSAA_STENCIL_DRAW");
+	return (main ? main_stencil : local_stencil) && (samples == 2 || samples == 4) &&
+		d3d12::allow_shared_msaa() && regs.msaa_enabled() && regs.stencil_test_enabled() &&
+		!regs.depth_test_enabled() && !regs.depth_write_enabled() &&
+		!regs.msaa_alpha_to_one_enabled() && !regs.msaa_alpha_to_coverage_enabled();
+}
+
+static bool guarded_linear_depth_clear_samples(u32 word, u32 samples, bool main, u32 aspects, u8 stencil_mask)
+{
+	if (samples == 1)
+		return true;
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool local_msaa = flag("RSX_D3D12_GUARDED_LOCAL_DEPTH16_MSAA_CLEAR");
+	static const bool main_msaa = flag("RSX_D3D12_GUARDED_MAIN_LINEAR_DEPTH16_MSAA_CLEAR");
+	static const bool local_stencil = flag("RSX_D3D12_GUARDED_LOCAL_DEPTH24S8_MSAA_STENCIL_CLEAR");
+	static const bool main_stencil = flag("RSX_D3D12_GUARDED_MAIN_LINEAR_DEPTH24S8_MSAA_STENCIL_CLEAR");
+	if ((samples != 2 && samples != 4) || !d3d12::allow_shared_msaa())
+		return false;
+	if (word == 2)
+		return aspects == 1 && (main ? main_msaa : local_msaa);
+	// Admit the native full-mask stencil clear only. D24 depth is
+	// never downloaded or scattered through the stencil-only route.
+	return word == 4 && aspects == 2 && stencil_mask == 0xff &&
+		(main ? main_stencil : local_stencil);
+}
+
+static bool tiled_main_depth_clear_samples(u32 word, u32 samples, u32 aspects, u8 stencil_mask)
+{
+	if (samples == 1)
+		return true;
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool d16 = flag("RSX_D3D12_TILED_DEPTH16_MSAA_CLEAR");
+	static const bool d24 = flag("RSX_D3D12_TILED_DEPTH24S8_MSAA_STENCIL_CLEAR");
+	return (samples == 2 || samples == 4) && d3d12::allow_shared_msaa() &&
+		((word == 2 && d16) || (word == 4 && d24 && aspects == 2 && stencil_mask));
+}
+
+static bool tiled_main_depth_draw_samples(u32 word, u32 samples, const rsx::rsx_state& regs)
+{
+	if (samples == 1)
+		return true;
+	const auto flag = [](const char* name)
+	{
+		const auto* value = std::getenv(name);
+		return value && value[0] == '1' && !value[1];
+	};
+	static const bool d16 = flag("RSX_D3D12_TILED_DEPTH16_MSAA_DRAW");
+	static const bool d24 = flag("RSX_D3D12_TILED_DEPTH24S8_MSAA_STENCIL_DRAW");
+	return (samples == 2 || samples == 4) && d3d12::allow_shared_msaa() && regs.msaa_enabled() &&
+		!regs.depth_bounds_test_enabled() && !regs.msaa_alpha_to_one_enabled() &&
+		!regs.msaa_alpha_to_coverage_enabled() && ((word == 2 && d16) ||
+			(word == 4 && d24 && regs.stencil_test_enabled() &&
+				!regs.depth_test_enabled() && !regs.depth_write_enabled()));
 }
 
 bool D3D12GSRender::eligible_tiled_integer_depth(const rsx::surface_scaling_config_t& policy,
@@ -1587,14 +1922,6 @@ bool D3D12GSRender::eligible_tiled_integer_depth(const rsx::surface_scaling_conf
 		return value && value[0] == '1' && !value[1];
 	};
 	static const bool native = flag("RSX_D3D12_NATIVE_ZETA_RESTORE");
-	static const bool d16_clear = flag("RSX_D3D12_TILED_DEPTH16_CLEAR");
-	static const bool d24_clear = flag("RSX_D3D12_TILED_DEPTH24S8_CLEAR");
-	static const bool d16_msaa_clear = flag("RSX_D3D12_TILED_DEPTH16_MSAA_CLEAR");
-	static const bool d16_msaa_draw = flag("RSX_D3D12_TILED_DEPTH16_MSAA_DRAW");
-	static const bool d24_msaa_stencil = flag("RSX_D3D12_TILED_DEPTH24S8_MSAA_STENCIL_CLEAR");
-	static const bool d24_msaa_stencil_draw = flag("RSX_D3D12_TILED_DEPTH24S8_MSAA_STENCIL_DRAW");
-	static const bool d16_draw = flag("RSX_D3D12_TILED_DEPTH16_DRAW");
-	static const bool d24_draw = flag("RSX_D3D12_TILED_DEPTH24S8_DRAW");
 	const auto& layout = m_ctx->fb.layout;
 	const auto& clear = m_ctx->draw_state.clear;
 	const auto& source = m_ctx->fb.memory_sources.zeta;
@@ -1602,29 +1929,37 @@ bool D3D12GSRender::eligible_tiled_integer_depth(const rsx::surface_scaling_conf
 	const u32 aspects = clear.mask & 3u;
 	const auto samples = rsx::d3d12_sample_count(layout.aa_mode);
 	const auto& regs = *m_ctx->register_state;
-	const bool msaa_admitted = samples == 1 || (d3d12::allow_shared_msaa() &&
-		((word == 2 && operation == rsx::context_clear_depth && d16_msaa_clear) ||
-		 (word == 4 && operation == rsx::context_clear_depth && d24_msaa_stencil && aspects == 2 && clear.stencil_write_mask) ||
-		 (operation == rsx::context_draw && regs.msaa_enabled() &&
-			!regs.depth_bounds_test_enabled() && !regs.msaa_alpha_to_one_enabled() &&
-			!regs.msaa_alpha_to_coverage_enabled() && ((word == 2 && d16_msaa_draw) ||
-				(word == 4 && d24_msaa_stencil_draw && regs.stencil_test_enabled() &&
-				 !regs.depth_test_enabled() && !regs.depth_write_enabled())))));
-	const bool local_single = source.is_local_for(layout.zeta_address) && samples == 1;
-	const bool local_owned_draw = local_single && word == 2 && operation == rsx::context_draw &&
-		!regs.depth_bounds_test_enabled() && (guarded_local_d16_draw_enabled(false) || guarded_local_d16_draw_enabled(true));
-	const bool local_owned_clear = operation == rsx::context_clear_depth && local_single &&
+	const bool msaa_admitted = samples == 1 || (operation == rsx::context_draw
+		? tiled_main_depth_draw_samples(word, samples, regs)
+		: operation == rsx::context_clear_depth &&
+			tiled_main_depth_clear_samples(word, samples, aspects, clear.stencil_write_mask));
+	const bool local_depth = source.is_local_for(layout.zeta_address);
+	const bool local_owned_draw = local_depth && operation == rsx::context_draw &&
+		guarded_linear_depth_draw_supported(word, samples, regs, false) &&
+		(guarded_local_integer_draw_enabled(word, false) || guarded_local_integer_draw_enabled(word, true));
+	const bool local_owned_clear = operation == rsx::context_clear_depth && local_depth &&
+		guarded_linear_depth_clear_samples(word, samples, false, aspects, clear.stencil_write_mask) &&
 		(guarded_local_integer_clear_enabled(word, false) || guarded_local_integer_clear_enabled(word, true)) &&
 		((aspects & 1u) || (word == 4 && (aspects & 2u) && clear.stencil_write_mask));
+	const bool main_tiled_draw = tiled_main_integer_draw_enabled(word);
+	const bool main_linear_draw = source.is_main_for(layout.zeta_address) && operation == rsx::context_draw &&
+		guarded_main_linear_integer_draw_enabled(word) && guarded_linear_depth_draw_supported(word, samples, regs, true);
 	const auto draw_planes = [&]
 	{
-		return word == 2
-			? (d16_draw || local_owned_draw) && regs.depth_test_enabled() && regs.depth_write_enabled() && !regs.stencil_test_enabled()
-			: word == 4 && d24_draw && tiled_depth_draw_can_write(regs, word);
+		if (local_owned_draw || main_linear_draw)
+			return true;
+		return main_tiled_draw && (word == 2
+			? regs.depth_test_enabled() && regs.depth_write_enabled() && !regs.stencil_test_enabled()
+			: word == 4 && tiled_depth_draw_can_write(regs, word));
 	};
+	const bool main_linear_clear = operation == rsx::context_clear_depth &&
+		guarded_linear_depth_clear_samples(word, samples, true, aspects, clear.stencil_write_mask) &&
+		source.is_main_for(layout.zeta_address) && guarded_main_linear_integer_clear_enabled(word) &&
+		((aspects & 1u) || (word == 4 && (aspects & 2u) && clear.stencil_write_mask));
+	const bool main_tiled_clear = tiled_main_integer_clear_enabled(word);
+	const bool clear_allowed = main_tiled_clear || local_owned_clear || main_linear_clear;
 	const bool admitted = operation == rsx::context_clear_depth
-		? (!clear.color_mask && (word == 2 ? (d16_clear || local_owned_clear) && aspects == 1
-			: word == 4 && (d24_clear || local_owned_clear) && aspects))
+		? (!clear.color_mask && clear_allowed && (word == 2 ? aspects == 1 : word == 4 && aspects))
 		: operation == rsx::context_draw && draw_planes() &&
 			layout.target == rsx::surface_target::none &&
 			!m_taa_enabled && !m_fsr_requested && !m_object_motion_enabled &&
@@ -1632,7 +1967,8 @@ bool D3D12GSRender::eligible_tiled_integer_depth(const rsx::surface_scaling_conf
 			!m_active_query && !m_ctx->cond_render.hw_cond_active && tiled_draw_texture_gate(false, local_owned_draw);
 	if (!native || !admitted || policy.scale_percent != 100 || m_ctx->fb.current_context != operation ||
 		!m_ctx->graphics_state.test(rsx::pipeline_state::rtt_config_valid) ||
-		layout.raster_type != rsx::surface_raster_type::linear || !msaa_admitted ||
+		layout.raster_type != rsx::surface_raster_type::linear ||
+		(!msaa_admitted && !local_owned_draw && !main_linear_draw && !local_owned_clear && !main_linear_clear) ||
 		!layout.width || !layout.height ||
 		std::any_of(layout.color_addresses.begin(), layout.color_addresses.end(), [](u32 ea) { return ea != 0; }) ||
 		!layout.zeta_address || (!source.is_main_for(layout.zeta_address) && !local_owned_clear && !local_owned_draw))
@@ -1651,13 +1987,18 @@ bool D3D12GSRender::eligible_tiled_integer_depth(const rsx::surface_scaling_conf
 		// Both layouts are CPU-linear. Transparent bound tiles need
 		// a separate opt-in and a proof for the entire tile envelope.
 		const auto mapping = fw.read_tile_mapping();
-		const bool allow_linear = local_owned_draw ? guarded_local_d16_draw_enabled(false)
+		const bool allow_linear = local_owned_draw ? guarded_local_integer_draw_enabled(word, false)
 			: guarded_local_integer_clear_enabled(word, false);
-		const bool allow_tile = local_owned_draw ? guarded_local_d16_draw_enabled(true)
+		const bool allow_tile = local_owned_draw ? guarded_local_integer_draw_enabled(word, true)
 			: guarded_local_integer_clear_enabled(word, true);
 		return (allow_linear && mapping.matches_unowned_linear_local_range(source.offset, range)) ||
 			(allow_tile && mapping.matches_unowned_transparent_local_tile(source.offset, range, rows.pitch, rows.row_bytes));
 	}
+	if ((main_linear_clear || main_linear_draw) &&
+		fw.read_tile_mapping().matches_unowned_linear_main_range(source.offset, range))
+		return true;
+	if (!msaa_admitted || (operation == rsx::context_clear_depth ? !main_tiled_clear : !main_tiled_draw))
+		return false;
 	return fw.overlaps_main_io_tile(utils::address_range32::start_length(source.offset, static_cast<u32>(bytes))) ||
 		fw.overlaps_main_memory_tile(range);
 }
@@ -1719,45 +2060,62 @@ bool D3D12GSRender::prepare_tiled_integer_depth_target(const rsx::surface_scalin
 		rows.rows > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION))
 		fmt::throw_exception("D3D12 tiled D16 needs native multisample depth and expansion support");
 
+	auto* old = cache.get_texture_from_depth_stencil_if_applicable(address);
+	if (!can_replace_cached_attachment_with_tiled(address, old, true))
+		fmt::throw_exception("D3D12 tiled target would replace unresolved cached guest content");
+	const u64 previous_key = old ? (1ull << 63) | reinterpret_cast<u64>(old) : 0;
 	using traits = d3d12::common_surface_traits;
 	const bool local = source.is_local_for(address);
 	std::optional<exclusive_attachment_seed> seed;
+	const auto& clear = m_ctx->draw_state.clear;
+	const u32 clear_aspects = clear.mask & 3u;
 	if (local)
 	{
-		ensure(samples == 1 &&
-			((m_ctx->fb.current_context == rsx::context_clear_depth &&
-				(layout.depth_format == rsx::surface_depth_format2::z16_uint ||
-				 layout.depth_format == rsx::surface_depth_format2::z24s8_uint)) ||
-			 (m_ctx->fb.current_context == rsx::context_draw && layout.depth_format == rsx::surface_depth_format2::z16_uint)));
 		const bool depth_clear = m_ctx->fb.current_context == rsx::context_clear_depth;
+		ensure((depth_clear && guarded_linear_depth_clear_samples(word, samples, false, clear_aspects, clear.stencil_write_mask)) ||
+			(m_ctx->fb.current_context == rsx::context_draw &&
+			 guarded_linear_depth_draw_supported(word, samples, *m_ctx->register_state, false)));
 		const auto enabled = [&](bool tile) { return depth_clear ? guarded_local_integer_clear_enabled(word, tile)
-			: guarded_local_d16_draw_enabled(tile); };
+			: guarded_local_integer_draw_enabled(word, tile); };
 		if (enabled(true))
 		{
 			if (auto prepared = traits::prepare_local_depth_owner(*m_ctx->rsxthr, source, address,
-				rows, layout.depth_format, m_guest_pages, true))
+				rows, layout.depth_format, m_guest_pages, true, false, previous_key))
 				seed.emplace(std::move(*prepared));
 		}
 		if (!seed && enabled(false))
 		{
 			if (auto prepared = traits::prepare_local_depth_owner(*m_ctx->rsxthr, source, address,
-				rows, layout.depth_format, m_guest_pages))
+				rows, layout.depth_format, m_guest_pages, false, false, previous_key))
 				seed.emplace(std::move(*prepared));
 		}
 	}
-	else if (auto prepared = traits::prepare_tiled_owner(*m_ctx->rsxthr, source, address, rows, word, m_guest_pages))
+	else
 	{
-		seed.emplace(std::move(*prepared));
+		const bool depth_clear = m_ctx->fb.current_context == rsx::context_clear_depth;
+		const auto& regs = *m_ctx->register_state;
+		const bool linear_draw = m_ctx->fb.current_context == rsx::context_draw &&
+			guarded_main_linear_integer_draw_enabled(word) && guarded_linear_depth_draw_supported(word, samples, regs, true);
+		if (depth_clear ? (guarded_linear_depth_clear_samples(word, samples, true, clear_aspects, clear.stencil_write_mask) &&
+			guarded_main_linear_integer_clear_enabled(word)) : linear_draw)
+		{
+			if (auto prepared = traits::prepare_local_depth_owner(*m_ctx->rsxthr, source, address,
+				rows, layout.depth_format, m_guest_pages, false, true, previous_key))
+				seed.emplace(std::move(*prepared));
+		}
+		if (!seed && (depth_clear ? (tiled_main_integer_clear_enabled(word) &&
+			tiled_main_depth_clear_samples(word, samples, clear_aspects, clear.stencil_write_mask)) :
+			(tiled_main_integer_draw_enabled(word) && tiled_main_depth_draw_samples(word, samples, regs))))
+		{
+			if (auto prepared = traits::prepare_tiled_owner(*m_ctx->rsxthr, source, address, rows, word, m_guest_pages, previous_key))
+				seed.emplace(std::move(*prepared));
+		}
 	}
 	if (!seed)
 		fmt::throw_exception("D3D12 cannot acquire a private integer depth target");
-	auto* old = cache.get_texture_from_depth_stencil_if_applicable(address);
-	if (!can_replace_cached_attachment_with_tiled(address, old, true))
-		fmt::throw_exception("D3D12 tiled target would replace unresolved cached guest content");
 	auto& storage = get_current_resource_storage();
 	cache.detach_bindings(storage.command_list.Get());
-	if (old)
-		ensure(cache.invalidate_attachment(address, old, true));
+	retire_clean_attachment_for_tiled(address, old, true);
 
 	m_targets_bound = false;
 	m_targets_dirty = true;
@@ -1810,6 +2168,16 @@ static bool tiled_pair_blend_supported(const rsx::rsx_state& regs)
 		native_equation(regs.blend_equation_rgb()) && native_equation(regs.blend_equation_a());
 }
 
+static bool paired_transparent_local_depth_enabled(u32 depth_word, u32 samples)
+{
+	static const bool enabled = []
+	{
+		const auto* value = std::getenv("RSX_D3D12_TILED_COLOR_LOCAL_TRANSPARENT_DEPTH");
+		return value && value[0] == '1' && !value[1];
+	}();
+	return enabled && samples == 1 && (depth_word == 2 || depth_word == 4);
+}
+
 std::optional<u8> D3D12GSRender::eligible_tiled_color_depth_pair(const rsx::surface_scaling_config_t& policy,
 	rsx::framebuffer_creation_context operation) const
 {
@@ -1820,6 +2188,9 @@ std::optional<u8> D3D12GSRender::eligible_tiled_color_depth_pair(const rsx::surf
 	};
 	static const bool native = yes("RSX_D3D12_NATIVE_ZETA_RESTORE");
 	static const bool clear_enabled = yes("RSX_D3D12_TILED_COLOR_DEPTH_CLEAR");
+	static const bool local_pair_clear = yes("RSX_D3D12_GUARDED_LOCAL_TILED_PAIR_CLEAR");
+	static const bool local_pair_d24_clear = yes("RSX_D3D12_GUARDED_LOCAL_TILED_PAIR_D24S8_CLEAR");
+	static const bool local_pair_draw = yes("RSX_D3D12_GUARDED_LOCAL_TILED_PAIR_DRAW");
 	static const bool local_depth_clear = yes("RSX_D3D12_TILED_COLOR_LOCAL_DEPTH_CLEAR");
 	static const bool local_d24_clear = yes("RSX_D3D12_TILED_COLOR_LOCAL_D24S8_CLEAR");
 	static const bool local_d24_draw = yes("RSX_D3D12_TILED_COLOR_LOCAL_D24S8_DRAW");
@@ -1906,7 +2277,44 @@ std::optional<u8> D3D12GSRender::eligible_tiled_color_depth_pair(const rsx::surf
 		layout.color_format, layout.depth_format, false);
 	const auto depth_rows = d3d12::guest_surface_rows(layout.width, layout.height, samples, layout.actual_zeta_pitch,
 		layout.color_format, layout.depth_format, true);
-	if (!overlaps(layout.color_addresses[slot], sources.color[slot], color_rows))
+	const u32 color_address = layout.color_addresses[slot];
+	if (sources.color[slot].is_local_for(color_address))
+	{
+		const bool d16 = layout.depth_format == rsx::surface_depth_format2::z16_uint;
+		const bool d24 = layout.depth_format == rsx::surface_depth_format2::z24s8_uint;
+		const bool admits_local_pair = operation == rsx::context_clear_all
+			? local_pair_clear && ((d16 && (clear.mask & 3u) == 1u) || (d24 && local_pair_d24_clear && writes_zeta))
+			: operation == rsx::context_draw && local_pair_draw && d16 && regs.depth_test_enabled() &&
+				regs.depth_write_enabled() && !regs.depth_bounds_test_enabled() && !regs.stencil_test_enabled() &&
+				!(regs.blend_enabled_mask() & (1u << slot)) && tiled_draw_texture_gate(false, true);
+		if (!admits_local_pair || samples != 1 || layout.color_format != rsx::surface_color_format::a8r8g8b8 ||
+			!sources.zeta.is_local_for(layout.zeta_address))
+			return {};
+		const auto tile_range = [](u32 address, rsx::surface_row_span rows) -> std::optional<utils::address_range32>
+		{
+			const u64 bytes = rows.occupied_bytes();
+			if (!rows.valid() || !bytes || bytes > UINT32_MAX || u64(address) + bytes > (1ull << 32))
+				return {};
+			return utils::address_range32::start_length(address, static_cast<u32>(bytes));
+		};
+		const auto color_range = tile_range(color_address, color_rows);
+		const auto depth_range = tile_range(layout.zeta_address, depth_rows);
+		if (!color_range || !depth_range || color_range->overlaps(*depth_range))
+			return {};
+		const auto mapping = fw.read_tile_mapping();
+		const auto color_tile = mapping.unowned_transparent_local_tile_envelope(sources.color[slot].offset,
+			*color_range, color_rows.pitch, color_rows.row_bytes);
+		const auto depth_tile = mapping.unowned_transparent_local_tile_envelope(sources.zeta.offset,
+			*depth_range, depth_rows.pitch, depth_rows.row_bytes);
+		const auto page_envelope = [](const auto& tile)
+		{
+			return utils::address_range32::start_end(tile.start & ~4095u, tile.end | 4095u);
+		};
+		if (!color_tile || !depth_tile || page_envelope(*color_tile).overlaps(page_envelope(*depth_tile)))
+			return {};
+		return slot;
+	}
+	if (!overlaps(color_address, sources.color[slot], color_rows))
 		return {};
 	if (sources.zeta.is_local_for(layout.zeta_address))
 	{
@@ -1929,6 +2337,17 @@ std::optional<u8> D3D12GSRender::eligible_tiled_color_depth_pair(const rsx::surf
 			layout.color_format != rsx::surface_color_format::a8r8g8b8 ||
 			!depth_rows.valid() || !color_rows.valid())
 			return {};
+		if (paired_transparent_local_depth_enabled(depth_word, samples))
+		{
+			const u64 bytes = depth_rows.occupied_bytes();
+			if (bytes > UINT32_MAX || u64(layout.zeta_address) + bytes > (1ull << 32))
+				return {};
+			const auto range = utils::address_range32::start_length(layout.zeta_address, static_cast<u32>(bytes));
+			const auto mapping = fw.read_tile_mapping();
+			if (!mapping.matches_unowned_linear_local_range(sources.zeta.offset, range) &&
+				!mapping.matches_unowned_transparent_local_tile(sources.zeta.offset, range, depth_rows.pitch, depth_rows.row_bytes))
+				return {};
+		}
 	}
 	else if (!overlaps(layout.zeta_address, sources.zeta, depth_rows))
 		return {};
@@ -1980,14 +2399,42 @@ bool D3D12GSRender::prepare_tiled_color_depth_targets(u8 slot, const rsx::surfac
 		color_rows.rows > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION))
 		fmt::throw_exception("D3D12 tiled color/depth pair requires multisample render and expansion support");
 
-	auto color_seed = traits::prepare_tiled_owner(*m_ctx->rsxthr, sources.color[slot], color_address,
-		color_rows, color_word, m_guest_pages);
+	auto* old_color = cache.get_texture_from_render_target_if_applicable(color_address);
+	auto* old_depth = cache.get_texture_from_depth_stencil_if_applicable(depth_address);
+	if (!can_replace_cached_attachment_with_tiled(color_address, old_color, false) ||
+		!can_replace_cached_attachment_with_tiled(depth_address, old_depth, true))
+		fmt::throw_exception("D3D12 tiled color/depth pair would replace unresolved cached guest content");
+
+	const u64 previous_color = old_color ? (1ull << 63) | reinterpret_cast<u64>(old_color) : 0;
+	const u64 previous_depth = old_depth ? (1ull << 63) | reinterpret_cast<u64>(old_depth) : 0;
+	const bool both_local = sources.color[slot].is_local_for(color_address);
+	auto color_seed = both_local ? std::optional<traits::tiled_owner_seed>{} :
+		traits::prepare_tiled_owner(*m_ctx->rsxthr, sources.color[slot], color_address,
+			color_rows, color_word, m_guest_pages, previous_color);
+	auto local_color_seed = both_local
+		? traits::prepare_local_color_owner(*m_ctx->rsxthr, sources.color[slot], color_address,
+			color_rows, layout.color_format, m_guest_pages, true, false, previous_color)
+		: std::optional<traits::local_color_owner_seed>{};
 	const bool mixed = sources.zeta.is_local_for(depth_address);
 	auto depth_seed = mixed ? std::optional<traits::tiled_owner_seed>{} :
-		traits::prepare_tiled_owner(*m_ctx->rsxthr, sources.zeta, depth_address, depth_rows, depth_word, m_guest_pages);
-	auto local_seed = mixed ? traits::prepare_local_depth_owner(*m_ctx->rsxthr, sources.zeta, depth_address,
-		depth_rows, layout.depth_format, m_guest_pages) : std::optional<traits::local_depth_owner_seed>{};
-	if (!color_seed || !(depth_seed || local_seed))
+		traits::prepare_tiled_owner(*m_ctx->rsxthr, sources.zeta, depth_address, depth_rows, depth_word, m_guest_pages, previous_depth);
+	auto local_seed = [&]() -> std::optional<traits::local_depth_owner_seed>
+	{
+		if (!mixed)
+			return {};
+		if (both_local)
+			return traits::prepare_local_depth_owner(*m_ctx->rsxthr, sources.zeta, depth_address,
+				depth_rows, layout.depth_format, m_guest_pages, true, false, previous_depth);
+		if (paired_transparent_local_depth_enabled(depth_word, samples))
+		{
+			if (auto tile = traits::prepare_local_depth_owner(*m_ctx->rsxthr, sources.zeta, depth_address,
+				depth_rows, layout.depth_format, m_guest_pages, true, false, previous_depth))
+				return tile;
+		}
+		return traits::prepare_local_depth_owner(*m_ctx->rsxthr, sources.zeta, depth_address,
+			depth_rows, layout.depth_format, m_guest_pages, false, false, previous_depth);
+	}();
+	if (both_local ? (!local_color_seed || !local_seed) : (!color_seed || !(depth_seed || local_seed)))
 		fmt::throw_exception("D3D12 tiled color/depth pair could not acquire both private mappings");
 	if (depth_seed && !traits::disjoint_tiled_attachment_plans(color_seed->plan, depth_seed->plan))
 		fmt::throw_exception("D3D12 tiled color/depth pair requires disjoint tile envelopes and logical ranges");
@@ -1996,7 +2443,7 @@ bool D3D12GSRender::prepare_tiled_color_depth_targets(u8 slot, const rsx::surfac
 		(clear.mask & 3u) == 2u && clear.stencil_write_mask;
 	const bool draw_stencil_only = m_ctx->fb.current_context == rsx::context_draw &&
 		regs.stencil_test_enabled() && !regs.depth_test_enabled() && !regs.depth_write_enabled();
-	if (local_seed && ((samples != 1 && samples != 2 && samples != 4) ||
+	if (local_seed && !both_local && ((samples != 1 && samples != 2 && samples != 4) ||
 		(m_ctx->fb.current_context != rsx::context_clear_all && m_ctx->fb.current_context != rsx::context_draw) ||
 		(layout.depth_format != rsx::surface_depth_format2::z16_uint &&
 			(layout.depth_format != rsx::surface_depth_format2::z24s8_uint ||
@@ -2005,20 +2452,12 @@ bool D3D12GSRender::prepare_tiled_color_depth_targets(u8 slot, const rsx::surfac
 		u64(color_seed->plan.tile.base_address) + color_seed->plan.tile.descriptor.size > local_seed->plan.range.start ||
 		color_seed->plan.logical_range.overlaps(local_seed->plan.range)))
 		fmt::throw_exception("D3D12 mixed framebuffer requires compatible ARGB8/integer ZETA and disjoint MAIN/LOCAL ranges");
-	auto* old_color = cache.get_texture_from_render_target_if_applicable(color_address);
-	auto* old_depth = cache.get_texture_from_depth_stencil_if_applicable(depth_address);
-	if (!can_replace_cached_attachment_with_tiled(color_address, old_color, false) ||
-		!can_replace_cached_attachment_with_tiled(depth_address, old_depth, true))
-		fmt::throw_exception("D3D12 tiled color/depth pair would replace unresolved cached guest content");
-
 	auto& frame = get_current_resource_storage();
 	cache.detach_bindings(frame.command_list.Get());
 	m_targets_bound = false;
 	m_targets_dirty = true;
-	if (old_color)
-		ensure(cache.invalidate_attachment(color_address, old_color, false));
-	if (old_depth)
-		ensure(cache.invalidate_attachment(depth_address, old_depth, true));
+	retire_clean_attachment_for_tiled(color_address, old_color, false);
+	retire_clean_attachment_for_tiled(depth_address, old_depth, true);
 
 	std::array<u32, 4> addresses{};
 	addresses[slot] = color_address;
@@ -2031,7 +2470,8 @@ bool D3D12GSRender::prepare_tiled_color_depth_targets(u8 slot, const rsx::surfac
 			layout.target, layout.aa_mode, addresses, depth_address, layout.actual_color_pitch, layout.actual_zeta_pitch,
 			m_ctx, policy, m_device.Get(), value, clear.depth_value, depth_word == 4 ? clear.stencil_value : 0);
 		std::array<tiled_attachment_request, 2> requests{{
-			{cache.m_bound_render_targets[slot].second, std::move(*color_seed), layout.color_format},
+			{cache.m_bound_render_targets[slot].second, both_local ? exclusive_attachment_seed{std::move(*local_color_seed)} :
+				exclusive_attachment_seed{std::move(*color_seed)}, layout.color_format},
 			{cache.m_bound_depth_stencil.second, mixed ? exclusive_attachment_seed{std::move(*local_seed)} :
 				exclusive_attachment_seed{std::move(*depth_seed)}, std::nullopt}}};
 		if (!arm_tiled_attachment_group(requests))
@@ -2090,6 +2530,16 @@ bool D3D12GSRender::guard_linear_local_framebuffers()
 	static const bool enabled = []
 	{
 		const auto* value = std::getenv("RSX_D3D12_GUARD_LINEAR_LOCAL_FRAMEBUFFERS");
+		return value && value[0] == '1' && !value[1];
+	}();
+	return enabled;
+}
+
+bool D3D12GSRender::guard_linear_main_framebuffers()
+{
+	static const bool enabled = []
+	{
+		const auto* value = std::getenv("RSX_D3D12_GUARD_LINEAR_MAIN_FRAMEBUFFERS");
 		return value && value[0] == '1' && !value[1];
 	}();
 	return enabled;
@@ -2456,11 +2906,7 @@ bool D3D12GSRender::prepare_render_targets(ID3D12GraphicsCommandList *copycmdlis
 	// framebuffer's recorded EA alone cannot prove its original DMA
 	// window is still linear. Tiled owners were considered first.
 	const bool strict_local_framebuffers = guard_linear_local_framebuffers();
-	static const bool strict_main_framebuffers = []
-	{
-		const auto* value = std::getenv("RSX_D3D12_GUARD_LINEAR_MAIN_FRAMEBUFFERS");
-		return value && value[0] == '1' && !value[1];
-	}();
+	const bool strict_main_framebuffers = guard_linear_main_framebuffers();
 	const auto& fw = *m_ctx->rsxthr;
 	const UINT samples = rsx::d3d12_sample_count(layout.aa_mode);
 	const u64 rows = u64(layout.height) * (samples > 1 ? samples / 2 : 1);
@@ -2485,12 +2931,15 @@ bool D3D12GSRender::prepare_render_targets(ID3D12GraphicsCommandList *copycmdlis
 			if (!bytes || bytes > UINT32_MAX || bytes > (1ull << 32) - address)
 				fmt::throw_exception("Invalid D3D12 framebuffer pitched span @0x%x", address);
 			const auto range = utils::address_range32::start_length(address, static_cast<u32>(bytes));
+			// Use the same mapping contract as the ordinary-watch
+			// provenance capture. A valid reverse entry does not exclude
+			// a second direct IO alias or an active firmware write lease.
 			if (strict_main_framebuffers && main &&
-				(!source.is_main_for(address) || !mapping.matches_linear_main_range(source.offset, range)))
-				fmt::throw_exception("D3D12 normal framebuffer needs a proven linear MAIN mapping @0x%x", address);
+				(!source.is_main_for(address) || !mapping.matches_unowned_linear_main_range(source.offset, range)))
+				fmt::throw_exception("D3D12 guarded framebuffer needs an unaliased, unowned linear MAIN mapping @0x%x", address);
 			if (strict_local_framebuffers && local &&
-				(!source.is_local_for(address) || !mapping.matches_linear_local_range(source.offset, range)))
-				fmt::throw_exception("D3D12 normal framebuffer needs a proven linear LOCAL mapping @0x%x", address);
+				(!source.is_local_for(address) || !mapping.matches_unowned_linear_local_range(source.offset, range)))
+				fmt::throw_exception("D3D12 guarded framebuffer needs an unaliased, unowned linear LOCAL mapping @0x%x", address);
 		};
 		for (const auto slot : target_slots)
 			if (!(null_color_aliases & (1u << slot)))
@@ -3368,10 +3817,12 @@ bool D3D12GSRender::prepare_render_targets(ID3D12GraphicsCommandList *copycmdlis
 			ensure(image);
 			exact_zeta_key = (1ull << 63) | reinterpret_cast<u64>(image);
 		}
-		restore_bound_surfaces(preserved, 0, d3d12::zeta_restore_planes::all, exact_zeta_key);
+		restore_bound_surfaces(preserved, 0, d3d12::zeta_restore_planes::all, exact_zeta_key,
+			m_ctx->fb.current_context != rsx::context_draw);
 	}
 	catch (...)
 	{
+		m_pending_clear_loads.clear();
 		m_targets_bound = false;
 		m_targets_dirty = true;
 		m_ctx->graphics_state |= rsx::pipeline_state::rtt_config_dirty |
@@ -3445,7 +3896,7 @@ bool D3D12GSRender::prepare_render_targets(ID3D12GraphicsCommandList *copycmdlis
 }
 
 void D3D12GSRender::restore_bound_surfaces(std::span<const u64> preserved, u64 zeta_key,
-	d3d12::zeta_restore_planes planes, u64 exact_integer_zeta_key)
+	d3d12::zeta_restore_planes planes, u64 exact_integer_zeta_key, bool upcoming_clear)
 {
 	for (auto& [key, record] : m_watched_surfaces)
 	{
@@ -3454,6 +3905,26 @@ void D3D12GSRender::restore_bound_surfaces(std::span<const u64> preserved, u64 z
         // allocated attachment does, so invalidate only that resource.
         m_feedback_snapshots.invalidate(record.resource.Get()); m_depth_aliases.invalidate(record.resource.Get());
         m_half_aliases.invalidate(record.resource.Get()); m_volume_aliases.invalidate(record.resource.Get());
+		const auto& clear = m_ctx->draw_state.clear;
+		const auto& clip = m_ctx->draw_state.scissor;
+		const auto guest = d3d12::guest_size(record.resource.Get());
+		const bool bound = record.is_depth ? surface_cache().m_bound_depth_stencil.second == record.resource.Get() :
+			std::any_of(surface_cache().m_bound_render_targets.begin(),surface_cache().m_bound_render_targets.end(),
+				[&](const auto& target){return target.second==record.resource.Get();});
+		if(upcoming_clear && bound && record.owner==m_ctx && record.common && !record.tiled &&
+			!record.shared_writeback_pending && !record.alias_stencil_reload_pending && !has_tiled_attachment() &&
+			!surface_cache().m_shared_guest_clear && !surface_cache().m_shared_draw_color_count && !zeta_key &&
+			m_resolution_policy.scale_percent==100 &&
+			d3d12::clear_replaces_guest_load(record.resource->GetDesc(),guest.width,guest.height,
+				{clip.x1,clip.y1,clip.x2,clip.y2},(clear.mask&0xf0) && clear.color_mask_full,
+				(clear.mask&1)!=0,(clear.mask&2)?clear.stencil_write_mask:0))
+		{
+			// Only target setup for this already decoded clear may elide a
+			// load. No publication/retirement is skipped. Metadata becomes
+			// initialized only after clear_surface records the native clear.
+			m_pending_clear_loads.push_back(key);
+			continue;
+		}
 		// Synchronous alias readback can reset the command list. Establish
 		// the DSV's pattern before its initializing clear and draws.
 		if (record.is_depth && record.resource->GetDesc().SampleDesc.Count > 1)
@@ -3663,36 +4134,41 @@ namespace
             ? plan : d3d12::raw_zeta_restore_plan{};
     }
 
-    d3d12::readback_plane normalize(ID3D12Resource* image,d3d12::readback_plane plane)
+    d3d12::readback_request record_surface_download(ID3D12Resource* surface, ID3D12Device* device,
+        ID3D12CommandQueue* queue, resource_storage& storage, D3D12_RESOURCE_STATES state, UINT plane, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache = nullptr, ID3D12Resource* staging = nullptr, bool raw = false, bool preserve_d32_bits = false, bool native_d24 = false, d3d12::transfer_codec codec = d3d12::transfer_codec::copy)
     {
-        const auto desc=image->GetDesc();const auto guest=d3d12::guest_size(image);
-        if(guest.width==desc.Width&&guest.height==desc.Height)return plane;
+        const auto desc=surface->GetDesc();const auto guest=d3d12::guest_size(surface);
         const UINT sx=desc.SampleDesc.Count>1?2:1,sy=desc.SampleDesc.Count>1?desc.SampleDesc.Count/2:1;
-        const UINT bytes=UINT(plane.bytes.size()/(size_t(plane.width)*plane.height));
-        plane.bytes=d3d12::resize_guest_grid(plane.bytes,UINT(desc.Width),desc.Height,guest.width,guest.height,bytes,desc.SampleDesc.Count);
-        plane.width=guest.width*sx;plane.height=guest.height*sy;plane.row_bytes=size_t(plane.width)*bytes;
-        return plane;
-    }
-    d3d12::readback_plane download(ID3D12Resource* surface, ID3D12Device* device,
-        ID3D12CommandQueue* queue, resource_storage& storage, D3D12_RESOURCE_STATES state, UINT plane, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache = nullptr, ID3D12Resource* staging = nullptr, bool raw = false, bool preserve_d32_bits = false, bool native_d24 = false)
-    {
-        d3d12::profile::scope download_profiling(d3d12::profile::surface_download);
+        const d3d12::transfer_transform transform{raw?UINT(desc.Width)*sx:guest.width*sx,
+            raw?desc.Height*sy:guest.height*sy,desc.SampleDesc.Count,codec};
+        // Diagnostic raw/cubemap dumps retain their native (possibly compressed) footprint.
+        const auto* processing=(codec!=d3d12::transfer_codec::copy||(!raw&&desc.DepthOrArraySize==1))?&transform:nullptr;
+
         if (surface->GetDesc().SampleDesc.Count > 1)
         {
             const bool depth = (surface->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
             auto samples = d3d12::expand_samples(device, storage.command_list.Get(), surface, state, depth, plane, cache, pattern, preserve_d32_bits, native_d24);
             const auto output_state = native_d24 ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_GENERIC_READ;
-            auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), samples->image.Get(), output_state, 0,[&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);},staging);
-            storage.set_new_command_list(true);
-            return raw?std::move(result):normalize(surface,std::move(result));
+            auto result = d3d12::record_download_plane(device, storage.command_list.Get(), samples->image.Get(), output_state, 0,staging,nullptr,processing);
+            result.temporary=samples;
+            return result;
         }
-        auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), surface, state, plane,[&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);},staging);
-        storage.set_new_command_list(true);
-        return raw?std::move(result):normalize(surface,std::move(result));
+        auto result = d3d12::record_download_plane(device, storage.command_list.Get(), surface, state, plane,staging,nullptr,processing);
+        return result;
     }
-    void reverse_components(std::vector<std::byte>& bytes, usz size)
+
+    d3d12::readback_plane download(ID3D12Resource* surface, ID3D12Device* device,
+        ID3D12CommandQueue* queue, resource_storage& storage, D3D12_RESOURCE_STATES state, UINT plane,
+        d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache=nullptr,
+        ID3D12Resource* staging=nullptr,bool raw=false,bool preserve_d32_bits=false,bool native_d24=false,
+        d3d12::transfer_codec codec=d3d12::transfer_codec::copy)
     {
-        d3d12::reverse_components(bytes.data(), bytes.size(), size);
+        d3d12::profile::scope download_profiling(d3d12::profile::surface_download);
+        auto request=record_surface_download(surface,device,queue,storage,state,plane,pattern,cache,staging,raw,preserve_d32_bits,native_d24,codec);
+        d3d12::complete_download_planes(device,queue,storage.command_list.Get(),std::span<d3d12::readback_request>(&request,1),
+            [&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);});
+        storage.set_new_command_list(true);
+        return d3d12::collect_download_plane(request);
     }
 
 }
@@ -3765,9 +4241,9 @@ void D3D12GSRender::dump_diagnostic_targets()
 std::vector<std::byte> rsx::download_color_surface(ID3D12Resource* surface, surface_color_format format,
     ID3D12Device* device, ID3D12CommandQueue* queue, d3d12_data_heap& readback, resource_storage& storage, D3D12_RESOURCE_STATES state, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache)
 {
-    auto result = download(surface, device, queue, storage, state, 0, pattern, cache, readback.get_heap());
-    const usz component_size = d3d12::guest_color_component_bytes(format);
-    reverse_components(result.bytes, component_size);
+    const auto bytes=d3d12::guest_color_component_bytes(format);
+    const auto codec=bytes==4?d3d12::transfer_codec::swap32:bytes==2?d3d12::transfer_codec::swap16:d3d12::transfer_codec::copy;
+    auto result = download(surface, device, queue, storage, state, 0, pattern, cache, readback.get_heap(),false,false,false,codec);
     return std::move(result.bytes);
 }
 
@@ -3779,13 +4255,44 @@ std::vector<std::byte> rsx::download_blit_rectangle(ID3D12Resource* surface, sur
     const auto desc = surface->GetDesc();
     const auto extent = d3d12::guest_size(surface);
     ensure(desc.Width == extent.width && desc.Height == extent.height && desc.Format == get_color_surface_format(format));
+    const auto component=d3d12::guest_color_component_bytes(format);
+    const d3d12::transfer_transform transform{box.right-box.left,box.bottom-box.top,1,
+        component==4?d3d12::transfer_codec::swap32:component==2?d3d12::transfer_codec::swap16:d3d12::transfer_codec::copy};
     auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), surface, state, 0,
-        [&](auto* commands){ensure(commands == storage.command_list.Get()); storage.execute(queue);}, readback.get_heap(), &box);
+        [&](auto* commands){ensure(commands == storage.command_list.Get()); storage.execute(queue);}, readback.get_heap(), &box,&transform);
     storage.set_new_command_list(true);
     ensure(result.width == box.right - box.left && result.height == box.bottom - box.top &&
         result.row_bytes == usz(result.width) * rsx::get_format_block_size_in_bytes(format) &&
         result.bytes.size() == result.row_bytes * result.height);
-    reverse_components(result.bytes, d3d12::guest_color_component_bytes(format));
+    return std::move(result.bytes);
+}
+
+std::vector<std::byte> rsx::download_expanded_argb8_rectangle(ID3D12Resource* surface,
+    ID3D12Device* device, ID3D12CommandQueue* queue, d3d12_data_heap& readback, resource_storage& storage,
+    D3D12_RESOURCE_STATES state, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache,
+    const D3D12_BOX& box)
+{
+    d3d12::profile::scope download_profiling(d3d12::profile::surface_download);
+    constexpr auto format = surface_color_format::a8r8g8b8;
+    const auto desc = surface->GetDesc();
+    const auto extent = d3d12::guest_size(surface);
+    const auto count = desc.SampleDesc.Count;
+    ensure(desc.Format == get_color_surface_format(format) && (count == 2 || count == 4) &&
+        desc.Width == extent.width && desc.Height == extent.height &&
+        box.left < box.right && box.top < box.bottom && box.front == 0 && box.back == 1 &&
+        box.right <= u64(extent.width) * 2 && box.bottom <= u64(extent.height) * (count / 2));
+    // Reuse the usual expansion, including its RSX sample order. This is
+    // a crop of the single-sample scratch image, not an MSAA resolve.
+    auto expanded = d3d12::expand_samples(device, storage.command_list.Get(), surface, state, false, 0, cache, pattern);
+    const d3d12::transfer_transform transform{box.right-box.left,box.bottom-box.top,1,d3d12::transfer_codec::swap32};
+    auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), expanded->image.Get(),
+        D3D12_RESOURCE_STATE_GENERIC_READ, 0,
+        [&](auto* commands){ensure(commands == storage.command_list.Get()); storage.execute(queue);},
+        readback.get_heap(), &box,&transform);
+    storage.set_new_command_list(true);
+    ensure(result.format == desc.Format && result.width == box.right - box.left &&
+        result.height == box.bottom - box.top && result.row_bytes == usz(result.width) * 4 &&
+        result.bytes.size() == result.row_bytes * result.height);
     return std::move(result.bytes);
 }
 
@@ -3793,26 +4300,77 @@ std::vector<std::byte> rsx::download_stencil_surface(ID3D12Resource* surface, ID
     ID3D12CommandQueue* queue, d3d12_data_heap& readback, resource_storage& storage, D3D12_RESOURCE_STATES state,
     d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache)
 {
-    auto plane = download(surface, device, queue, storage, state, 1, pattern, cache, readback.get_heap());
+    const auto desc=surface->GetDesc();
+    const auto codec=desc.SampleDesc.Count>1?d3d12::transfer_codec::copy:
+        desc.Format==DXGI_FORMAT_R32G8X24_TYPELESS?d3d12::transfer_codec::stencil8:d3d12::transfer_codec::stencil4;
+    auto plane = download(surface, device, queue, storage, state, 1, pattern, cache, readback.get_heap(),false,false,false,codec);
     const auto extent = d3d12::guest_size(surface);
     const auto samples = surface->GetDesc().SampleDesc.Count;
     const auto sx = samples > 1 ? 2u : 1u;
     ensure((samples == 1 || samples == 2 || samples == 4) &&
         plane.width == extent.width * sx && plane.height == extent.height * (samples / sx));
-    const usz pixels = usz(plane.width) * plane.height;
-    ensure(pixels && plane.bytes.size() % pixels == 0);
-    const usz stride = plane.bytes.size() / pixels;
-    ensure(stride == 1 || stride == 4 || stride == 8);
-    d3d12::profile::scope packing_profiling(d3d12::profile::depth_pack);
-    std::vector<std::byte> stencil(pixels);
-    d3d12::unpack_stencil_samples(plane.bytes.data(), stencil.data(), pixels, stride);
-    return stencil;
+    ensure(plane.bytes.size()==usz(plane.width)*plane.height);
+    return std::move(plane.bytes);
+}
+
+namespace
+{
+    d3d12::readback_plane download_expanded_integer_zeta_rectangle(ID3D12Resource* surface,
+        ID3D12Device* device, ID3D12CommandQueue* queue, d3d12_data_heap& readback, resource_storage& storage,
+        D3D12_RESOURCE_STATES state, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache,
+        const D3D12_BOX& box, bool stencil)
+    {
+        d3d12::profile::scope download_profiling(d3d12::profile::surface_download);
+        const auto desc = surface->GetDesc();
+        const auto extent = d3d12::guest_size(surface);
+        const auto count = desc.SampleDesc.Count;
+        const auto input_format = stencil ? DXGI_FORMAT_R24G8_TYPELESS : DXGI_FORMAT_R16_TYPELESS;
+        const auto output_format = stencil ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_FLOAT;
+        const usz output_word = stencil ? 1 : sizeof(u16);
+        ensure(desc.Format == input_format && (count == 2 || count == 4) &&
+            desc.Width == extent.width && desc.Height == extent.height &&
+            box.left < box.right && box.top < box.bottom && box.front == 0 && box.back == 1 &&
+            box.right <= u64(extent.width) * 2 && box.bottom <= u64(extent.height) * (count / 2));
+        auto expanded = d3d12::expand_samples(device, storage.command_list.Get(), surface, state, true, stencil ? 1 : 0, cache, pattern);
+        ensure(expanded->image->GetDesc().Format == output_format);
+        const d3d12::transfer_transform transform{box.right-box.left,box.bottom-box.top,1,
+            stencil?d3d12::transfer_codec::copy:d3d12::transfer_codec::unorm16};
+        auto result = d3d12::download_plane(device, queue, storage.command_list.Get(), expanded->image.Get(),
+            D3D12_RESOURCE_STATE_GENERIC_READ, 0,
+            [&](auto* commands){ensure(commands == storage.command_list.Get()); storage.execute(queue);},
+            readback.get_heap(), &box,&transform);
+        storage.set_new_command_list(true);
+        ensure(result.format == output_format && result.width == box.right - box.left &&
+            result.height == box.bottom - box.top && result.row_bytes == usz(result.width) * output_word &&
+            result.bytes.size() == result.row_bytes * result.height);
+        return result;
+    }
+
+}
+
+std::vector<std::byte> rsx::download_expanded_stencil_rectangle(ID3D12Resource* surface,
+    ID3D12Device* device, ID3D12CommandQueue* queue, d3d12_data_heap& readback, resource_storage& storage,
+    D3D12_RESOURCE_STATES state, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache,
+    const D3D12_BOX& box)
+{
+    auto result = download_expanded_integer_zeta_rectangle(surface, device, queue, readback, storage, state, pattern, cache, box, true);
+    return std::move(result.bytes);
+}
+
+std::vector<std::byte> rsx::download_expanded_d16_rectangle(ID3D12Resource* surface,
+    ID3D12Device* device, ID3D12CommandQueue* queue, d3d12_data_heap& readback, resource_storage& storage,
+    D3D12_RESOURCE_STATES state, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache,
+    const D3D12_BOX& box)
+{
+    auto result = download_expanded_integer_zeta_rectangle(surface, device, queue, readback, storage, state, pattern, cache, box, false);
+    return std::move(result.bytes);
 }
 
 std::array<std::vector<std::byte>, 2> rsx::download_depth_surface(ID3D12Resource* surface, surface_depth_format2 format,
     ID3D12Device* device, ID3D12CommandQueue* queue, d3d12_data_heap& readback, resource_storage& storage,
     D3D12_RESOURCE_STATES state, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache, bool include_stencil, bool preserve_d32_bits)
 {
+    d3d12::profile::scope download_profiling(d3d12::profile::surface_download);
     const auto desc = surface->GetDesc();
     const auto samples = desc.SampleDesc.Count;
     const auto guest = d3d12::guest_size(surface);
@@ -3827,8 +4385,28 @@ std::array<std::vector<std::byte>, 2> rsx::download_depth_surface(ID3D12Resource
     const auto d24_plan = format == surface_depth_format2::z24s8_uint
         ? plan_native_d24_msaa_readback(device, desc, guest) : d3d12::raw_zeta_restore_plan{};
     const bool native_d24 = d24_plan.depth_bytes != 0;
-    auto depth = download(surface, device, queue, storage, state, 0, pattern, cache, readback.get_heap(),
-        preserve_d32_bits || native_d24, preserve_d32_bits, native_d24);
+    using C=d3d12::transfer_codec;
+    const auto codec=format==surface_depth_format2::z16_float?C::e4m12:
+        format==surface_depth_format2::z16_uint?(samples>1?C::unorm16:C::swap16):
+        format==surface_depth_format2::z24s8_float?C::float24:
+        (samples>1&&!native_d24?C::unorm24:C::raw24);
+    std::array<d3d12::readback_request,2> requests;
+    const bool stencil=include_stencil && rsx::is_depth_stencil_format(format);
+    requests[0]=record_surface_download(surface,device,queue,storage,state,0,pattern,cache,readback.get_heap(),
+        preserve_d32_bits||native_d24,preserve_d32_bits,native_d24,codec);
+    if(stencil)
+    {
+        // Both copies are pending at once. A separate stencil allocation
+        // avoids overwriting depth bytes in the reusable heap at offset zero.
+        const auto stencil_codec=samples>1?C::copy:
+            desc.Format==DXGI_FORMAT_R32G8X24_TYPELESS?C::stencil8:C::stencil4;
+        requests[1]=record_surface_download(surface,device,queue,storage,state,1,pattern,cache,nullptr,false,false,false,stencil_codec);
+    }
+    d3d12::complete_download_planes(device,queue,storage.command_list.Get(),
+        std::span<d3d12::readback_request>(requests.data(),stencil?2:1),
+        [&](auto* commands){ensure(commands==storage.command_list.Get());storage.execute(queue);});
+    storage.set_new_command_list(true);
+    auto depth=d3d12::collect_download_plane(requests[0]);
     if (native_d24)
         ensure(depth.format == d24_plan.planes[0].Footprint.Format &&
             depth.width == d24_plan.width && depth.height == d24_plan.height &&
@@ -3837,50 +4415,8 @@ std::array<std::vector<std::byte>, 2> rsx::download_depth_surface(ID3D12Resource
         ensure(depth.format == DXGI_FORMAT_R32_UINT && depth.width == guest.width * 2 &&
             depth.height == guest.height * (samples / 2) && depth.row_bytes == usz(depth.width) * sizeof(u32));
     std::array<std::vector<std::byte>, 2> result;
-    if (format == surface_depth_format2::z16_float)
-    {
-        ensure(depth.bytes.size() % 4 == 0);
-        result[0].resize(depth.bytes.size() / 2);
-        for (usz i = 0; i < depth.bytes.size() / 4; ++i)
-        {
-            f32 depth_sample;
-            std::memcpy(&depth_sample, depth.bytes.data() + i * 4, 4);
-            const auto value = rsx::encode_e4m12(depth_sample);
-            result[0][i * 2] = std::byte(value >> 8);
-            result[0][i * 2 + 1] = std::byte(value & 255);
-        }
-        return result;
-    }
-    if (format == surface_depth_format2::z16_uint)
-    {
-        if (surface->GetDesc().SampleDesc.Count > 1)
-        {
-            result[0].resize(depth.bytes.size() / 2);
-            for (usz i = 0; i < depth.bytes.size() / 4; ++i)
-            {
-                float sample;
-                std::memcpy(&sample, depth.bytes.data() + i * 4, 4);
-                const u16 value = static_cast<u16>(std::lround(std::clamp(sample, 0.f, 1.f) * 65535.f));
-                result[0][i * 2] = std::byte(value >> 8);
-                result[0][i * 2 + 1] = std::byte(value & 255);
-            }
-            return result;
-        }
-        result[0] = std::move(depth.bytes);
-        reverse_components(result[0], 2);
-        return result;
-    }
-    if (include_stencil)
-        result[1] = rsx::download_stencil_surface(surface, device, queue, readback, storage, state, pattern, cache);
-    const usz pixels = static_cast<usz>(depth.width) * depth.height;
-    ensure(pixels && depth.bytes.size() == pixels * sizeof(u32) && (!include_stencil || result[1].size() == pixels));
-    d3d12::profile::scope packing_profiling(d3d12::profile::depth_pack);
-    result[0].resize(pixels * 4);
-    const bool expanded_unorm = format == surface_depth_format2::z24s8_uint && samples > 1 && !native_d24;
-    if (expanded_unorm)
-        d3d12::pack_unorm24_samples(depth.bytes.data(), result[0].data(), pixels);
-    else
-        d3d12::pack_raw24_samples(depth.bytes.data(), result[0].data(), pixels, format == surface_depth_format2::z24s8_float);
+    result[0]=std::move(depth.bytes);
+    if(stencil)result[1]=std::move(d3d12::collect_download_plane(requests[1]).bytes);
     return result;
 }
 

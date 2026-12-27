@@ -335,36 +335,28 @@ size_t update_existing_texture(const rsx::context* ctx,
         const auto plan=d3d12::plan_texture_upload(device.Get(),desc,static_cast<UINT>(input_layouts.size()));
         const auto& footprints=plan.footprints;const auto& rows=plan.rows;
         const size_t buffer_size=plan.bytes;
-        const size_t heap_offset=texture_buffer_heap.alloc<D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT>(buffer_size);
-        auto* mapped=texture_buffer_heap.map<std::byte>(CD3DX12_RANGE(heap_offset,heap_offset+buffer_size));
-        std::memset(mapped,0,buffer_size);
-        rsx::texture_uploader_capabilities capabilities{};capabilities.supports_dxt=true;
-        capabilities.alignment=D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
         const bool is_swizzled=!(texture.format()&CELL_GCM_TEXTURE_LN);
-        // Small uploads and depth expansion keep the existing CPU fallback.
-        capabilities.supports_byteswap=buffer_size>=256*1024&&buffer_size<=64*1024*1024&&
-            format!=CELL_GCM_TEXTURE_DEPTH16_FLOAT&&format!=CELL_GCM_TEXTURE_DEPTH24_D8&&format!=CELL_GCM_TEXTURE_DEPTH24_D8_FLOAT;
-        for(size_t level=0;level<input_layouts.size();++level)
-        {
-            auto placed=footprints[level];
-            const size_t span_size=static_cast<size_t>(placed.Footprint.RowPitch)*rows[level]*placed.Footprint.Depth;
-            // CPU conversion writes complete aligned rows, including final padding.
-            ensure(placed.Offset+span_size<=buffer_size,"Texture CPU upload exceeds allocated footprint");
-            const auto upload=d3d12::upload_texture(std::span<std::byte>(mapped+placed.Offset,span_size),input_layouts[level],format,is_swizzled,capabilities);
-            ensure(!upload.require_upload&&!upload.require_deswizzle,"Incomplete CPU texture conversion");
-            ID3D12Resource* copy_source=texture_buffer_heap.get_heap();
-            if(upload.require_swap){
-                d3d12::swap_texture_upload(device.Get(),command_list,copy_source,heap_offset+placed.Offset,::narrow<UINT>(span_size),upload.element_size,
-                    storage.texture_conversion_scratch,aliases,[&](auto old){storage.recorded_objects.hold(old.Get());});
-                copy_source=storage.texture_conversion_scratch.Get();placed.Offset=0;
-                storage.recorded_objects.hold(copy_source);storage.recorded_objects.hold(aliases.upload_root.Get());storage.recorded_objects.hold(aliases.upload_swap.Get());
-            }else placed.Offset+=heap_offset;
-            command_list->CopyTextureRegion(d3d12::address_of(CD3DX12_TEXTURE_COPY_LOCATION(existing_texture,static_cast<UINT>(level))),0,0,0,
-                d3d12::address_of(CD3DX12_TEXTURE_COPY_LOCATION(copy_source,placed)),nullptr);
-            rsx::frame_profile::count(rsx::frame_profile::metric::d3d12_tex_upload_row_span_bytes, span_size);
-            if(upload.require_swap)d3d12::alias_transition(command_list,copy_source,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        for(size_t level=0;level<input_layouts.size();++level){
+            auto placed=footprints[level];auto source=d3d12::describe_texture_source(input_layouts[level],format,is_swizzled);
+            source.output_depth=placed.Footprint.Depth;
+            UINT storageRows=0;UINT64 active=0,total=0;D3D12_PLACED_SUBRESOURCE_FOOTPRINT actual{};
+            device->GetCopyableFootprints(&desc,UINT(level),1,0,&actual,&storageRows,&active,&total);
+            const bool block=placed.Footprint.Format==DXGI_FORMAT_BC1_UNORM||placed.Footprint.Format==DXGI_FORMAT_BC2_UNORM||placed.Footprint.Format==DXGI_FORMAT_BC3_UNORM;
+            const UINT width=block?input_layouts[level].width_in_block:placed.Footprint.Width;
+            ensure(width&&active%width==0&&storageRows==rows[level]);
+            const auto inputBytes=(source.bytes.size()+3)&~usz(3);
+            const auto offset=texture_buffer_heap.alloc<D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT>(inputBytes);
+            auto converted=d3d12::prepare_gpu_upload(device.Get(),source,source.codec,width,storageRows,UINT(active/width),placed.Footprint.RowPitch,
+                texture_buffer_heap.get_heap(),offset,storage.texture_conversion_scratch.Get());
+            storage.texture_conversion_scratch=converted->output;
+            // Retain before recording: ring allocation, compute buffers and PSO outlive every submitted list.
+            auto retained=std::make_shared<d3d12::restored_surface>();retained->converted[0]=converted;storage.temporary_passes.push_back(retained);
+            d3d12::record_gpu_transfer(command_list,*converted);placed.Offset=0;
+            command_list->CopyTextureRegion(d3d12::address_of(CD3DX12_TEXTURE_COPY_LOCATION(existing_texture,UINT(level))),0,0,0,
+                d3d12::address_of(CD3DX12_TEXTURE_COPY_LOCATION(converted->output.Get(),placed)),nullptr);
+            rsx::frame_profile::count(rsx::frame_profile::metric::d3d12_tex_upload_row_span_bytes,converted->bytes);
+            d3d12::alias_transition(command_list,converted->output.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-		texture_buffer_heap.unmap(CD3DX12_RANGE(heap_offset, heap_offset + buffer_size));
 
 		d3d12::barriers::record(command_list,1, d3d12::address_of(CD3DX12_RESOURCE_BARRIER::Transition(existing_texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)));
 		return buffer_size;
@@ -564,9 +556,10 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 		bool is_render_target = false, is_depth_stencil_texture = false;
 
 		const bool has_staged_texture = i < tiled_draw_snapshots.size() && !tiled_draw_snapshots[i].empty();
-		const auto ordinary_tile = !has_tiled_attachment() && !has_staged_texture && tiled_texture_snapshots_enabled() &&
-			format == CELL_GCM_TEXTURE_A8R8G8B8
-			? capture_tiled_texture_snapshot(*m_ctx->rsxthr, textures[i], texaddr, 4, m_guest_pages, m_cpu_access_queue)
+		const bool guarded_main_tile = !!g_cfg.video.handle_tiled_memory;
+		const auto ordinary_tile = !has_tiled_attachment() && !has_staged_texture &&
+			(guarded_main_tile || tiled_texture_snapshots_enabled()) && format == CELL_GCM_TEXTURE_A8R8G8B8
+			? capture_tiled_texture_snapshot(*m_ctx->rsxthr, textures[i], texaddr, 4, m_guest_pages, m_cpu_access_queue, true)
 			: std::vector<std::byte>{};
 		std::span<const std::byte> packed_tile(ordinary_tile);
 		if (has_tiled_attachment() || has_staged_texture)
@@ -1090,7 +1083,7 @@ std::vector<std::byte> D3D12GSRender::snapshot_tiled_draw_main_texture_impl(cons
 	if (!d3d12::pinned_private_guest_backing(pin, {address, size}))
 		fmt::throw_exception("D3D12 tiled draw cannot pin private MAIN texture backing");
 	const auto mapping = fw.read_tile_mapping();
-	if (!mapping.matches_unaliased_linear_main_range(texture.offset(), range))
+	if (!mapping.matches_unowned_linear_main_range(texture.offset(), range))
 		fmt::throw_exception("D3D12 tiled draw found a tiled or aliased MAIN linear texture range");
 	const auto* data = vm::get_super_ptr<const std::byte>(address);
 	for (u32 row = 0; row < rows.rows; ++row)
