@@ -12,10 +12,10 @@
 #include "D3D12RuntimeStatus.h"
 extern atomic_t<bool> g_user_asked_for_screenshot;
 #include "D3D12Readback.h"
+#include "D3D12SurfaceReadbackBatch.h"
 #include "D3D12GSRender.h"
 #include "D3D12GuestSurfaceGrid.h"
 #include "D3D12TileTransfer.h"
-#include "D3D12ByteOrder.h"
 #include "Emu/RSX/Core/RSXFrameProfile.h"
 #include "Emu/RSX/Overlays/Shaders/shader_loading_dialog_native.h"
 #include "D3D12MSAA.h"
@@ -388,6 +388,7 @@ D3D12GSRender::~D3D12GSRender()
 		try { d3d12::diagnostics::check_device(m_device.Get(), "renderer teardown"); } catch (...) {}
 	}
 
+	if(SUCCEEDED(removed))flush_deferred_blits();else m_deferred_blits.abandon();
 	d3d12::pso::shutdown(SUCCEEDED(removed));
 	d3d12::shader_cache::shutdown();
 	d3d12::diagnostics::unbind_device(m_device.Get());
@@ -524,6 +525,8 @@ void D3D12GSRender::on_semaphore_acquire_wait()
 
 void D3D12GSRender::on_shutdown()
 {
+    if(m_device&&SUCCEEDED(m_device->GetDeviceRemovedReason()))flush_deferred_blits();
+    else m_deferred_blits.abandon();
     if (m_device && m_command_queue)
     {
         try
@@ -576,6 +579,9 @@ bool D3D12GSRender::on_local_task(rsx::FIFO::state state)
 
 bool D3D12GSRender::end_draw()
 {
+    // Legacy CPU-side vertex/texture/attachment preparation can use sudo VM aliases.
+    // Materialize before those consumers; pure blit chains retain GPU ownership.
+    flush_deferred_blits();
 	auto& clause = m_ctx->register_state->current_draw_clause;
 	if (!clause.empty())
 	{
@@ -1057,15 +1063,20 @@ void D3D12GSRender::emit_draw()
 {
     d3d12::profile::scope profiling(d3d12::profile::draw);
     d3d12::runtime::operation drawing(d3d12::runtime::stage::draw);
-    CHECK_HRESULT(m_device->GetDeviceRemovedReason());
+    // Device health is checked at recording/submission boundaries, not per draw.
     d3d12::runtime::last_operation="prepare_render_targets";
 	// Recorded objects own pending GPU uses independently of cache membership.
-	trim_context_textures(false);
-	reclaim_batch_capacity();
+	{
+		d3d12::profile::scope maintenance(d3d12::profile::draw_maintenance);
+		trim_context_textures(false);
+		reclaim_batch_capacity();
+	}
     get_current_resource_storage().pending_gpu_work = true;
 	std::chrono::time_point<steady_clock> start_duration = steady_clock::now();
-	const bool refresh_programs = prepare_render_targets(get_current_resource_storage().command_list.Get(),
-		true, rsx::context_draw);
+	const bool refresh_programs = [&] {
+		d3d12::profile::scope targets(d3d12::profile::draw_targets);
+		return prepare_render_targets(get_current_resource_storage().command_list.Get(), true, rsx::context_draw);
+	}();
 	m_timers.prepare_rtt_duration += std::chrono::duration_cast<std::chrono::microseconds>(steady_clock::now() - start_duration).count();
 	if (!m_ctx->graphics_state.test(rsx::pipeline_state::rtt_config_valid)) return;
 
@@ -1086,7 +1097,7 @@ void D3D12GSRender::emit_draw()
 
     d3d12::runtime::last_operation="load_program";
 	std::chrono::time_point<steady_clock> program_load_start = steady_clock::now();
-	load_program();
+	{ d3d12::profile::scope programs(d3d12::profile::draw_programs); load_program(); }
 	std::chrono::time_point<steady_clock> program_load_end = steady_clock::now();
 	m_timers.program_load_duration += std::chrono::duration_cast<std::chrono::microseconds>(program_load_end - program_load_start).count();
 
@@ -1097,6 +1108,7 @@ void D3D12GSRender::emit_draw()
     prepare_motion_shader(m_current_vertex_shader,true);
     prepare_motion_shader(m_current_fragment_shader,false);
 
+	std::optional<d3d12::profile::scope> preflight_profiling{std::in_place, d3d12::profile::draw_preflight};
 	// Tiled draws never enter ordinary texture alias/writeback planning.
 	// Stage every referenced source before filling any texture
 	// descriptor or recording its upload. A later failed source cannot
@@ -1867,6 +1879,7 @@ void D3D12GSRender::emit_draw()
 		if (length)
 			synchronize_surface_memory(address, length, false);
 
+	preflight_profiling.reset();
 	// A draw uses one raw stream, two constant tables, 16 pixel and four vertex
 	const auto vertex_upload_start = steady_clock::now();
 	// textures. Reserve before capturing indices; never rewrite an in-flight heap.
@@ -1921,6 +1934,7 @@ void D3D12GSRender::emit_draw()
 	m_timers.vertex_index_duration += std::chrono::duration_cast<std::chrono::microseconds>(vertex_index_duration_end - vertex_index_duration_start).count();
 
 
+    d3d12::profile::scope binding_profile(d3d12::profile::draw_bindings);
     const auto fragment_constant_view=upload_fragment_shader_constants();
     upload_and_bind_scale_offset_matrix(currentDescriptorIndex+vertex_buffer_views.size(), vertex_guest_snapshots);
     upload_and_bind_vertex_shader_constants(currentDescriptorIndex+1+vertex_buffer_views.size());
@@ -1994,11 +2008,12 @@ void D3D12GSRender::emit_draw()
 
     const auto sampler_bank=d3d12::select_sampler_bank(storage.sampler_descriptor_heap[storage.sampler_descriptors_heap_index].Get(),storage.current_sampler_index);
 	get_current_resource_storage().descriptors_heap_index += 2 + vertex_buffer_count;
+    const auto texture_bank=d3d12::select_texture_bank(storage.descriptors_heap.Get(),storage.descriptors_heap_index);
 	{ // All 16 entries declared by the shared root signature are initialized.
 
-		m_device->CopyDescriptorsSimple(16,
+		if(texture_bank.copy)m_device->CopyDescriptorsSimple(16,
 			CD3DX12_CPU_DESCRIPTOR_HANDLE(get_current_resource_storage().descriptors_heap->GetCPUDescriptorHandleForHeapStart())
-				.Offset((UINT)get_current_resource_storage().descriptors_heap_index, m_descriptor_stride_srv_cbv_uav),
+				.Offset((UINT)texture_bank.offset, m_descriptor_stride_srv_cbv_uav),
 			CD3DX12_CPU_DESCRIPTOR_HANDLE(m_current_texture_descriptors->GetCPUDescriptorHandleForHeapStart()),
 			D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
 			);
@@ -2012,21 +2027,20 @@ void D3D12GSRender::emit_draw()
 
 		bind_table(TEXTURES_SLOT,
 			CD3DX12_GPU_DESCRIPTOR_HANDLE(get_current_resource_storage().descriptors_heap->GetGPUDescriptorHandleForHeapStart())
-			.Offset((INT)get_current_resource_storage().descriptors_heap_index, m_descriptor_stride_srv_cbv_uav)
+			.Offset((INT)texture_bank.offset, m_descriptor_stride_srv_cbv_uav)
 			);
 		bind_table(SAMPLERS_SLOT,
 			CD3DX12_GPU_DESCRIPTOR_HANDLE(get_current_resource_storage().sampler_descriptor_heap[get_current_resource_storage().sampler_descriptors_heap_index]->GetGPUDescriptorHandleForHeapStart())
 			.Offset((INT)sampler_bank.offset, m_descriptor_stride_samplers)
 			);
 
-		get_current_resource_storage().descriptors_heap_index += 16;
 	}
 
 	{ // Bind all four vertex slots, including legal null descriptors.
 		auto& storage = get_current_resource_storage();
-		m_device->CopyDescriptorsSimple(4,
+		if(texture_bank.copy)m_device->CopyDescriptorsSimple(4,
 			CD3DX12_CPU_DESCRIPTOR_HANDLE(storage.descriptors_heap->GetCPUDescriptorHandleForHeapStart(),
-				static_cast<INT>(storage.descriptors_heap_index), m_descriptor_stride_srv_cbv_uav),
+				static_cast<INT>(texture_bank.offset+16), m_descriptor_stride_srv_cbv_uav),
 			m_current_vertex_texture_descriptors->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		if(sampler_bank.copy)m_device->CopyDescriptorsSimple(4,
 			CD3DX12_CPU_DESCRIPTOR_HANDLE(storage.sampler_descriptor_heap[storage.sampler_descriptors_heap_index]->GetCPUDescriptorHandleForHeapStart(),
@@ -2034,11 +2048,15 @@ void D3D12GSRender::emit_draw()
 			m_current_vertex_sampler_descriptors->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
 		bind_table(VERTEX_TEXTURES_SLOT,
 			CD3DX12_GPU_DESCRIPTOR_HANDLE(storage.descriptors_heap->GetGPUDescriptorHandleForHeapStart(),
-				static_cast<INT>(storage.descriptors_heap_index), m_descriptor_stride_srv_cbv_uav));
+				static_cast<INT>(texture_bank.offset+16), m_descriptor_stride_srv_cbv_uav));
 		bind_table(VERTEX_SAMPLERS_SLOT,
 			CD3DX12_GPU_DESCRIPTOR_HANDLE(storage.sampler_descriptor_heap[storage.sampler_descriptors_heap_index]->GetGPUDescriptorHandleForHeapStart(),
 				static_cast<INT>(sampler_bank.offset+16), m_descriptor_stride_samplers));
-		storage.descriptors_heap_index += 4;
+		if(texture_bank.copy)
+        {
+            storage.descriptors_heap_index+=20;
+            d3d12::commit_texture_bank(storage.descriptors_heap.Get(),texture_bank.offset);
+        }
         if(sampler_bank.copy)
         {
             storage.current_sampler_index+=20;
@@ -2677,6 +2695,7 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     };
     if (info.skip_frame)
         return skip_host_frame();
+    flush_deferred_blits();
     // UI refreshes do not modify guest surfaces or advance their lifetime.
     m_ctx->rsxthr->display_ctrl().evaluate_cpu_usage_reduction_limits();
     m_feedback_snapshots.invalidate_all(); m_depth_aliases.invalidate_all(); m_half_aliases.invalidate_all(); m_volume_aliases.clear();
@@ -3098,8 +3117,8 @@ bool D3D12GSRender::present_frame(const rsx::display_flip_info_t& info)
     if (profile_frames % 120 == 0)
     {
         const auto queries=m_query_pool.stats();
-        rsx_log.notice("D3D12 amortized work: clear_loads_avoided=%llu query_resolves=%llu query_maps=%llu query_retirement_visits=%llu query_auxiliary_submissions=%llu readback_planes=%llu readback_submissions=%llu",
-            m_clear_loads_avoided,queries.resolve_calls,queries.result_maps,queries.retirement_visits,queries.auxiliary_submissions,d3d12::readback_planes,d3d12::readback_submissions);
+        rsx_log.notice("D3D12 amortized work: clear_loads_avoided=%llu query_resolves=%llu query_maps=%llu query_retirement_visits=%llu query_auxiliary_submissions=%llu readback_planes=%llu readback_submissions=%llu transfer_allocations=%llu transfer_reuses=%llu msaa_allocations=%llu msaa_reuses=%llu pso_state_reuses=%llu pso_state_lookups=%llu texture_bank_copies=%llu texture_bank_reuses=%llu",
+            m_clear_loads_avoided,queries.resolve_calls,queries.result_maps,queries.retirement_visits,queries.auxiliary_submissions,d3d12::readback_planes,d3d12::readback_submissions,d3d12::readback_workspace_allocations,d3d12::readback_workspace_reuses,m_sample_pipeline_cache.expanded_allocations,m_sample_pipeline_cache.expanded_reuses,d3d12::pipeline_state_reuses,d3d12::pipeline_state_lookups,d3d12::texture_bank_copies,d3d12::texture_bank_reuses);
     }
     if (profile_frames % 120 == 0)
         rsx_log.notice("D3D12 upload profile: vertex_us=%llu texture_us=%llu vertex_bytes=%llu texture_bytes=%llu",
@@ -3736,6 +3755,7 @@ void D3D12GSRender::on_invalidate_memory_range(rsx::context*, const utils::addre
 	// unmapping CPU when the renderer has been stopped for a capture.
 	if (cause != rsx::invalidation_cause::unmap)
 	{
+        if(range.start==0&&range.end==umax)flush_deferred_blits();
 		const auto hits = m_guest_pages.surface_hits(range.start, range.length());
 		if (std::any_of(hits.begin(), hits.end(), [&](u64 key) { return is_tiled_attachment_key(key); }))
 			fmt::throw_exception("D3D12 tiled owner requires writeback before a VM-locked capture");
@@ -3746,6 +3766,8 @@ void D3D12GSRender::on_invalidate_memory_range(rsx::context*, const utils::addre
 	// VM envelope they must validate for publication. Loss in a gap
 	// must schedule retirement too, including MAIN linear/permuted
 	// targets. The exact FW journal still decides which bytes survived.
+    if(range.start==0&&range.end==umax){m_deferred_blits.discard_unmapped(0,0x80000000u);m_deferred_blits.discard_unmapped(0x80000000u,0x80000000u);}
+    else m_deferred_blits.discard_unmapped(range.start,range.length());
 	for (const auto key : m_tiled_attachment_keys)
 		if (key)
 		{
@@ -3814,6 +3836,7 @@ void D3D12GSRender::on_pause_request()
 
 void D3D12GSRender::process_surface_requests()
 {
+    m_deferred_blits.collect();
 	m_cpu_access_queue.pump([&](u32 address, u32 length, bool write)
 	{
 		synchronize_surface_memory(address, length, write, 0, true);
@@ -5117,7 +5140,7 @@ bool D3D12GSRender::publish_exact_surface_batch(std::span<const std::pair<u64, u
 	// guest-current if a later producer fails its readback or packing.
 	struct staged_writeback
 	{
-		std::vector<std::byte> bytes;
+		d3d12::readback_payload bytes;
 		u64 copied = 0;
 	};
 	std::vector<staged_writeback> staged;
@@ -5136,6 +5159,31 @@ bool D3D12GSRender::publish_exact_surface_batch(std::span<const std::pair<u64, u
 			return false;
 		staging_bytes += size;
 	}
+	// Record independent producers together. The exact batch still stages and
+	// validates every producer before the first guest byte is published.
+	staged.resize(publish.size());
+	auto batch = std::make_shared<d3d12::surface_readback_batch>();
+	auto& storage = get_current_resource_storage();
+	storage.temporary_passes.push_back(batch); // Also owns resources if recording throws.
+	usz group_first = 0;
+	u64 group_estimate = 0;
+	const auto complete_group = [&]
+	{
+		if (batch->planes.empty()) return;
+		d3d12::profile::scope download_profiling(d3d12::profile::surface_download);
+		d3d12::complete_download_planes(m_device.Get(), m_command_queue.Get(), storage.command_list.Get(), batch->planes,
+			[&](auto* commands) { ensure(commands == storage.command_list.Get()); storage.execute(m_command_queue.Get()); });
+		storage.set_new_command_list(true);
+		auto payloads = [&]{d3d12::profile::scope collecting(d3d12::profile::surface_collect);return d3d12::map_surface_readbacks(*batch);}();
+		for (usz j = 0; j < payloads.size(); ++j)
+		{
+			const auto& record = m_watched_surfaces.at(publish[group_first+j].first);
+			ensure(payloads[j].size() == writes[group_first+j].range.rows.packed_bytes() / (stencil_only(record) ? 4 : 1));
+			staged[group_first+j].bytes = std::move(payloads[j]);
+		}
+		group_first += payloads.size();
+		group_estimate = 0;
+	};
 	for (usz i = 0; i < publish.size(); ++i)
 	{
 		const auto& record = m_watched_surfaces.at(publish[i].first);
@@ -5154,38 +5202,31 @@ bool D3D12GSRender::publish_exact_surface_batch(std::span<const std::pair<u64, u
 			: D3D12_RESOURCE_STATE_GENERIC_READ;
 		const auto& plan = writes[i];
 		if (desc.SampleDesc.Count > 1 && d3d12::attachment_state(record.common->use()) != state)
-			return false; // recorded state and the frontend must agree
-		const bool raw_msaa_d32 = desc.SampleDesc.Count > 1 && plan.exact_z24f_depth;
-		auto& payload = staged.emplace_back().bytes;
+		{
+			complete_group();
+			return false;
+		}
+		// Bound transient growth, including compute input/output, readback and
+		// sample expansion. An individually oversized surface keeps its own group.
+		const u64 estimate = u64(desc.Width) * desc.Height * desc.SampleDesc.Count * (record.is_depth ? 48 : 64);
+		if (!batch->packets.empty() && (batch->packets.size() >= 4 || estimate > 128ull*1024*1024 - std::min(group_estimate,128ull*1024*1024)))
+			complete_group();
 		d3d12::profile::download(record.address, ::narrow<u32>(u64(record.pitch) * grid.rows),
 			static_cast<unsigned>(desc.Format), ::narrow<u32>(desc.Width), desc.Height, record.is_depth);
+		d3d12::surface_readback_spec spec{image,state,record.color,record.depth,record.pattern,record.is_depth,
+			stencil_only(record),!plan.exact_z24s8 || record.pending_z24s8.stencil_mask != 0,
+			desc.SampleDesc.Count > 1 && plan.exact_z24f_depth};
 		if (plan.clipped_blit)
 		{
 			const auto rect = record.pending_blit;
-			const D3D12_BOX box{rect.x, rect.y, 0, rect.x + rect.width, rect.y + rect.height, 1};
-			payload = rsx::download_blit_rectangle(image, record.color, m_device.Get(), m_command_queue.Get(),
-				m_readback_resources, get_current_resource_storage(), state, box);
+			spec.rectangle = D3D12_BOX{rect.x, rect.y, 0, rect.x+rect.width, rect.y+rect.height, 1};
 		}
-		else if (stencil_only(record))
-		{
-			payload = rsx::download_stencil_surface(image, m_device.Get(), m_command_queue.Get(),
-				m_readback_resources, get_current_resource_storage(), state, record.pattern, &m_sample_pipeline_cache);
-		}
-		else if (plan.exact_z24s8 && !record.pending_z24s8.stencil_mask)
-		{
-			auto planes = rsx::download_depth_surface(image, record.depth, m_device.Get(), m_command_queue.Get(),
-				m_readback_resources, get_current_resource_storage(), state, record.pattern, &m_sample_pipeline_cache, false, raw_msaa_d32);
-			ensure(planes[1].empty());
-			payload = std::move(planes[0]);
-		}
-		else
-			payload = d3d12::common_surface_traits::pack_bound_guest_grid(get_current_resource_storage(),
-				m_device.Get(), m_command_queue.Get(), m_readback_resources, image, state, record.pattern,
-				&m_sample_pipeline_cache, record.color, record.depth, record.is_depth, raw_msaa_d32);
-
-		const u64 expected = plan.range.rows.packed_bytes() / (stencil_only(record) ? 4 : 1);
-		ensure(payload.size() == expected);
+		d3d12::record_surface_readback(*batch,spec,m_device.Get(),m_command_queue.Get(),storage,
+			m_readback_resources.get_heap(),&m_sample_pipeline_cache);
+		group_estimate += estimate;
 	}
+	complete_group();
+	storage.temporary_passes.remove_if([&](const auto& retained) { return retained.get() == batch.get(); });
 
 	for (const auto& plan : writes)
 		if (!mapped(plan.range) || (plan.extra_blit.rows.valid() && !mapped(plan.extra_blit)))
@@ -5370,6 +5411,7 @@ bool D3D12GSRender::publish_exact_surface_batch(std::span<const std::pair<u64, u
 		}
 	}
 
+    d3d12::profile::scope publishing(d3d12::profile::surface_publish);
 	// Do not leave a clean native alias usable after a fault during
 	// publication. Don't change visibility if staging or comparison
 	// declined, and don't withdraw the object until the caller retires it.
@@ -5653,6 +5695,7 @@ bool D3D12GSRender::can_compare_exact_writebacks(const watched_surface& first, c
 void D3D12GSRender::preflight_surface_retirement(std::span<const std::pair<u64, u32>> retiring,
 	bool compare_staged_bits, exact_batch_scope scope) const
 {
+    d3d12::profile::scope preflight(d3d12::profile::coherence_preflight);
 	// Rebind or resolution change must not choose a guest value by
 	// hash-map traversal. Prove the full retirement batch before any
 	// readback or publication, including dirty owners that will remain.
@@ -5703,10 +5746,31 @@ void D3D12GSRender::finish_guest_writeback(watched_surface& record, u32 rows, u6
 	record.mark_guest_current();
 }
 
+void D3D12GSRender::publish_deferred_page(const d3d12::deferred_blit_page& page,std::span<const std::byte> data)
+{
+    const vm::mapped_range_pin pin(page.address,page.length,true);u64 revision=0;
+    if(!pin)
+        fmt::throw_exception("D3D12 deferred blit publication pin unavailable at 0x%x length=%u readable=%u writable=%u readers=0x%llx writers=0x%llx",
+            page.address,page.length,vm::check_addr(page.address,vm::page_readable,page.length),vm::check_addr(page.address,vm::page_writable,page.length),
+            vm::g_range_lock_bits[0].load(),vm::g_range_lock_bits[1].load());
+    if(!pin.read_private_video_backing_revisions(page.address,page.length,std::span<u64>(&revision,1)))
+        fmt::throw_exception("D3D12 deferred blit backing is no longer private at 0x%x",page.address);
+    if(revision!=page.revision)
+        fmt::throw_exception("D3D12 deferred blit backing revision changed at 0x%x expected=%llu actual=%llu",page.address,page.revision,revision);
+    if(!pin.prepare_host_write(page.address,page.length))
+        fmt::throw_exception("D3D12 deferred blit host write could not be prepared at 0x%x length=%u",page.address,page.length);
+    std::memcpy(vm::get_super_ptr<std::byte>(page.address),data.data(),data.size());
+}
+void D3D12GSRender::flush_deferred_blits()
+{
+    m_deferred_blits.materialize_all([&](const auto& page,auto data){publish_deferred_page(page,data);});
+}
+
 void D3D12GSRender::synchronize_surface_memory(u32 address, u32 length, bool write, u64 only_key, bool queued_cpu)
 {
     d3d12::profile::scope profiling(d3d12::profile::coherence);
 	ensure(m_ctx->rsxthr->is_current_thread() || m_ctx->rsxthr->is_stopped());
+    m_deferred_blits.materialize(address,length,[&](const auto& page,auto data){publish_deferred_page(page,data);});
 	const auto keys = only_key ? std::vector<u64>{only_key} : m_guest_pages.surface_hits(address, length);
 	const auto is_tiled = [&](u64 key) { return is_tiled_attachment_key(key); };
 	if (std::any_of(keys.begin(), keys.end(), is_tiled))
@@ -5879,6 +5943,15 @@ void D3D12GSRender::synchronize_surface_memory(u32 address, u32 length, bool wri
 		const auto desc = record.resource->GetDesc();
 		const u32 rows = record.common ? record.common->guest_rows() :
 			d3d12::guest_size(record.resource.Get()).height * (desc.SampleDesc.Count > 1 ? desc.SampleDesc.Count / 2 : 1);
+        if (record.needs_writeback() && !record.shared_writeback_pending)
+        {
+            const auto plan=describe_surface_writeback(record);
+            if(can_publish_in_exact_batch(record,plan,exact_batch_scope::retire_or_cpu))
+            {
+                const std::pair<u64,u32> single{key,record.address};
+                publish_exact_surface_batch(std::span(&single,1),{},true,{},nullptr,exact_batch_scope::retire_or_cpu);
+            }
+        }
 		if (record.needs_writeback())
 		{
             d3d12::profile::download(record.address,::narrow<u32>(u64(record.pitch)*rows),static_cast<unsigned>(desc.Format),::narrow<u32>(desc.Width),desc.Height,record.is_depth);

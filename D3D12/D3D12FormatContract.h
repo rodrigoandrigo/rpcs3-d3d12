@@ -2,6 +2,9 @@
 #pragma once
 
 #include <d3d12.h>
+#include <wrl/client.h>
+#include <unordered_map>
+#include <cstdint>
 
 namespace d3d12::format_contract
 {
@@ -23,16 +26,46 @@ namespace d3d12::format_contract
 		HRESULT status = E_INVALIDARG;
 	};
 
+	struct cached_device_features
+	{
+		Microsoft::WRL::ComPtr<ID3D12Device> device;
+		std::unordered_map<UINT, features> formats;
+		std::unordered_map<std::uint64_t, UINT> samples;
+		std::unordered_map<UINT, UINT8> planes;
+	};
+	inline thread_local cached_device_features cached_features;
+	inline thread_local std::uint64_t feature_queries = 0, feature_cache_hits = 0;
+	inline cached_device_features& cache_for(ID3D12Device* device)
+	{
+		// Retaining the COM identity also prevents address-reuse cache hits.
+		if (cached_features.device.Get() != device)
+		{
+			cached_features = {};
+			cached_features.device = device;
+		}
+		return cached_features;
+	}
+
 	// Query the format of the typed view. The backing allocation can be
 	// typeless, which is a separate check on its compatible view family.
 	inline features query(ID3D12Device* device, DXGI_FORMAT typed_view)
 	{
 		if (!device || typed_view == DXGI_FORMAT_UNKNOWN)
 			return {};
+		auto& cache = cache_for(device).formats;
+		if (const auto found = cache.find(UINT(typed_view)); found != cache.end())
+		{ ++feature_cache_hits; return found->second; }
+		++feature_queries;
 		D3D12_FEATURE_DATA_FORMAT_SUPPORT data{typed_view, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
 		const HRESULT hr = device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &data, sizeof(data));
-		return SUCCEEDED(hr) ? features{static_cast<UINT>(data.Support1), static_cast<UINT>(data.Support2), hr}
+		const features result = SUCCEEDED(hr) ? features{static_cast<UINT>(data.Support1), static_cast<UINT>(data.Support2), hr}
 			: features{0, 0, hr};
+		if (SUCCEEDED(hr))
+		{
+			if (cache.size() >= 256) cache.clear();
+			cache.emplace(UINT(typed_view), result);
+		}
+		return result;
 	}
 
 	constexpr UINT dimension_flag(D3D12_RESOURCE_DIMENSION dimension)
@@ -87,9 +120,15 @@ namespace d3d12::format_contract
 	{
 		if (!device || typed_view == DXGI_FORMAT_UNKNOWN || !samples)
 			return {};
+		auto& cache = cache_for(device).samples;
+		const std::uint64_t key = (std::uint64_t(UINT(typed_view)) << 32) | samples;
+		if (const auto found = cache.find(key); found != cache.end())
+		{ ++feature_cache_hits; return {found->second, S_OK}; }
+		++feature_queries;
 		D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS data{
 			typed_view, samples, D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, 0};
 		const HRESULT hr = device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &data, sizeof(data));
+		if (SUCCEEDED(hr)) { if (cache.size() >= 256) cache.clear(); cache.emplace(key,data.NumQualityLevels); }
 		return SUCCEEDED(hr) ? multisample{data.NumQualityLevels, hr} : multisample{0, hr};
 	}
 
@@ -116,8 +155,17 @@ namespace d3d12::format_contract
 		if (!device || !dimension_flag(desc.Dimension) || !desc.MipLevels || !desc.DepthOrArraySize)
 			return 0;
 		D3D12_FEATURE_DATA_FORMAT_INFO info{desc.Format, 0};
-		if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &info, sizeof(info))) || !info.PlaneCount)
-			return 0; // Do not invent a plane count for a host copy.
+		auto& cache = cache_for(device).planes;
+		if (const auto found = cache.find(UINT(desc.Format)); found != cache.end())
+		{ info.PlaneCount = found->second; ++feature_cache_hits; }
+		else
+		{
+			++feature_queries;
+			if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &info, sizeof(info))) || !info.PlaneCount)
+				return 0; // Never invent support after a failed driver query.
+			if (cache.size() >= 256) cache.clear();
+			cache.emplace(UINT(desc.Format),info.PlaneCount);
+		}
 		const UINT64 layers = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize;
 		const UINT64 total = UINT64(desc.MipLevels) * layers * info.PlaneCount;
 		return total <= ~UINT{0} ? static_cast<UINT>(total) : 0;

@@ -984,6 +984,21 @@ namespace rsx
 		return m_fw.matches_linear_local_range_locked(local_offset, range);
 	}
 
+	bool fw_device_state::tile_mapping_read_guard::matches_unowned_local_byte_range(u32 local_offset,
+		const utils::address_range32& range) const
+	{
+		const u64 base = constants::local_mem_base;
+		if (!range.valid() || base + local_offset != range.start ||
+			u64(range.end) >= base + m_fw.local_mem_size ||
+			m_fw.overlaps_main_memory_tile_locked(range) || m_fw.main_io_points_into_locked(range))
+			return false;
+		return std::none_of(m_fw.m_local_writers.begin(), m_fw.m_local_writers.end(), [&](const auto& writer)
+		{
+			const auto& live = writer.protected_range();
+			return live && live->overlaps(range);
+		});
+	}
+
 	bool fw_device_state::tile_mapping_read_guard::matches_unowned_linear_local_range(u32 local_offset,
 		const utils::address_range32& range) const
 	{

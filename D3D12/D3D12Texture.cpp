@@ -7,6 +7,7 @@
 #include "D3D12TextureUpload.h"
 #include "D3D12TileTransfer.h"
 #include "D3D12TextureConversion.h"
+#include "D3D12ResidentTransfer.h"
 #include "D3D12ResourceStates.h"
 #include "stdafx_d3d12.h"
 #include "D3D12GSRender.h"
@@ -128,9 +129,9 @@ CD3DX12_RESOURCE_DESC get_texture_description(const Texture &texture)
 
 
 namespace {
-	std::vector<std::byte> capture_adjacent_tile_texture(const rsx::thread& fw, u32 io_offset, u32 address,
+	std::vector<std::byte> capture_adjacent_tile_texture(ID3D12Device* device,ID3D12CommandQueue* queue,d3d12::memory_blit_cache& cache,const rsx::thread& fw, u32 io_offset, u32 address,
 		rsx::surface_row_span grid, u32 word, d3d12::guest_pages& pages, d3d12::cpu_access_queue& cpu_access,
-		bool allow_noncontiguous_ea)
+		bool allow_noncontiguous_ea, std::shared_ptr<d3d12::resident_tile_gather>* resident=nullptr)
 	{
 		constexpr u64 max_bytes = 32ull * 1024 * 1024;
 		if (!grid.valid() || grid.rows < 2 || grid.packed_bytes() > max_bytes ||
@@ -158,17 +159,16 @@ namespace {
 					return {};
 			}
 		}
-		std::vector<std::byte> packed(grid.packed_bytes());
+		const auto dma=d3d12::make_adjacent_tile_dma(*batch);
+        std::vector<std::byte> physical(dma.physical_bytes);
 		std::optional<rsx::exact_main_reservation> reserve;
 		if (g_cfg.core.rsx_accurate_res_access)
 		{
 			rsx::main_reservation_spans ranges{};
 			for (usz i = 0; i < count; ++i)
 			{
-				const auto region = d3d12::tile_transfer_pin_range(*plans[i]);
-				if (!region)
-					return {};
-				ranges[i] = utils::address_range32::start_length(region->address, static_cast<u32>(region->size));
+                const auto& tile=plans[i]->tile;
+                ranges[i]=utils::address_range32::start_length(tile.base_address,tile.descriptor.size);
 			}
 			const auto spans = rsx::plan_main_reservation_spans(ranges, static_cast<u32>(max_bytes));
 			if (!spans)
@@ -198,16 +198,35 @@ namespace {
 			return *pins[contiguous_ea ? 0 : i];
 		};
 
-		const auto mapping = fw.read_tile_mapping();
-		if (!d3d12::gather_adjacent_tile_transfer(mapping, *batch, pin_for, packed))
-			return {};
-		return packed;
-	}
+
+        const auto current=[&](const auto& mapping){
+            for(usz i=0;i<count;++i){const auto& part=*plans[i];
+                if(!d3d12::unique_tile_transfer_envelope(mapping,part)||
+                    !d3d12::validate_tile_transfer(pin_for(i),mapping,part,false)||
+                    !pin_for(i).covers(part.tile.base_address,part.tile.descriptor.size,false))return false;
+            }return true;
+        };
+        {
+            const auto mapping=fw.read_tile_mapping();if(!current(mapping))return {};
+            usz offset=0;for(usz i=0;i<count;++i){const auto& tile=plans[i]->tile;
+                std::memcpy(physical.data()+offset,vm::get_super_ptr<const std::byte>(tile.base_address),tile.descriptor.size);offset+=tile.descriptor.size;}
+        }
+        if(resident){*resident=d3d12::prepare_resident_tile_gather(device,physical,dma);return {};}
+        d3d12::memory_blit_config config{};
+        config.sw=config.dw=config.cw=grid.row_bytes/word;
+        config.sh=config.dh=config.ch=grid.rows;
+        config.spitch=config.dpitch=grid.row_bytes;config.sbpp=config.dbpp=word;
+        config.source_bytes=config.output_bytes=dma.packed_bytes;
+        const std::vector<std::byte> previous(dma.packed_bytes);
+        auto packed=d3d12::gpu_memory_blit(device,queue,cache,config,physical,previous,&dma);
+        {const auto mapping=fw.read_tile_mapping();if(!current(mapping))return {};}
+        return packed;
+    }
 
 	template <typename Texture>
-	std::vector<std::byte> capture_tiled_texture_snapshot(const rsx::thread& fw, const Texture& texture,
+	std::vector<std::byte> capture_tiled_texture_snapshot(ID3D12Device* device,ID3D12CommandQueue* queue,d3d12::memory_blit_cache& cache,const rsx::thread& fw, const Texture& texture,
 		u32 address, u32 word, d3d12::guest_pages& pages, d3d12::cpu_access_queue& cpu_access,
-		bool private_only = false, bool split_float4 = false)
+		bool private_only = false, bool split_float4 = false, std::shared_ptr<d3d12::resident_tile_gather>* resident=nullptr)
 	{
 		if (texture.location() != CELL_GCM_LOCATION_MAIN ||
 			texture.get_extended_texture_dimension() != rsx::texture_dimension_extended::texture_dimension_2d ||
@@ -255,9 +274,9 @@ namespace {
 					const auto* value = std::getenv("RSX_D3D12_TILED_DISJOINT_EA_TEXTURE_READ");
 					return value && value[0] == '1' && !value[1];
 				}();
-				auto packed = capture_adjacent_tile_texture(fw, texture.offset(), address, grid, transfer_word, pages, cpu_access,
-					noncontiguous_ea);
-				if (!packed.empty())
+				auto packed = capture_adjacent_tile_texture(device,queue,cache,fw, texture.offset(), address, grid, transfer_word, pages, cpu_access,
+					noncontiguous_ea,resident);
+				if (!packed.empty() || (resident && *resident))
 					return packed;
 			}
 			fmt::throw_exception("D3D12 tiled texture 0x%08x has an unsupported or aliased mapping", address);
@@ -270,6 +289,32 @@ namespace {
 		if (!pin_range || !cpu_access.can_read_protected_guest_baseline() ||
 			!pages.surface_hits(plan->tile.base_address, plan->tile.descriptor.size).empty())
 			fmt::throw_exception("D3D12 tiled texture 0x%08x requires an unowned guest snapshot", address);
+
+        // A partial single-tile snapshot previously uploaded only its dense payload.
+        // Do not replace it with a larger physical upload just to avoid host packing.
+        if(resident && plan->tile.descriptor.size==plan->packed_bytes && plan->tile.descriptor.size<=32u*1024*1024)
+        {
+            const auto capture=[&]()->std::shared_ptr<d3d12::resident_tile_gather>{
+            const auto dma=d3d12::make_tile_dma(*plan);
+            const auto& tile=plan->tile;
+            const auto range=utils::address_range32::start_length(tile.base_address,tile.descriptor.size);
+            std::optional<rsx::exact_main_reservation> reserve;
+            if(g_cfg.core.rsx_accurate_res_access){const auto spans=rsx::plan_main_reservation_spans(range,{},32u*1024*1024);
+                if(!spans)return {};reserve.emplace(*spans);}
+            const vm::mapped_range_pin pin(range.start,range.length(),false);
+            if(!d3d12::pinned_private_guest_backing(pin,{range.start,range.length()}))
+                return {}; // Keep the existing bounded active-run path available.
+            std::vector<std::byte> physical(dma.physical_bytes);
+            {
+                const auto mapping=fw.read_tile_mapping();
+                if(!d3d12::unique_tile_transfer_envelope(mapping,*plan)||!d3d12::validate_tile_transfer(pin,mapping,*plan,false))
+                    fmt::throw_exception("D3D12 resident texture mapping changed before snapshot");
+                std::memcpy(physical.data(),vm::get_super_ptr<const std::byte>(range.start),physical.size());
+            }
+            return d3d12::prepare_resident_tile_gather(device,physical,dma);
+            };
+            if(auto prepared=capture()){*resident=std::move(prepared);return {};}
+        }
 
 		std::vector<std::byte> packed(plan->packed_bytes);
 		const bool captured = [&]
@@ -310,13 +355,13 @@ size_t update_existing_texture(const rsx::context* ctx,
 		ID3D12GraphicsCommandList *command_list,
 		d3d12_data_heap &texture_buffer_heap,
 		ID3D12Resource *existing_texture, resource_storage& storage, d3d12::alias_pipelines& aliases,
-		std::span<const std::byte> packed_tile = {})
+		std::span<const std::byte> packed_tile = {}, std::shared_ptr<d3d12::resident_tile_gather> resident={})
 	{
         d3d12::profile::scope profiling(d3d12::profile::texture_upload);
 		const u8 format = texture.format() & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN);
         std::array<rsx::subresource_layout, 1> tile_layout{};
         std::vector<rsx::subresource_layout> guest_layouts;
-        if (packed_tile.empty())
+        if (packed_tile.empty() && !resident)
             guest_layouts = rsx::get_subresources_layout(ctx, texture);
         else
         {
@@ -327,7 +372,7 @@ size_t update_existing_texture(const rsx::context* ctx,
             tile.depth = 1;
             tile.pitch_in_block = texture.width(); // gathered rows are dense
         }
-        const auto input_layouts = packed_tile.empty()
+        const auto input_layouts = packed_tile.empty() && !resident
             ? std::span<const rsx::subresource_layout>(guest_layouts)
             : std::span<const rsx::subresource_layout>(tile_layout);
         const auto desc=existing_texture->GetDesc();
@@ -336,18 +381,26 @@ size_t update_existing_texture(const rsx::context* ctx,
         const auto& footprints=plan.footprints;const auto& rows=plan.rows;
         const size_t buffer_size=plan.bytes;
         const bool is_swizzled=!(texture.format()&CELL_GCM_TEXTURE_LN);
+        if(resident){ensure(input_layouts.size()==1);storage.temporary_passes.push_back(resident);
+            d3d12::record_resident_tile_gather(command_list,*resident);}
         for(size_t level=0;level<input_layouts.size();++level){
             auto placed=footprints[level];auto source=d3d12::describe_texture_source(input_layouts[level],format,is_swizzled);
             source.output_depth=placed.Footprint.Depth;
-            UINT storageRows=0;UINT64 active=0,total=0;D3D12_PLACED_SUBRESOURCE_FOOTPRINT actual{};
-            device->GetCopyableFootprints(&desc,UINT(level),1,0,&actual,&storageRows,&active,&total);
+            const auto active=plan.row_bytes[level];const auto storageRows=rows[level];
             const bool block=placed.Footprint.Format==DXGI_FORMAT_BC1_UNORM||placed.Footprint.Format==DXGI_FORMAT_BC2_UNORM||placed.Footprint.Format==DXGI_FORMAT_BC3_UNORM;
             const UINT width=block?input_layouts[level].width_in_block:placed.Footprint.Width;
-            ensure(width&&active%width==0&&storageRows==rows[level]);
-            const auto inputBytes=(source.bytes.size()+3)&~usz(3);
-            const auto offset=texture_buffer_heap.alloc<D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT>(inputBytes);
-            auto converted=d3d12::prepare_gpu_upload(device.Get(),source,source.codec,width,storageRows,UINT(active/width),placed.Footprint.RowPitch,
-                texture_buffer_heap.get_heap(),offset,storage.texture_conversion_scratch.Get());
+            ensure(width&&active%width==0);
+            std::shared_ptr<d3d12::gpu_transfer> converted;
+            if(resident)
+                converted=d3d12::prepare_gpu_upload(device.Get(),source,source.codec,width,storageRows,UINT(active/width),placed.Footprint.RowPitch,
+                    nullptr,0,storage.texture_conversion_scratch.Get(),false,resident->packed.Get(),resident->layout.packed_bytes);
+            else
+            {
+                const auto inputBytes=(source.bytes.size()+3)&~usz(3);
+                const auto offset=texture_buffer_heap.alloc<D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT>(inputBytes);
+                converted=d3d12::prepare_gpu_upload(device.Get(),source,source.codec,width,storageRows,UINT(active/width),placed.Footprint.RowPitch,
+                    texture_buffer_heap.get_heap(),offset,storage.texture_conversion_scratch.Get());
+            }
             storage.texture_conversion_scratch=converted->output;
             // Retain before recording: ring allocation, compute buffers and PSO outlive every submitted list.
             auto retained=std::make_shared<d3d12::restored_surface>();retained->converted[0]=converted;storage.temporary_passes.push_back(retained);
@@ -440,6 +493,7 @@ void D3D12GSRender::write_texture_binding(u32 slot, ID3D12Resource* resource,
 		std::memcmp(&cached.view,&view,sizeof(view)))
 	{
 		m_cpu_descriptor_cache.write_view(m_device.Get(),resource,view,view_handle);
+        ++d3d12::texture_epoch();
 		cached.resource=resource; cached.view=view; cached.view_handle=view_handle; cached.view_valid=true;
 	}
 	if (!cached.sampler_valid || cached.sampler_handle.ptr!=sampler_handle.ptr ||
@@ -557,9 +611,10 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 
 		const bool has_staged_texture = i < tiled_draw_snapshots.size() && !tiled_draw_snapshots[i].empty();
 		const bool guarded_main_tile = !!g_cfg.video.handle_tiled_memory;
+        std::shared_ptr<d3d12::resident_tile_gather> resident_tile;
 		const auto ordinary_tile = !has_tiled_attachment() && !has_staged_texture &&
 			(guarded_main_tile || tiled_texture_snapshots_enabled()) && format == CELL_GCM_TEXTURE_A8R8G8B8
-			? capture_tiled_texture_snapshot(*m_ctx->rsxthr, textures[i], texaddr, 4, m_guest_pages, m_cpu_access_queue, true)
+			? capture_tiled_texture_snapshot(m_device.Get(),m_command_queue.Get(),m_memory_blit_cache,*m_ctx->rsxthr, textures[i], texaddr, 4, m_guest_pages, m_cpu_access_queue, true,false,&resident_tile)
 			: std::vector<std::byte>{};
 		std::span<const std::byte> packed_tile(ordinary_tile);
 		if (has_tiled_attachment() || has_staged_texture)
@@ -570,13 +625,13 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 			packed_tile = std::span<const std::byte>(tiled_draw_snapshots[i]);
 		}
 		const bool guest_snapshot = (guest_snapshots & (1u << i)) != 0;
-		const bool direct_surface = packed_tile.empty() && !guest_snapshot &&
+		const bool direct_surface = packed_tile.empty() && !resident_tile && !guest_snapshot &&
 			textures[i].get_extended_texture_dimension() == rsx::texture_dimension_extended::texture_dimension_2d;
         ID3D12Resource* volume_source=nullptr;
         if(packed_tile.empty() && !guest_snapshot && textures[i].get_extended_texture_dimension()==rsx::texture_dimension_extended::texture_dimension_3d &&
             !is_swizzled && textures[i].border_type() && format==CELL_GCM_TEXTURE_A8R8G8B8 && textures[i].get_exact_mipmap_count()==1)
             volume_source=volume_alias_source(texaddr,static_cast<u32>(w),static_cast<u32>(h),textures[i].depth(),textures[i].pitch());
-        if (guest_snapshot || !packed_tile.empty())
+        if (guest_snapshot || !packed_tile.empty() || resident_tile)
         {
             // A per-draw copy has no cache authority and must survive until
             // this recorded batch completes, even after the next merge.
@@ -585,7 +640,7 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
             auto& storage = get_current_resource_storage();
             storage.recorded_objects.hold(m_device.Get(), vram_texture);
             m_timers.texture_upload_bytes += update_existing_texture(m_ctx, textures[i], command_list,
-                m_buffer_data, vram_texture, storage, m_alias_pipelines, packed_tile);
+                m_buffer_data, vram_texture, storage, m_alias_pipelines, packed_tile,resident_tile);
         }
         else if(volume_source)
         {
@@ -1031,7 +1086,7 @@ void D3D12GSRender::upload_texture_bank(ID3D12GraphicsCommandList *command_list,
 std::vector<std::byte> D3D12GSRender::snapshot_ordinary_main_tile_texture(const rsx::fragment_texture& texture, u32 address)
 {
 	const u32 word = tiled_draw_texture_word(texture.format(), false);
-	return capture_tiled_texture_snapshot(*m_ctx->rsxthr, texture, address, word, m_guest_pages, m_cpu_access_queue, true);
+	return capture_tiled_texture_snapshot(m_device.Get(),m_command_queue.Get(),m_memory_blit_cache,*m_ctx->rsxthr, texture, address, word, m_guest_pages, m_cpu_access_queue, true);
 }
 
 template <typename Texture>
@@ -1049,7 +1104,7 @@ std::vector<std::byte> D3D12GSRender::snapshot_tiled_draw_main_texture_impl(cons
 		return value && value[0] == '1' && !value[1];
 	}();
 	const bool split_float4 = vertex && word == 16 && float4_tiles;
-	auto packed = (tiled_word || split_float4) ? capture_tiled_texture_snapshot(*m_ctx->rsxthr, texture, address,
+	auto packed = (tiled_word || split_float4) ? capture_tiled_texture_snapshot(m_device.Get(),m_command_queue.Get(),m_memory_blit_cache,*m_ctx->rsxthr, texture, address,
 		word, m_guest_pages, m_cpu_access_queue, true, split_float4) : std::vector<std::byte>{};
 	if (!packed.empty())
 		return packed;

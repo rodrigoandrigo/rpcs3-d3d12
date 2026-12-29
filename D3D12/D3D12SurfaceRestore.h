@@ -90,20 +90,6 @@ inline constexpr bool raw_d32_depth_word_in_unit_range(std::uint32_t bits)
     return bits <= 0x3f800000u;
 }
 
-inline bool raw_d32_depth_in_unit_range(std::span<const std::byte> words)
-{
-    if (words.empty() || words.size() % 4)
-        return false;
-    for (std::size_t i = 0; i < words.size(); i += 4)
-    {
-        std::uint32_t bits;
-        std::memcpy(&bits, words.data() + i, 4);
-        if (!raw_d32_depth_word_in_unit_range(bits))
-            return false;
-    }
-    return true;
-}
-
 inline Microsoft::WRL::ComPtr<ID3D12Resource> allocate_surface_reload_upload(ID3D12Device* device, UINT64 bytes)
 {
     Microsoft::WRL::ComPtr<ID3D12Resource> upload;
@@ -159,7 +145,7 @@ inline std::shared_ptr<restored_surface> restore_raw_zeta(ID3D12Device* device, 
         for(UINT plane=stencil_only?1u:0u;plane<(depth_only?1u:plan.plane_count);++plane)
             result->converted[plane]=prepare_gpu_upload(device,*encoded,plane?transfer_codec::stencil4:encoded->codec,
                 plan.width,plan.height,plane?1:plan.depth_word,plan.planes[plane].Footprint.RowPitch,
-                    result->converted[0]?result->converted[0]->input.Get():reserved_upload&&reserved_upload->GetDesc().Width>=((encoded->bytes.size()+3)&~usz(3))?reserved_upload:nullptr);
+                    result->converted[0]?result->converted[0]->input.Get():reserved_upload&&reserved_upload->GetDesc().Width>=((encoded->bytes.size()+3)&~usz(3))?reserved_upload:nullptr,0,nullptr,!result->converted[0]);
         for(auto& work:result->converted)if(work)record_gpu_transfer(commands,*work);
     }else{
     void* data = nullptr;
@@ -304,19 +290,6 @@ inline prepared_color_reload reserve_color_reload(ID3D12Device* device, ID3D12Re
     return prepared;
 }
 
-inline void fill_reserved_color_reload(const prepared_color_reload& prepared, std::span<const std::byte> pixels)
-{
-    const auto& plan = prepared.plan;
-    ensure(prepared.upload && plan.padded_bytes && pixels.size() == plan.row_bytes * plan.rows);
-    std::byte* mapped = nullptr;
-    D3D12_RANGE no_read{};
-    readback_check(prepared.upload->Map(0, &no_read, reinterpret_cast<void**>(&mapped)));
-    for (UINT y = 0; y < plan.rows; ++y)
-        std::memcpy(mapped + plan.placed.Offset + std::size_t(y) * plan.placed.Footprint.RowPitch,
-            pixels.data() + std::size_t(y) * plan.row_bytes, std::size_t(plan.row_bytes));
-    prepared.upload->Unmap(0, nullptr);
-}
-
 inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
     ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
     DXGI_FORMAT typed_format, std::span<const std::byte> pixels,
@@ -380,7 +353,7 @@ inline std::shared_ptr<restored_surface> restore_surface(ID3D12Device* device,
     if(encoded){
         for(UINT plane=0;plane<(has_stencil?2u:1u);++plane)
             result->converted[plane]=prepare_gpu_upload(device,*encoded,plane?transfer_codec::stencil4:encoded->codec,
-                width,height,UINT(row_bytes[plane]/width),footprints[plane].Footprint.RowPitch,plane?result->converted[0]->input.Get():nullptr);
+                width,height,UINT(row_bytes[plane]/width),footprints[plane].Footprint.RowPitch,plane?result->converted[0]->input.Get():nullptr,0,nullptr,plane==0);
     }else{
     heap.Type = D3D12_HEAP_TYPE_UPLOAD;
     readback_check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,

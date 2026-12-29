@@ -40,6 +40,9 @@ inline Microsoft::WRL::ComPtr<ID3D12Resource> resolve_color(ID3D12Device* device
 struct expanded_samples
 {
     Microsoft::WRL::ComPtr<ID3D12Resource> image;
+    // Only the readback owner can mark this after its completion fence.
+    bool readback_retired=false;
+    std::uint64_t reuse_key=0,allocation_bytes=0;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srv, rtv;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
@@ -48,6 +51,9 @@ struct expanded_samples
 struct sample_pipeline_cache
 {
     ID3D12Device* device = nullptr;
+    std::vector<std::shared_ptr<expanded_samples>> expanded_pool;
+    std::uint64_t expanded_allocations=0,expanded_reuses=0;
+    static constexpr std::uint64_t expanded_budget=64ull*1024*1024;
     struct shaders
     {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
@@ -91,7 +97,7 @@ inline bool supports_msaa_zeta_expansion(ID3D12Device* device, DXGI_FORMAT alloc
 inline std::shared_ptr<expanded_samples> expand_samples(ID3D12Device* device,
     ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
     D3D12_RESOURCE_STATES state, bool depth = false, UINT plane = 0, sample_pipeline_cache* cache = nullptr,
-    sample_pattern pattern = sample_pattern::center, bool preserve_d32_bits = false, bool native_d24 = false)
+    sample_pattern pattern = sample_pattern::center, bool preserve_d32_bits = false, bool native_d24 = false, bool readback_reuse=false)
 {
     using Microsoft::WRL::ComPtr;
     const auto desc = source->GetDesc();
@@ -116,6 +122,17 @@ inline std::shared_ptr<expanded_samples> expand_samples(ID3D12Device* device,
     output.SampleDesc = {1, 0};
     output.Alignment = 0;
     output.Flags = native_d24 ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    const std::uint64_t reuse_key=(std::uint64_t(desc.Format)<<32)|(std::uint64_t(format)<<16)|
+        (std::uint64_t(native_d24)<<9)|(std::uint64_t(preserve_d32_bits)<<8)|(count<<1)|plane;
+    if(cache && cache->device && cache->device!=device)throw std::runtime_error("MSAA cache belongs to another device");
+    bool reused=false;
+    if(cache && readback_reuse)
+        for(auto& item:cache->expanded_pool)
+            if(item.use_count()==1 && item->readback_retired && item->reuse_key==reuse_key &&
+                item->image->GetDesc().Width==output.Width && item->image->GetDesc().Height==output.Height)
+            {result=item;result->readback_retired=false;reused=true;++cache->expanded_reuses;break;}
+    if(!reused)
+    {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     readback_check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &output,
@@ -128,6 +145,28 @@ inline std::shared_ptr<expanded_samples> expand_samples(ID3D12Device* device,
     dh.Type = native_d24 ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     dh.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     readback_check(device->CreateDescriptorHeap(&dh, IID_PPV_ARGS(result->rtv.GetAddressOf())));
+        if(cache && readback_reuse)
+        {
+            ++cache->expanded_allocations;
+            result->reuse_key=reuse_key;
+            result->allocation_bytes=device->GetResourceAllocationInfo(0,1,&output).SizeInBytes;
+            if(!result->allocation_bytes || result->allocation_bytes==UINT64_MAX)
+                throw std::runtime_error("Invalid MSAA scratch allocation size");
+            std::uint64_t held=0;for(const auto& item:cache->expanded_pool)held+=item->allocation_bytes;
+            for(auto it=cache->expanded_pool.begin();it!=cache->expanded_pool.end() &&
+                (held+result->allocation_bytes>sample_pipeline_cache::expanded_budget || cache->expanded_pool.size()>=16);)
+                if(it->use_count()==1 && (*it)->readback_retired)
+                {held-=(*it)->allocation_bytes;it=cache->expanded_pool.erase(it);}else ++it;
+            if(held+result->allocation_bytes<=sample_pipeline_cache::expanded_budget && cache->expanded_pool.size()<16)
+                cache->expanded_pool.push_back(result);
+        }
+    }
+    else if(!native_d24)
+    {
+        D3D12_RESOURCE_BARRIER reuse{};reuse.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        reuse.Transition={result->image.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_GENERIC_READ,output_state};
+        barriers::record(commands,1,&reuse);
+    }
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     view.Format = depth ? depth_sample_format(desc.Format, plane) : desc.Format;
     view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;

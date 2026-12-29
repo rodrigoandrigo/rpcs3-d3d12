@@ -3,6 +3,7 @@
 #include <array>
 
 #include "D3D12GuestPages.h"
+#include "D3D12TileDma.h"
 #include "Emu/Memory/vm_locking.h"
 #include "Emu/RSX/Common/surface_row_span.hpp"
 #include "Emu/RSX/Common/tiled_dma_copy.hpp"
@@ -548,6 +549,41 @@ namespace d3d12
 			return pin.covers(run.address, run.length, write);
 		});
 	}
+
+    inline tile_dma_layout make_tile_dma(const tile_transfer_plan& part)
+    {
+        if(!validate_tile_runs(part,[](const auto&){return true;}) || part.tile.descriptor.size>32u*1024*1024)
+            throw std::invalid_argument("Invalid GPU DMA tile runs");
+        tile_dma_layout result{part.tile.descriptor.size,part.packed_bytes,{}};
+        for(const auto& run:part.physical_runs)
+            result.runs.push_back({run.address-part.tile.base_address,run.packed,run.length});
+        validate_tile_dma(result);return result;
+    }
+
+    // Translate the already proven host plan into GPU buffer copy offsets.
+    // No pixel bytes are read, written or permuted on the host here.
+    inline tile_dma_layout make_adjacent_tile_dma(const adjacent_tile_transfer_plan& batch)
+    {
+        if(batch.count < 2 || batch.count > batch.parts.size())
+            throw std::invalid_argument("Invalid adjacent GPU DMA tile count");
+        tile_dma_layout result;
+        for(usz i=0;i<batch.count;++i)
+        {
+            if(!batch.parts[i]) throw std::invalid_argument("Missing adjacent GPU DMA tile");
+            const auto& part=*batch.parts[i];
+            if(!validate_tile_runs(part, [](const auto&){return true;}) ||
+                u64(result.physical_bytes)+part.tile.descriptor.size > 32u*1024*1024 ||
+                u64(result.packed_bytes)+part.packed_bytes > 32u*1024*1024)
+                throw std::invalid_argument("Invalid adjacent GPU DMA tile runs");
+            for(const auto& run:part.physical_runs)
+                result.runs.push_back({result.physical_bytes+run.address-part.tile.base_address,
+                    result.packed_bytes+run.packed,run.length});
+            result.physical_bytes+=part.tile.descriptor.size;
+            result.packed_bytes+=part.packed_bytes;
+        }
+        validate_tile_dma(result);
+        return result;
+    }
 
 	// A logical subrectangle is insufficient: the tiling permutation
 	// can access bytes anywhere in this descriptor's envelope.

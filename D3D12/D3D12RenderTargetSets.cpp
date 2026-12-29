@@ -11,14 +11,13 @@
 #include <D3D12.h>
 #include <cstdlib>
 #include "D3D12GSRender.h"
-#include "D3D12DepthPacking.h"
 #include "D3D12CpuProfile.h"
 #include "D3D12RuntimeStatus.h"
 #include "D3D12Formats.h"
 #include "D3D12MaskedClear.h"
 #include "D3D12ClearLoad.h"
 #include "D3D12Readback.h"
-#include "D3D12ByteOrder.h"
+#include "D3D12SurfaceReadbackBatch.h"
 #include "D3D12MSAA.h"
 #include "D3D12SamplePositions.h"
 #include "D3D12SurfaceRestore.h"
@@ -696,6 +695,7 @@ bool D3D12GSRender::try_clear_tiled_paired_msaa_guest(const D3D12_RECT& scissor)
 
 void D3D12GSRender::clear_surface(u32 arg)
 {
+    flush_deferred_blits();
 
 	const auto& clear = m_ctx->draw_state.clear;
 	const u8 native_color_mask = stored_native_clear_mask(m_ctx->register_state->surface_color(), clear.color_mask);
@@ -4135,7 +4135,7 @@ namespace
     }
 
     d3d12::readback_request record_surface_download(ID3D12Resource* surface, ID3D12Device* device,
-        ID3D12CommandQueue* queue, resource_storage& storage, D3D12_RESOURCE_STATES state, UINT plane, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache = nullptr, ID3D12Resource* staging = nullptr, bool raw = false, bool preserve_d32_bits = false, bool native_d24 = false, d3d12::transfer_codec codec = d3d12::transfer_codec::copy)
+        ID3D12CommandQueue* queue, resource_storage& storage, D3D12_RESOURCE_STATES state, UINT plane, d3d12::sample_pattern pattern, d3d12::sample_pipeline_cache* cache = nullptr, ID3D12Resource* staging = nullptr, bool raw = false, bool preserve_d32_bits = false, bool native_d24 = false, d3d12::transfer_codec codec = d3d12::transfer_codec::copy, UINT64 staging_offset=0)
     {
         const auto desc=surface->GetDesc();const auto guest=d3d12::guest_size(surface);
         const UINT sx=desc.SampleDesc.Count>1?2:1,sy=desc.SampleDesc.Count>1?desc.SampleDesc.Count/2:1;
@@ -4147,13 +4147,14 @@ namespace
         if (surface->GetDesc().SampleDesc.Count > 1)
         {
             const bool depth = (surface->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
-            auto samples = d3d12::expand_samples(device, storage.command_list.Get(), surface, state, depth, plane, cache, pattern, preserve_d32_bits, native_d24);
+            auto samples = d3d12::expand_samples(device, storage.command_list.Get(), surface, state, depth, plane, cache, pattern, preserve_d32_bits, native_d24, true);
             const auto output_state = native_d24 ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_GENERIC_READ;
-            auto result = d3d12::record_download_plane(device, storage.command_list.Get(), samples->image.Get(), output_state, 0,staging,nullptr,processing);
+            auto result = d3d12::record_download_plane(device, storage.command_list.Get(), samples->image.Get(), output_state, 0,staging,nullptr,processing,staging_offset);
             result.temporary=samples;
+            result.on_completed=[samples]{samples->readback_retired=true;};
             return result;
         }
-        auto result = d3d12::record_download_plane(device, storage.command_list.Get(), surface, state, plane,staging,nullptr,processing);
+        auto result = d3d12::record_download_plane(device, storage.command_list.Get(), surface, state, plane,staging,nullptr,processing,staging_offset);
         return result;
     }
 
@@ -4171,6 +4172,67 @@ namespace
         return d3d12::collect_download_plane(request);
     }
 
+}
+
+void d3d12::record_surface_readback(surface_readback_batch& batch, const surface_readback_spec& spec,
+    ID3D12Device* device, ID3D12CommandQueue* queue, resource_storage& storage,
+    ID3D12Resource* staging, sample_pipeline_cache* cache)
+{
+    using C = transfer_codec;
+    const auto desc = spec.image->GetDesc();
+    const auto guest = guest_size(spec.image);
+    const auto samples = desc.SampleDesc.Count;
+    const size_t first = batch.planes.size();
+    const auto keep = [&](readback_request request)
+    {
+        if (request.staging.Get() == staging)
+            batch.next_offset = (request.staging_offset + request.staging_size + 511) & ~UINT64{511};
+        batch.planes.push_back(std::move(request));
+    };
+    const auto record = [&](UINT plane, C codec, bool raw = false, bool native_d24 = false)
+    {
+        keep(record_surface_download(spec.image, device, queue, storage, spec.state, plane,
+            spec.pattern, cache, staging, raw, spec.preserve_d32 && plane == 0, native_d24, codec, batch.next_offset));
+    };
+    if (spec.rectangle)
+    {
+        ensure(!spec.is_depth && samples == 1 && desc.Width == guest.width && desc.Height == guest.height &&
+            desc.Format == get_color_surface_format(spec.color));
+        const auto& box = *spec.rectangle;
+        const auto word = guest_color_component_bytes(spec.color);
+        const transfer_transform transform{box.right-box.left, box.bottom-box.top, 1,
+            word == 4 ? C::swap32 : word == 2 ? C::swap16 : C::copy};
+        keep(record_download_plane(device, storage.command_list.Get(), spec.image, spec.state, 0,
+            staging, &box, &transform, batch.next_offset));
+    }
+    else if (!spec.is_depth)
+    {
+        const auto word = guest_color_component_bytes(spec.color);
+        record(0, word == 4 ? C::swap32 : word == 2 ? C::swap16 : C::copy);
+    }
+    else if (spec.stencil_only)
+    {
+        ensure(rsx::is_depth_stencil_format(spec.depth));
+        record(1, samples > 1 ? C::copy : desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ? C::stencil8 : C::stencil4);
+    }
+    else
+    {
+        ensure(!spec.preserve_d32 || (spec.depth == rsx::surface_depth_format2::z24s8_float &&
+            desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS && (samples == 2 || samples == 4) &&
+            desc.Width == guest.width && desc.Height == guest.height));
+        const auto native = spec.depth == rsx::surface_depth_format2::z24s8_uint
+            ? plan_native_d24_msaa_readback(device, desc, guest) : raw_zeta_restore_plan{};
+        const bool d24 = native.depth_bytes != 0;
+        const auto codec = spec.depth == rsx::surface_depth_format2::z16_float ? C::e4m12 :
+            spec.depth == rsx::surface_depth_format2::z16_uint ? (samples > 1 ? C::unorm16 : C::swap16) :
+            spec.depth == rsx::surface_depth_format2::z24s8_float ? C::float24 :
+            samples > 1 && !d24 ? C::unorm24 : C::raw24;
+        record(0, codec, spec.preserve_d32 || d24, d24);
+        if (spec.include_stencil && rsx::is_depth_stencil_format(spec.depth))
+            record(1, samples > 1 ? C::copy : desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ? C::stencil8 : C::stencil4);
+    }
+    const auto count = batch.planes.size() - first;
+    batch.packets.push_back({first, count, count == 2});
 }
 
 void D3D12GSRender::dump_diagnostic_targets()
@@ -4396,11 +4458,12 @@ std::array<std::vector<std::byte>, 2> rsx::download_depth_surface(ID3D12Resource
         preserve_d32_bits||native_d24,preserve_d32_bits,native_d24,codec);
     if(stencil)
     {
-        // Both copies are pending at once. A separate stencil allocation
-        // avoids overwriting depth bytes in the reusable heap at offset zero.
+        // Both copies are pending: use disjoint aligned regions of the
+        // reusable heap. Oversized planes keep a standalone fallback.
         const auto stencil_codec=samples>1?C::copy:
             desc.Format==DXGI_FORMAT_R32G8X24_TYPELESS?C::stencil8:C::stencil4;
-        requests[1]=record_surface_download(surface,device,queue,storage,state,1,pattern,cache,nullptr,false,false,false,stencil_codec);
+        const UINT64 offset=(requests[0].staging_size+D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT-1)&~UINT64(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT-1);
+        requests[1]=record_surface_download(surface,device,queue,storage,state,1,pattern,cache,readback.get_heap(),false,false,false,stencil_codec,offset);
     }
     d3d12::complete_download_planes(device,queue,storage.command_list.Get(),
         std::span<d3d12::readback_request>(requests.data(),stencil?2:1),

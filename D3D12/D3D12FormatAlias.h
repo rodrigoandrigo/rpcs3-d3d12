@@ -22,8 +22,7 @@ struct alias_pipelines
 {
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> xy16, depth24, upload_swap;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> upload_root;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> xy16, depth24;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> msaa_depth_root;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> msaa_depth;
 };
@@ -285,53 +284,4 @@ inline std::shared_ptr<aliased_image> make_format_alias(ID3D12Device* device,
     if (!depth) alias_transition(commands,source,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,source_state);
     return result;
 }
-// Reuse the alias compute cache, streaming-buffer growth and recorded ownership.
-// Source is an immutable allocation in the existing upload ring. Scratch is
-// per resource_storage and reused only through ordered UAV/copy transitions.
-inline void swap_texture_upload(ID3D12Device* device, ID3D12GraphicsCommandList* commands,
-    ID3D12Resource* upload, uint64_t offset, UINT bytes, UINT element,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& scratch, alias_pipelines& cache,
-    const std::function<void(Microsoft::WRL::ComPtr<ID3D12Resource>)>& retain)
-{
-    if(!bytes||bytes%4||(element!=2&&element!=4)||offset%4||offset>upload->GetDesc().Width||bytes>upload->GetDesc().Width-offset)
-        throw std::invalid_argument("Invalid upload compute range");
-    if(cache.device.Get()!=device){cache={};cache.device=device;}
-    if(!cache.upload_root){
-        D3D12_ROOT_PARAMETER parameters[3]{};
-        parameters[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;parameters[0].Descriptor.ShaderRegister=0;
-        parameters[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;parameters[1].Descriptor.ShaderRegister=0;
-        parameters[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;parameters[2].Constants={0,0,2};
-        D3D12_ROOT_SIGNATURE_DESC desc{};desc.NumParameters=3;desc.pParameters=parameters;
-        Microsoft::WRL::ComPtr<ID3DBlob> blob,error;
-        alias_check(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&blob,&error));
-        alias_check(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&cache.upload_root)));
-        const char* shader=R"(
-ByteAddressBuffer source:register(t0);RWByteAddressBuffer destination:register(u0);
-cbuffer Parameters:register(b0){uint words;uint element;}
-[numthreads(64,1,1)] void main(uint3 id:SV_DispatchThreadID){
- uint index=id.x+id.y*(65535u*64u);if(index>=words)return;uint v=source.Load(index*4);
- v=element==2?((v&0x00ff00ffu)<<8)|((v&0xff00ff00u)>>8):
- ((v&255u)<<24)|((v&65280u)<<8)|((v>>8)&65280u)|(v>>24);
- destination.Store(index*4,v);
-})";
-        Microsoft::WRL::ComPtr<ID3DBlob> code;
-        const auto hr=D3DCompile(shader,std::strlen(shader),nullptr,nullptr,nullptr,"main","cs_5_0",0,0,&code,&error);
-        if(FAILED(hr))throw std::runtime_error(error?static_cast<const char*>(error->GetBufferPointer()):"Upload compute compile failed");
-        D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};pipeline.pRootSignature=cache.upload_root.Get();pipeline.CS={code->GetBufferPointer(),code->GetBufferSize()};
-        alias_check(device->CreateComputePipelineState(&pipeline,IID_PPV_ARGS(&cache.upload_swap)));
-    }
-    if(!scratch){
-        D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=bytes;desc.Height=desc.DepthOrArraySize=desc.MipLevels=1;
-        desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        alias_check(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&scratch)));
-    } else reserve_buffer(device,scratch,bytes,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,retain);
-    commands->SetComputeRootSignature(cache.upload_root.Get());commands->SetPipelineState(cache.upload_swap.Get());
-    commands->SetComputeRootShaderResourceView(0,upload->GetGPUVirtualAddress()+offset);
-    commands->SetComputeRootUnorderedAccessView(1,scratch->GetGPUVirtualAddress());
-    const UINT constants[]{bytes/4,element};commands->SetComputeRoot32BitConstants(2,2,constants,0);
-    const UINT groups=(bytes/4+63)/64;commands->Dispatch((std::min)(groups,65535u),(groups+65534u)/65535u,1);
-    alias_transition(commands,scratch.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-}
-
 }

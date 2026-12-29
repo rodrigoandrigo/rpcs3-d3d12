@@ -538,8 +538,22 @@ void D3D12GSRender::load_program()
 			prop.DepthStencilFormat != DXGI_FORMAT_UNKNOWN || target.BlendEnable || target.LogicOpEnable)
 			fmt::throw_exception("D3D12 tiled RGB565 draw has incompatible native pipeline state");
 	}
+    // The common core invalidates these hints when shader inputs change.
+    // Binding still occurs in emit_draw after any command-list reset.
+    const auto& hint=m_ctx->program.cache_hint;
+    if (std::get<0>(m_current_pso) && m_current_vertex_shader && m_current_fragment_shader &&
+        hint.has_vertex_program() && hint.has_fragment_program() &&
+        hint.get_vertex_program<Shader>()==m_current_vertex_shader &&
+        hint.get_fragment_program<Shader>()==m_current_fragment_shader &&
+        prop==m_current_pipeline_properties)
+    {
+        ++d3d12::pipeline_state_reuses;
+        m_current_pipeline_properties=prop; // Retain current guest diagnostic state.
+        return;
+    }
+    ++d3d12::pipeline_state_lookups;
     const auto previous_pipelines=d3d12::runtime::operations[1].started.load();
-	auto [pipeline, vertex_shader, fragment_shader] = m_pso_cache.get_graphics_pipeline(nullptr, m_ctx->program.vertex_program, m_ctx->program.fragment_program, prop, false, false, m_device.Get(), m_shared_root_signature.Get());
+	auto [pipeline, vertex_shader, fragment_shader] = m_pso_cache.get_graphics_pipeline(&m_ctx->program.cache_hint, m_ctx->program.vertex_program, m_ctx->program.fragment_program, prop, false, false, m_device.Get(), m_shared_root_signature.Get());
     if (g_cfg.misc.show_shader_compilation_hint && m_ctx->rsxthr->overlay_manager() && d3d12::runtime::operations[1].started.load()!=previous_pipelines)
         rsx::overlays::show_shader_compile_notification();
 	ensure(pipeline && vertex_shader && fragment_shader);

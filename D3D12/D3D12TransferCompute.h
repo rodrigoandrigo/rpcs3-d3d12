@@ -41,7 +41,7 @@ namespace d3d12
 		transfer_codec codec = transfer_codec::copy;
 		UINT row_pitch = 0;
 	};
-	inline std::atomic<uint64_t> transfer_gpu_dispatches{}, transfer_gpu_bytes{};
+	inline std::atomic<uint64_t> transfer_gpu_dispatches{}, transfer_gpu_bytes{}, transfer_cpu_upload_bytes{}, transfer_resident_input_bytes{};
 	inline void transfer_check(HRESULT hr)
 	{
 		if (FAILED(hr))
@@ -163,12 +163,12 @@ uint outputByte(uint i){
 	{
 		Microsoft::WRL::ComPtr<ID3D12Resource> input, output;
 		UINT constants[20]{};
-		bool upload_input = false;
+		bool upload_input = false; // Input is already shader-readable: upload heap or resident producer.
 		UINT64 input_offset = 0;
 		UINT64 bytes = 0, aligned_bytes = 0;
 		std::shared_ptr<transfer_pipeline> pipeline;
 	};
-	inline std::shared_ptr<gpu_transfer> prepare_gpu_transfer(ID3D12Device* device, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& f, UINT rows, UINT64 rowBytes, UINT64 size, transfer_transform transform)
+	inline std::shared_ptr<gpu_transfer> prepare_gpu_transfer(ID3D12Device* device, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& f, UINT rows, UINT64 rowBytes, UINT64 size, transfer_transform transform, const gpu_transfer* recycled=nullptr)
 	{
 		UINT64 padded_end = 0;
 		if (!format_contract::checked_footprint(f, rows, rowBytes, size, padded_end) || !f.Footprint.Width || rows != f.Footprint.Height || f.Footprint.Depth != 1 || rowBytes % f.Footprint.Width || f.Offset > UINT32_MAX || size > UINT32_MAX - 4)
@@ -220,9 +220,19 @@ uint outputByte(uint i){
 		desc.SampleDesc.Count = 1;
 		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 		desc.Width = (size + 3) & ~uint64_t(3);
+		// A recycled pair is supplied only after its readback fence and all
+        // CPU consumers retire. The caller restores its recorded states.
+        if(recycled && !recycled->upload_input && recycled->pipeline && recycled->pipeline->device.Get()==device &&
+            recycled->input && recycled->input->GetDesc().Width>=desc.Width)
+            work->input=recycled->input;
+        else
 		transfer_check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&work->input)));
 		desc.Width = work->aligned_bytes;
 		desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		if(recycled && !recycled->upload_input && recycled->pipeline && recycled->pipeline->device.Get()==device &&
+            recycled->output && recycled->output->GetDesc().Width>=desc.Width)
+            work->output=recycled->output;
+        else
 		transfer_check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&work->output)));
 		const UINT c[]{f.Footprint.Width, rows, w, h, stride, outStride, f.Footprint.RowPitch, UINT(f.Offset), sx, sy, codec, UINT(work->bytes)};
 		memcpy(work->constants, c, sizeof(c));
@@ -243,9 +253,9 @@ uint outputByte(uint i){
 		UINT output_depth = 0;
 	};
 	inline std::shared_ptr<gpu_transfer> prepare_gpu_upload(ID3D12Device* device, const guest_surface_source& source,
-		transfer_codec codec, UINT width, UINT height, UINT outStride, UINT outPitch, ID3D12Resource* raw_upload = nullptr, UINT64 upload_offset = 0, ID3D12Resource* scratch = nullptr)
+		transfer_codec codec, UINT width, UINT height, UINT outStride, UINT outPitch, ID3D12Resource* raw_upload = nullptr, UINT64 upload_offset = 0, ID3D12Resource* scratch = nullptr, bool initialize_input = true, ID3D12Resource* resident_input = nullptr, UINT64 resident_bytes = 0)
 	{
-		const auto inputBytes = source.bytes.size();
+		const auto inputBytes = resident_input ? resident_bytes : source.bytes.size();
 		const UINT pitch = source.pitch ? source.pitch : source.width * source.stride;
 		const UINT slice = source.slice_pitch ? source.slice_pitch : pitch * source.height;
 		const UINT outputDepth = source.output_depth ? source.output_depth : source.depth;
@@ -303,6 +313,22 @@ uint outputByte(uint i){
 		desc.DepthOrArraySize = desc.MipLevels = 1;
 		desc.SampleDesc.Count = 1;
 		desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (resident_input)
+        {
+            D3D12_HEAP_PROPERTIES props{};
+            transfer_check(resident_input->GetHeapProperties(&props,nullptr));
+            const auto input_desc=resident_input->GetDesc();
+            Microsoft::WRL::ComPtr<ID3D12Device> owner;
+            transfer_check(resident_input->GetDevice(IID_PPV_ARGS(&owner)));
+            if(raw_upload || upload_offset || scratch==resident_input || owner.Get()!=device || props.Type!=D3D12_HEAP_TYPE_DEFAULT ||
+                input_desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER || input_desc.Width<desc.Width ||
+                (input_desc.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+                throw std::invalid_argument("Invalid resident GPU transfer input");
+            // Producer must record NON_PIXEL_SHADER_RESOURCE before this consumer.
+            work->input=resident_input;
+            transfer_resident_input_bytes+=inputBytes;
+        }
+        else
 		if (raw_upload)
 		{
 			D3D12_HEAP_PROPERTIES props{};
@@ -314,14 +340,22 @@ uint outputByte(uint i){
 		}
 		else
 			transfer_check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&work->input)));
-		void* mapped = nullptr;
-		D3D12_RANGE noRead{};
-		transfer_check(work->input->Map(0, &noRead, &mapped));
-		auto* data = static_cast<std::byte*>(mapped) + work->input_offset;
-		memset(data, 0, size_t(desc.Width));
-		memcpy(data, source.bytes.data(), inputBytes);
-		const D3D12_RANGE written{SIZE_T(work->input_offset), SIZE_T(work->input_offset + desc.Width)};
-		work->input->Unmap(0, &written);
+		if (!resident_input && initialize_input)
+		{
+			void* mapped = nullptr;
+			const D3D12_RANGE noRead{};
+			transfer_check(work->input->Map(0, &noRead, &mapped));
+			auto* data = static_cast<std::byte*>(mapped) + work->input_offset;
+			memcpy(data, source.bytes.data(), inputBytes);
+			// Only the final raw-load padding needs initialization; copying covers the payload.
+			memset(data + inputBytes, 0, size_t(desc.Width) - inputBytes);
+			const D3D12_RANGE written{SIZE_T(work->input_offset), SIZE_T(work->input_offset + desc.Width)};
+			work->input->Unmap(0, &written);
+			transfer_cpu_upload_bytes += inputBytes;
+		}
+		else if (!raw_upload && !resident_input)
+			throw std::invalid_argument("Shared GPU input requires an initialized upload");
+
 		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 		desc.Width = work->aligned_bytes;
 		desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;

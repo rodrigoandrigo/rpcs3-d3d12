@@ -218,6 +218,10 @@ namespace rsx
 
 		// RSX thread only. The renderer can be replaced at any time.
 		render_backend* renderer() const { return m_renderer.get(); }
+        // Callable from any thread, before taking VM locks. Keep the backend
+        // alive and the CPU lease held through a sudo-alias memory operation.
+        bool with_cpu_memory_access(u32 address,u32 length,const std::function<bool()>& access);
+
 		void request_renderer_update();
 
 		// Callable from any thread

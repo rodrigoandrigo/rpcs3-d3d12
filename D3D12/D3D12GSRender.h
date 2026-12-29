@@ -8,6 +8,8 @@
 #include "D3D12NativeUI.h"
 #include "D3D12Queries.h"
 #include "D3D12Blit.h"
+#include "D3D12MemoryBlit.h"
+#include "D3D12DeferredBlit.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/System.h"
 #include "Emu/RSX/Core/RSXRenderBackend.h"
@@ -602,6 +604,11 @@ public:
 	std::string logical_id() const override { return "D3D12"; }
 	std::string configured_logical_id() const override { return "D3D12"; }
 	bool try_tiled_image_copy(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst) override;
+    d3d12::memory_blit_cache m_memory_blit_cache;
+    d3d12::deferred_blit_store m_deferred_blits{m_guest_pages};
+    void publish_deferred_page(const d3d12::deferred_blit_page&,std::span<const std::byte>);
+    void flush_deferred_blits();
+    bool try_gpu_memory_blit(const rsx::blit_src_info&,const rsx::blit_dst_info&,bool,u32,u32) override;
     rsx::scaled_image_preflight preflight_scaled_image(const rsx::blit_src_info&, const rsx::blit_dst_info&, bool) override;
     bool scaled_image_from_memory(const rsx::blit_src_info&,const rsx::blit_dst_info&,bool) override;
     rsx::reports::occlusion_query_provider* occlusion_queries() override { return this; }

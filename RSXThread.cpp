@@ -1120,6 +1120,18 @@ namespace rsx
 		m_renderer->on_shutdown();
 	}
 
+
+    bool thread::with_cpu_memory_access(u32 address,u32 length,const std::function<bool()>& access)
+    {
+        const auto run=[&]{
+            struct lease_guard{render_backend* backend;bool active=false;~lease_guard(){if(active)backend->end_cpu_memory_access();}} lease{m_renderer.get()};
+            if(lease.backend)lease.active=lease.backend->begin_cpu_memory_access(address,length);
+            return access();
+        };
+        if(is_current_thread())return run();
+        reader_lock guard(m_renderer_lock);return run();
+    }
+
 	void thread::reset_renderer(bool device_lost)
 	{
 		const std::string luid = m_renderer->configured_logical_id();

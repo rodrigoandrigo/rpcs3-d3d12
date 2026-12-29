@@ -7,6 +7,44 @@
 #include <cstring>
 #include <functional>
 
+namespace d3d12
+{
+// Canonicalize only disabled/unused output-merger state. Write masks of
+// active targets and every enabled blend/depth/stencil operation survive.
+inline void canonicalize_inactive_pipeline_state(D3D12_BLEND_DESC& blend,
+    D3D12_DEPTH_STENCIL_DESC& depth, UINT targets)
+{
+    const D3D12_RENDER_TARGET_BLEND_DESC inactive{FALSE,FALSE,
+        D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,
+        D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,D3D12_LOGIC_OP_NOOP,0};
+    for (UINT i=0;i<8;++i)
+    {
+        auto& target=blend.RenderTarget[i];
+        if (i>=targets || (i && !blend.IndependentBlendEnable))
+        { target=inactive; continue; }
+        if (!target.BlendEnable)
+        {
+            target.SrcBlend=target.SrcBlendAlpha=D3D12_BLEND_ONE;
+            target.DestBlend=target.DestBlendAlpha=D3D12_BLEND_ZERO;
+            target.BlendOp=target.BlendOpAlpha=D3D12_BLEND_OP_ADD;
+        }
+        if (!target.LogicOpEnable) target.LogicOp=D3D12_LOGIC_OP_NOOP;
+    }
+    if (!depth.DepthEnable)
+    {
+        depth.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+        depth.DepthFunc=D3D12_COMPARISON_FUNC_ALWAYS;
+    }
+    if (!depth.StencilEnable)
+    {
+        depth.StencilReadMask=depth.StencilWriteMask=0xff;
+        depth.FrontFace=depth.BackFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,
+            D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
+    }
+}
+inline thread_local std::uint64_t pipeline_state_reuses=0,pipeline_state_lookups=0;
+}
+
 struct D3D12PipelineProperties
 {
     D3D12_PRIMITIVE_TOPOLOGY_TYPE Topology;
@@ -24,8 +62,11 @@ struct D3D12PipelineProperties
     // D3D12 descriptors contain padding (notably blend write masks and stencil
     // masks). Never compare/hash their object representation: assignment may
     // copy indeterminate padding from an otherwise identical descriptor.
-    auto key() const
+    auto key(bool normalize=true) const
     {
+        auto blend=Blend;
+        auto depth=DepthStencil;
+        if(normalize) d3d12::canonicalize_inactive_pipeline_state(blend,depth,numMRT);
         std::array<std::uint32_t, 114> result{};
         std::size_t n = 0;
         const auto put = [&](auto value) { result[n++] = static_cast<std::uint32_t>(value); };
@@ -34,15 +75,15 @@ struct D3D12PipelineProperties
         // PolygonOffset retains guest floats for diagnostics. Only the actual
         // rasterizer bias enters a PSO: distinct guest units can quantize to
         // the same D3D12 integer bias and must share that pipeline.
-        put(Blend.AlphaToCoverageEnable); put(Blend.IndependentBlendEnable);
-        for (const auto& t : Blend.RenderTarget)
+        put(blend.AlphaToCoverageEnable); put(blend.IndependentBlendEnable);
+        for (const auto& t : blend.RenderTarget)
         {
             put(t.BlendEnable); put(t.LogicOpEnable); put(t.SrcBlend); put(t.DestBlend); put(t.BlendOp);
             put(t.SrcBlendAlpha); put(t.DestBlendAlpha); put(t.BlendOpAlpha); put(t.LogicOp); put(t.RenderTargetWriteMask);
         }
-        put(DepthStencil.DepthEnable); put(DepthStencil.DepthWriteMask); put(DepthStencil.DepthFunc);
-        put(DepthStencil.StencilEnable); put(DepthStencil.StencilReadMask); put(DepthStencil.StencilWriteMask);
-        for (const auto& face : {DepthStencil.FrontFace, DepthStencil.BackFace})
+        put(depth.DepthEnable); put(depth.DepthWriteMask); put(depth.DepthFunc);
+        put(depth.StencilEnable); put(depth.StencilReadMask); put(depth.StencilWriteMask);
+        for (const auto& face : {depth.FrontFace, depth.BackFace})
         {
             put(face.StencilFailOp); put(face.StencilDepthFailOp); put(face.StencilPassOp); put(face.StencilFunc);
         }

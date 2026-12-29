@@ -586,6 +586,9 @@ namespace rsx
 			const u16 out_w = REGS(ctx)->blit_engine_output_width();
 			const u16 out_h = REGS(ctx)->blit_engine_output_height();
 
+            if(!g_cfg.video.force_cpu_blit_processing&&RSX(ctx)->renderer()->try_gpu_memory_blit(src,dst,
+                in_inter==blit_engine::transfer_interpolator::foh,out_w,out_h))return;
+
 			// The backend's bounded tiled CPU path needs its own physical
 			// pins and may service ownership before locking reservations.
 			if (RSX(ctx)->renderer()->try_tiled_image_copy(src, dst))

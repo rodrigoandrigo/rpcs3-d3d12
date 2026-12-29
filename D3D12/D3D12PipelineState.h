@@ -14,6 +14,7 @@
 
 
 #include "D3D12PipelineProperties.h"
+#include "D3D12PipelineVariantTrace.h"
 
 /** Storage for a shader
 *   Embeds the D3DBlob
@@ -165,6 +166,8 @@ struct D3D12Traits
 
 		graphicPipelineStateDesc.IBStripCutValue = pipelineProperties.CutValue;
 
+        d3d12::canonicalize_inactive_pipeline_state(graphicPipelineStateDesc.BlendState,
+            graphicPipelineStateDesc.DepthStencilState,graphicPipelineStateDesc.NumRenderTargets);
         return graphicPipelineStateDesc;
     }
 
@@ -176,6 +179,7 @@ struct D3D12Traits
 	{
 		auto graphicPipelineStateDesc = describe_pipeline(vertexProgramData,fragmentProgramData,pipelineProperties,root_signatures);
 
+		const auto pipeline_start=std::chrono::steady_clock::now();
 		ComPtr<ID3D12PipelineState> pso;
 		CHECK_HRESULT(d3d12::create_with_shader_recovery(device, graphicPipelineStateDesc, pso,
 			vertexProgramData.loaded_from_disk, fragmentProgramData.loaded_from_disk,
@@ -187,6 +191,8 @@ struct D3D12Traits
 				return hr;
 			}));
 
+		d3d12::trace_pipeline_variant(pipelineProperties,graphicPipelineStateDesc,
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-pipeline_start).count());
 		std::wstring name = L"PSO_" + std::to_wstring(vertexProgramData.id) + L"_" + std::to_wstring(fragmentProgramData.id);
 		pso->SetName(name.c_str());
 		pipeline_storage_type storage(pso.Detach());

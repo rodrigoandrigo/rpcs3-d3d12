@@ -207,6 +207,9 @@ namespace rsx
 			// Validate LOCAL provenance and the absence of a bound tile
 			// under the same guard as the CPU transfer.
 			bool matches_linear_local_range(u32 local_offset, const utils::address_range32& range) const;
+			// LOCAL byte transfers are transparent to bound hardware tiles.
+			// Still exclude MAIN aliases and pending exclusive LOCAL owners.
+			bool matches_unowned_local_byte_range(u32 local_offset, const utils::address_range32& range) const;
 			bool matches_unowned_linear_local_range(u32 local_offset, const utils::address_range32& range) const;
 			std::optional<utils::address_range32> unowned_transparent_local_tile_envelope(u32 local_offset,
 				const utils::address_range32& range, u32 pitch, u32 row_bytes) const;

@@ -53,17 +53,31 @@ public:
     }
 };
 inline constexpr GUID sampler_bank_tag{0x7297429e,0x0184,0x4f09,{0xb0,0x22,0x70,0x44,0x27,0x6c,0x03,0x43}};
+inline constexpr GUID texture_bank_tag{0x7297429f,0x0184,0x4f09,{0xb0,0x22,0x70,0x44,0x27,0x6c,0x03,0x43}};
 inline std::uint64_t& sampler_epoch(){static thread_local std::uint64_t epoch=1;return epoch;}
+inline std::uint64_t& texture_epoch(){static thread_local std::uint64_t epoch=1;return epoch;}
+inline thread_local std::uint64_t texture_bank_copies=0,texture_bank_reuses=0;
 struct sampler_bank {std::uint64_t epoch=0,offset=0;};
 struct sampler_selection {size_t offset;bool copy;};
-inline sampler_selection select_sampler_bank(ID3D12DescriptorHeap* heap,size_t next)
+inline sampler_selection select_descriptor_bank(ID3D12DescriptorHeap* heap,size_t next,REFGUID tag,std::uint64_t epoch)
 {
     sampler_bank bank{};UINT bytes=sizeof(bank);
-    if(SUCCEEDED(heap->GetPrivateData(sampler_bank_tag,&bytes,&bank))&&bytes==sizeof(bank)&&bank.epoch==sampler_epoch())
+    if(SUCCEEDED(heap->GetPrivateData(tag,&bytes,&bank))&&bytes==sizeof(bank)&&bank.epoch==epoch)
         return {static_cast<size_t>(bank.offset),false};
     return {next,true};
+}
+inline sampler_selection select_sampler_bank(ID3D12DescriptorHeap* heap,size_t next)
+{return select_descriptor_bank(heap,next,sampler_bank_tag,sampler_epoch());}
+inline sampler_selection select_texture_bank(ID3D12DescriptorHeap* heap,size_t next)
+{
+    auto result=select_descriptor_bank(heap,next,texture_bank_tag,texture_epoch());
+    if(result.copy)++texture_bank_copies;else ++texture_bank_reuses;
+    return result;
 }
 inline void commit_sampler_bank(ID3D12DescriptorHeap* heap,size_t offset)
 {const sampler_bank bank{sampler_epoch(),offset};heap->SetPrivateData(sampler_bank_tag,sizeof(bank),&bank);}
 inline void reset_sampler_bank(ID3D12DescriptorHeap* heap){if(heap)heap->SetPrivateData(sampler_bank_tag,0,nullptr);}
+inline void commit_texture_bank(ID3D12DescriptorHeap* heap,size_t offset)
+{const sampler_bank bank{texture_epoch(),offset};heap->SetPrivateData(texture_bank_tag,sizeof(bank),&bank);}
+inline void reset_texture_bank(ID3D12DescriptorHeap* heap){if(heap)heap->SetPrivateData(texture_bank_tag,0,nullptr);}
 }

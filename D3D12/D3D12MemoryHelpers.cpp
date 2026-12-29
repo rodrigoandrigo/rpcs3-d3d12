@@ -186,6 +186,7 @@ void resource_storage::reset()
     if(submissions_unretired || in_use)
         throw std::logic_error("D3D12 frame storage reset without confirmed GPU completion");
     for(auto& heap:sampler_descriptor_heap)d3d12::reset_sampler_bank(heap.Get());
+    d3d12::reset_texture_bank(descriptors_heap.Get());
     segments.clear_completed();
     retired_command_lists.clear();
     submitted_command_list = false;
@@ -234,6 +235,7 @@ void resource_storage::close(const char* context)
 
 void resource_storage::set_new_command_list(bool completed)
 {
+    CHECK_HRESULT(m_device->GetDeviceRemovedReason());
     if (completed)
     {
         submitted_command_list=false;

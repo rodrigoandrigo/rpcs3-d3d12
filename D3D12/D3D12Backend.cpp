@@ -91,6 +91,7 @@ u64 D3D12GSRender::texture_cache_owned_bytes()
 
 bool D3D12GSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 {
+    flush_deferred_blits();
     m_targets_dirty |= !layout.ignore_change || !m_targets_bound;
     const auto operation = m_ctx->fb.current_context;
     if (operation == rsx::context_draw && should_defer_tiled_draw())
@@ -145,6 +146,7 @@ void D3D12GSRender::on_unbind_context(rsx::context* ctx)
     const bool device_lost = check_device_status() == rsx::device_status::lost;
     if (device_lost)
     {
+        m_deferred_blits.abandon();
         m_guest_pages.clear();
         m_watched_surfaces.clear();
         m_watched_surface_ranges.clear();
@@ -152,6 +154,8 @@ void D3D12GSRender::on_unbind_context(rsx::context* ctx)
     }
     else if (has_tiled_attachment() && !flush_and_retire_tiled_attachment())
         fmt::throw_exception("D3D12 could not retire tiled color on context switch");
+
+    if(!device_lost)flush_deferred_blits();
 
     if (!device_lost && m_lazy_context_surfaces && ctx && ctx->resources)
     {
@@ -359,6 +363,7 @@ namespace
 
 bool D3D12GSRender::try_tiled_image_copy(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst)
 {
+    flush_deferred_blits();
     static const bool enabled = []
     {
         const auto* value = std::getenv("RSX_D3D12_TILED_COPY");
@@ -1011,6 +1016,137 @@ bool D3D12GSRender::try_tiled_image_copy(const rsx::blit_src_info& src, const rs
     if (!copied)
         fmt::throw_exception("D3D12 tiled CPU copy could not retain the expected guest mapping");
     return true;
+}
+
+bool D3D12GSRender::try_gpu_memory_blit(const rsx::blit_src_info& src,const rsx::blit_dst_info& dst,bool linear,u32 out_w,u32 out_h)
+{
+    if(g_cfg.video.force_cpu_blit_processing)return false;
+    process_surface_requests();apply_surface_invalidations();
+    u64 stale=0;
+    if(resolve_cached_blit(src,dst,&stale)[0].image){
+        // Preserve the existing no-readback surface path and its guest reservation.
+        const rsx::reservation_lock<true> reserve(dst.rsx_address,dst.pitch*dst.clip_height,src.rsx_address,src.pitch*src.height);
+        if(!scaled_image_from_memory(src,dst,linear))fmt::throw_exception("D3D12 cached blit changed after preflight");
+        return true;
+    }
+    if(stale)note_blit_view_stale(stale);
+    auto& fw=*m_ctx->rsxthr;
+    d3d12::memory_blit_config config{};
+    const bool convert=src.bpp!=dst.bpp||!rsx::fcmp(std::abs(dst.scale_x),1.f)||!rsx::fcmp(std::abs(dst.scale_y),1.f);
+    const bool clip=dst.clip_width!=src.width||dst.clip_height!=src.height||dst.clip_x||dst.clip_y||dst.width!=out_w||dst.height!=out_h;
+    config.sw=src.width;config.sh=src.height;config.spitch=src.pitch;config.sbpp=src.bpp;
+    config.dw=clip?dst.width:out_w;config.dh=clip?dst.height:out_h;config.dbpp=dst.bpp;
+    config.cx=clip?dst.clip_x:0;config.cy=clip?dst.clip_y:0;config.cw=clip?dst.clip_width:out_w;config.ch=clip?dst.clip_height:out_h;
+    config.flags=(convert?d3d12::blit_resample:0)|(linear?d3d12::blit_linear:0)|(dst.scale_x<0?d3d12::blit_flip_x:0)|(dst.scale_y<0?d3d12::blit_flip_y:0);
+    config.dpitch=dst.pitch;
+    if(dst.swizzled){config.flags|=d3d12::blit_swizzled;config.swizzle_w=std::bit_ceil(out_w);config.swizzle_h=std::bit_ceil(out_h);}
+    if(!src.height||!config.ch||!src.pitch||!dst.pitch||!std::isfinite(dst.scale_x)||!std::isfinite(dst.scale_y))fmt::throw_exception("D3D12 GPU blit has invalid decoded geometry");
+    struct endpoint {
+        u32 address=0,size=0,io=0,logical=0,logical_io=0,pitch=0,row_bytes=0,rows=0;
+        bool main=false;
+        std::optional<rsx::contiguous_tile_mapping> tile;
+        std::optional<d3d12::adjacent_tile_transfer_plan> adjacent;
+        std::optional<d3d12::tile_dma_layout> dma;
+        std::vector<utils::address_range32> ranges;
+    };
+    const auto plan=[&](const auto& info,bool source)->endpoint{
+        const u64 delta=u64(info.offset_y)*info.pitch+u64(info.offset_x)*info.bpp;
+        const u64 back=source&&dst.scale_y<0?u64(src.height-1)*src.pitch:0;
+        if(info.dma_offset==umax||u64(info.rsx_address)+delta<back||u64(info.dma_offset)+delta<back)fmt::throw_exception("D3D12 GPU blit origin underflow");
+        const u64 address=u64(info.rsx_address)+delta-back,io=u64(info.dma_offset)+delta-back;
+        const u32 w=source?config.sw:config.cw,h=source?config.sh:config.ch;
+        const u64 span=!source&&dst.swizzled?u64(config.swizzle_w)*config.swizzle_h*info.bpp:u64(h-1)*info.pitch+u64(w)*info.bpp;
+        if(!span||span>512ull*1024*1024||address+span>(1ull<<32)||io+span>(1ull<<32))fmt::throw_exception("D3D12 GPU blit range overflow");
+        endpoint result;result.logical=result.address=u32(address);result.logical_io=result.io=u32(io);result.size=u32(span);result.main=main_blit_dma(info.dma);result.pitch=info.pitch;result.row_bytes=w*info.bpp;result.rows=h;
+        const auto range=utils::address_range32::start_length(result.address,result.size);
+        if(result.main&&g_cfg.video.handle_tiled_memory&&(fw.overlaps_main_memory_tile(range)||fw.overlaps_main_io_tile(utils::address_range32::start_length(result.io,result.size)))){
+            result.tile=fw.read_tile_mapping().find_contiguous_main_tile(range);
+            if(!result.tile){
+                if(dst.swizzled)fmt::throw_exception("D3D12 swizzled GPU blit crosses an unproven tile mapping");
+                result.adjacent=d3d12::plan_adjacent_tile_transfer(fw,result.io,result.address,{result.pitch,result.row_bytes,result.rows},info.bpp,true);
+                if(!result.adjacent)fmt::throw_exception("D3D12 GPU blit cannot prove adjacent tile mappings");
+                result.size=result.row_bytes*result.rows;
+                for(usz i=0;i<result.adjacent->count;++i){const auto& part=*result.adjacent->parts[i];result.ranges.push_back(utils::address_range32::start_length(part.tile.base_address,part.tile.descriptor.size));}
+            }else{
+                const auto& tile=*result.tile;
+                if(tile.descriptor.comp!=gcm::CELL_GCM_COMPMODE_DISABLED||!d3d12::tile_transfer_matches_io(tile,result.io,range))fmt::throw_exception("D3D12 GPU blit rejects compressed or aliased tile storage");
+                result.address=tile.base_address;result.size=tile.descriptor.size;result.io=tile.descriptor.offset;
+                const auto [prime,factor]=rsx::tiled_dma_pitch_factors(tile.descriptor.pitch);
+                auto& conf=source?config.source_tile:config.destination_tile;
+                conf={prime,factor,prime*factor,tile.base_address,tile.descriptor.size,result.logical-tile.base_address,0,tile.descriptor.pitch,tile.descriptor.bank,w,h,result.row_bytes,info.bpp};
+                config.flags|=source?d3d12::blit_source_tile:d3d12::blit_destination_tile;
+            }
+        }
+        if(result.ranges.empty())result.ranges.push_back(utils::address_range32::start_length(result.address,result.size));
+        if(result.adjacent){result.dma=d3d12::make_adjacent_tile_dma(*result.adjacent);if(source)config.spitch=result.row_bytes;else config.dpitch=result.row_bytes;}
+        return result;
+    };
+    const auto input=plan(src,true),output=plan(dst,false);config.source_bytes=input.size;config.output_bytes=output.size;
+    d3d12::validate_memory_blit(config);
+    m_deferred_blits.collect();
+    if(!m_deferred_blits.has_budget(output.size))flush_deferred_blits();
+    const bool source_destination_pages_overlap=(u64(input.address)&~4095ull)<((u64(output.address)+output.size+4095)&~4095ull)&&
+        (u64(output.address)&~4095ull)<((u64(input.address)+input.size+4095)&~4095ull);
+    const auto gpu_source=(!input.tile&&!input.adjacent&&!source_destination_pages_overlap)?m_deferred_blits.exact(input.address,input.size):nullptr;
+    if(!gpu_source)for(const auto& range:input.ranges)request_surface_memory(range.start,range.length(),false);
+    for(const auto& range:output.ranges){request_surface_memory(range.start,range.length(),true);invalidate_context_textures(range.start,range.length());invalidate_context_surfaces(range.start,range.length());}
+    // Reservations cover the physical envelopes, in canonical ascending order.
+    rsx::main_reservation_spans spans{};usz count=0;
+    const auto add=[&](const endpoint& ep){if(!ep.main)return;auto envelope=ep.ranges.front();for(const auto& r:ep.ranges)envelope=envelope.get_min_max(r);spans[count++]=envelope;};add(input);add(output);
+    std::optional<rsx::exact_main_reservation> reserved;
+    if(count&&g_cfg.core.rsx_accurate_res_access){const auto planned=rsx::plan_main_reservation_spans(spans,512u*1024*1024);if(!planned)fmt::throw_exception("D3D12 GPU blit reservation outside budget");reserved.emplace(*planned);}
+    std::vector<std::unique_ptr<vm::mapped_range_pin>> source_pins,destination_pins;
+    for(const auto& r:input.ranges){source_pins.push_back(std::make_unique<vm::mapped_range_pin>(r.start,r.length(),false));if(!*source_pins.back())fmt::throw_exception("D3D12 GPU blit source mapping changed");}
+    for(const auto& r:output.ranges){destination_pins.push_back(std::make_unique<vm::mapped_range_pin>(r.start,r.length(),true));if(!*destination_pins.back()||!destination_pins.back()->prepare_host_write(r.start,r.length()))fmt::throw_exception("D3D12 GPU blit destination mapping changed");}
+    const auto current=[&](const auto& mapping,const endpoint& ep,bool write){
+        if(ep.adjacent){for(usz i=0;i<ep.adjacent->count;i++){
+            const auto& pin=write?*destination_pins[i]:*source_pins[i];
+            if(!d3d12::unique_tile_transfer_envelope(mapping,*ep.adjacent->parts[i])||
+                !d3d12::validate_tile_transfer(pin,mapping,*ep.adjacent->parts[i],write)||
+                !pin.covers(ep.ranges[i].start,ep.ranges[i].length(),write))return false;
+        }return true;}
+        if(ep.tile){const auto live=mapping.find_contiguous_main_tile_at_io_start(ep.tile->descriptor.offset);return live&&live->slot==ep.tile->slot&&live->revision==ep.tile->revision&&live->base_address==ep.tile->base_address;}
+        const auto range=ep.ranges[0];return ep.main?mapping.matches_unaliased_linear_main_range(ep.io,range):
+            mapping.matches_unowned_local_byte_range(ep.io,range);
+    };
+    const bool omit_previous=!output.dma&&d3d12::memory_blit_overwrites_output(config);
+    std::vector<std::byte> source(gpu_source?0:input.dma?input.dma->physical_bytes:input.size),previous(omit_previous?0:output.dma?output.dma->physical_bytes:output.size);
+    const auto snapshot=[](const endpoint& ep,std::span<std::byte> bytes){
+        usz offset=0;for(const auto& range:ep.ranges){std::memcpy(bytes.data()+offset,vm::get_super_ptr<const std::byte>(range.start),range.length());offset+=range.length();}
+        ensure(offset==bytes.size());
+    };
+    if(gpu_source&&!m_deferred_blits.validate_exact(input.address,input.size,[&](const auto& page){u64 revision=0;
+        return source_pins[0]->read_private_video_backing_revisions(page.address,page.length,std::span<u64>(&revision,1))&&revision==page.revision;}))
+        fmt::throw_exception("D3D12 resident blit source backing changed; reuse refused");
+    std::optional<u64> deferred;
+    // LOCAL video has private backing identities at the same 4 KiB granularity
+    // as unmap notifications. Keep MAIN/tiled destinations on proven eager writeback.
+    if(!output.main&&!output.tile&&!output.adjacent&&input.size<=8u*1024*1024&&
+        m_cpu_access_queue.can_read_protected_guest_baseline()){
+        const auto count=vm::mapped_range_pin::video_backing_revision_count(output.address,output.size);
+        std::vector<u64> revisions(count);
+        if(count&&destination_pins[0]->read_private_video_backing_revisions(output.address,output.size,revisions))
+            deferred=m_deferred_blits.reserve(output.address,output.size,revisions);
+    }
+    try{
+    {
+        const auto mapping=fw.read_tile_mapping();if(!current(mapping,input,false)||!current(mapping,output,true))fmt::throw_exception("D3D12 GPU blit IO identity changed before snapshot");
+        if(!gpu_source)snapshot(input,source);if(!omit_previous)snapshot(output,previous);
+    }
+    // No firmware guard or CPU ownership callback is held across GPU submission/completion.
+    auto work=d3d12::submit_memory_blit(m_device.Get(),m_command_queue.Get(),m_memory_blit_cache,config,source,previous,input.dma?&*input.dma:nullptr,output.dma?&*output.dma:nullptr,gpu_source?gpu_source->result():nullptr);
+    if(deferred){m_deferred_blits.finish(*deferred,std::move(work));++d3d12::runtime::blit_attempts;++d3d12::runtime::blit_gpu_scaled;return true;}
+    const auto result=d3d12::readback_memory_blit(*work);
+    {
+        const auto mapping=fw.read_tile_mapping();if(!current(mapping,input,false)||!current(mapping,output,true))fmt::throw_exception("D3D12 GPU blit IO identity changed before publication");
+        // The GPU already scattered into the physical tile snapshots. Host publication
+        // is one raw copy per descriptor, with no run-by-run permutation on the CPU.
+        usz offset=0;for(const auto& range:output.ranges){std::memcpy(vm::get_super_ptr<std::byte>(range.start),result.data()+offset,range.length());offset+=range.length();}
+        ensure(offset==result.size());
+    }
+    ++d3d12::runtime::blit_attempts;++d3d12::runtime::blit_gpu_scaled;
+    return true;
+    }catch(...){if(deferred)m_deferred_blits.cancel(*deferred);throw;}
 }
 
 rsx::scaled_image_preflight D3D12GSRender::preflight_scaled_image(

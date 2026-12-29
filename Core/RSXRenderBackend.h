@@ -133,6 +133,8 @@ namespace rsx
 
 		// Optional exact tiled CPU copy before the common blit locks
 		// reservations. A handled copy must not enter the linear fallback.
+        // Runs before the common guest reservation/CPU pixel path. Backends own synchronization here.
+        virtual bool try_gpu_memory_blit(const blit_src_info&,const blit_dst_info&,bool,u32,u32){return false;}
 		virtual bool try_tiled_image_copy(const blit_src_info&, const blit_dst_info&) { return false; }
 
 		// Load an image from memory with optional scaling and rotation.
